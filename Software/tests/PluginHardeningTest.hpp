@@ -28,7 +28,11 @@ private Q_SLOTS:
 #ifdef Q_OS_WIN
 		iniFile.write("[Main]\nName=TestPlugin\nExecuteOnWindows=cmd.exe /c echo ok > marker.txt\n");
 #else
-		iniFile.write("[Main]\nName=TestPlugin\nExecute=/bin/sh -c \"echo ok > marker.txt\"\n");
+		QFile scriptFile(pluginDir + QStringLiteral("/run.sh"));
+		QVERIFY(scriptFile.open(QIODevice::WriteOnly | QIODevice::Text));
+		scriptFile.write("#!/bin/sh\necho ok > marker.txt\n");
+		scriptFile.close();
+		iniFile.write("[Main]\nName=TestPlugin\nExecute=/bin/sh run.sh\n");
 #endif
 		iniFile.close();
 

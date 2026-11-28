@@ -34,10 +34,11 @@ TEMPLATE = subdirs
 include(build-config.prf)
 
 SUBDIRS = src
-SUBDIRS += math grab
+SUBDIRS += math grab tests
 src.depends = math grab
+tests.depends = math grab
 
-win32:SUBDIRS += libraryinjector hooks unhook tests
+win32:SUBDIRS += libraryinjector hooks unhook
 contains(QMAKE_TARGET.arch, x86_64) {
     SUBDIRS += offsetfinder hooks32 unhook32
     hooks32.file = hooks/hooks32.pro

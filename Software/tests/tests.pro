@@ -135,3 +135,20 @@ win32{
         ../hooks/ProxyFuncVFTable.cpp \
         ../hooks/Logger.cpp
 }
+
+unix:!macx {
+    PKGCONFIG_BIN = $$system(which pkg-config)
+    isEmpty(PKGCONFIG_BIN) {
+        error("pkg-config not found")
+    }
+    CONFIG    += link_pkgconfig
+    PKGCONFIG += libusb-1.0
+    SOURCES   += ../src/hidapi/linux/hid-libusb.c
+}
+
+macx {
+    # AGL.framework was removed in Xcode 26 / macOS 26 SDK (QTBUG-137687)
+    QMAKE_LIBS_OPENGL = -framework OpenGL
+    LIBS    += -framework IOKit -framework CoreFoundation
+    SOURCES += ../src/hidapi/mac/hid.c
+}

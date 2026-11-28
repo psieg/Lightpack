@@ -40,9 +40,11 @@ int main(int argc, char *argv[])
 	tests.append(new LedDeviceManagerTest());
 	tests.append(new PluginHardeningTest());
 
+	int exitCode = 0;
 	for(int i=0; i < tests.size(); i++) {
 		if (QTest::qExec(tests[i], argc, argv)) {
 			summary << QString(tests[i]->metaObject()->className()).append("\tFAILED");
+			exitCode = 1;
 		} else {
 			summary << QString(tests[i]->metaObject()->className()).append("\tPASSED");
 		}
@@ -52,5 +54,5 @@ int main(int argc, char *argv[])
 	for (int i = 0; i < summary.size(); ++i)
 		cout << endl << summary.at(i).toLocal8Bit().constData() << endl;
 
-	return 0;
+	return exitCode;
 }
