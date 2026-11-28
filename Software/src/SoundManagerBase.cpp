@@ -27,7 +27,10 @@
 #include "SoundManagerBase.hpp"
 #include "PrismatikMath.hpp"
 #include "Settings.hpp"
+#include <QCollator>
+#include <QLocale>
 #include <QTime>
+#include <algorithm>
 
 #if defined(Q_OS_MACOS)
 #include "MacOSSoundManager.h"
@@ -94,6 +97,19 @@ void SoundManagerBase::requestDeviceList()
 	int recommended = -1;
 	
 	populateDeviceList(devices, recommended);
+
+	// Group by role (Default -> Loopback -> Input), then sort alphabetically
+	// (case-insensitive and number-aware, e.g. "In 2" < "In 10"); entries are matched by id.
+	// Fall back from the C/POSIX locale so numeric collation is active under LANG=C / C.UTF-8 too.
+	const QLocale locale;
+	QCollator collator(locale.language() == QLocale::C ? QLocale(QLocale::English) : locale);
+	collator.setNumericMode(true);
+	collator.setCaseSensitivity(Qt::CaseInsensitive);
+	std::stable_sort(devices.begin(), devices.end(), [&collator](const SoundManagerDeviceInfo &a, const SoundManagerDeviceInfo &b) {
+		if (a.kind != b.kind)
+			return a.kind < b.kind;
+		return collator.compare(a.name, b.name) < 0;
+	});
 
 	emit deviceList(devices, recommended);
 }

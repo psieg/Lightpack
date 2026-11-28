@@ -31,10 +31,19 @@
 #include "SoundVisualizer.hpp"
 
 struct SoundManagerDeviceInfo {
-	SoundManagerDeviceInfo(){ this->name = QLatin1String(""); this->id = -1; }
-	SoundManagerDeviceInfo(const QString& name, int id){ this->name = name; this->id = id; }
+	enum Kind {
+		Default = 0,
+		Loopback = 1,
+		Input = 2
+	};
+
+	SoundManagerDeviceInfo() : name(QLatin1String("")), id(-1), kind(Input) {}
+	SoundManagerDeviceInfo(const QString& name, int id, Kind kind = Input)
+		: name(name), id(id), kind(kind) {}
+
 	QString name;
 	int id;
+	Kind kind;
 };
 Q_DECLARE_METATYPE(SoundManagerDeviceInfo);
 

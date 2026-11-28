@@ -653,29 +653,29 @@ bool MacOSSoundManager::init() {
 void MacOSSoundManager::populateDeviceList(QList<SoundManagerDeviceInfo>& deviceList, int& recommendedIdx)
 {
 	__block QList<SoundManagerDeviceInfo>& devices = deviceList;
-	__block int& recommended = recommendedIdx;
-
-	__block AVCaptureDevice *defaultDevice = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeAudio];
+	__block bool hasCompatible = false;
 
 	[[AVCaptureDevice devicesWithMediaType:AVMediaTypeAudio] enumerateObjectsUsingBlock:^(AVCaptureDevice* device, NSUInteger index, BOOL *stop)
 	{
 		Q_UNUSED(stop);
 		BOOL compatible = [device isCompatible];
+		if (compatible)
+			hasCompatible = true;
 
-		QString name = QString(device.localizedName.UTF8String);
+		QString name = QString::fromUtf8(device.localizedName.UTF8String);
 		if (!compatible)
 			name += tr(" (not supported)");
 
-		devices.append(SoundManagerDeviceInfo(name, index));
-
-		if (device == defaultDevice && compatible)
-			recommended = index;
-		else if (compatible)
-			recommended = index;
+		devices.append(SoundManagerDeviceInfo(name, static_cast<int>(index), SoundManagerDeviceInfo::Input));
 	}];
 
-	if (recommended == -1)
+	if (hasCompatible) {
+		devices.prepend(SoundManagerDeviceInfo(tr("Default device"), -1, SoundManagerDeviceInfo::Default));
+		recommendedIdx = -1;
+	} else {
+		recommendedIdx = -1;
 		qCritical() << Q_FUNC_INFO << "No supported devices (LPCM, 44100Hz, 16/24/32 BPC)";
+	}
 }
 
 void MacOSSoundManager::start(bool isEnabled)
@@ -702,38 +702,44 @@ void MacOSSoundManager::start(bool isEnabled)
 		NSArray* devices = [AVCaptureDevice devicesWithMediaType:AVMediaTypeAudio];
 		AVCaptureDevice* device = nil;
 
-		if (m_device == -1 || (int)devices.count <= m_device) {
-			// Fallback: first supported device (recommended)
-			for (AVCaptureDevice* d in devices) {
-				if (d.isCompatible) {
-					device = d;
-					break;
-				}
-			}
-			
-			if (device == nil) {
-				qWarning() << Q_FUNC_INFO << "No saved device. No auto fallback device found.";
+		if (m_device >= 0 && m_device < (int)devices.count) {
+			AVCaptureDevice* selected = devices[m_device];
+			if (selected.isCompatible) {
+				device = selected;
 			} else {
-				DEBUG_LOW_LEVEL << Q_FUNC_INFO << "No saved device. Falling back to first supported device: " << device.description.UTF8String << " (" << device.activeFormat.description.UTF8String << ")";
-				m_device = [devices indexOfObject:device];
+				qWarning() << Q_FUNC_INFO << "Selected device is not supported:" << selected.description.UTF8String << "(" << selected.activeFormat.description.UTF8String << ") - falling back to default device";
 			}
-		} else {
-			device = devices[m_device];
-			if (!device.isCompatible) {
-				qCritical() << Q_FUNC_INFO << "Selected device is not supported: " << device.description.UTF8String << " (" << device.activeFormat.description.UTF8String << ")";
-				return;
-			}
+		} else if (m_device != -1) {
+			qWarning() << Q_FUNC_INFO << "Saved device index" << m_device << "out of range - falling back to default device";
 		}
 
-		if (device)
-		{
-			if (![_capture setCaptureDevice:device])
-			{
-				qCritical() << Q_FUNC_INFO << "Failed to set device: " << device.description.UTF8String << " (" << device.activeFormat.description.UTF8String << ")";
+		if (device == nil) {
+			AVCaptureDevice* defaultDevice = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeAudio];
+			if (defaultDevice && defaultDevice.isCompatible) {
+				device = defaultDevice;
+			} else {
+				for (AVCaptureDevice* d in devices) {
+					if (d.isCompatible) {
+						device = d;
+						break;
+					}
+				}
+			}
+
+			if (device == nil) {
+				qWarning() << Q_FUNC_INFO << "No supported capture device found.";
+				m_isEnabled = false;
 				return;
 			}
-			[_capture start];
+			DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Using default/fallback capture device:" << device.description.UTF8String << "(" << device.activeFormat.description.UTF8String << ")";
 		}
+
+		if (![_capture setCaptureDevice:device]) {
+			qCritical() << Q_FUNC_INFO << "Failed to set device:" << device.description.UTF8String << "(" << device.activeFormat.description.UTF8String << ")";
+			m_isEnabled = false;
+			return;
+		}
+		[_capture start];
 	}
 	else
 	{

@@ -225,7 +225,7 @@ void PulseAudioSoundManager::addDevice(const pa_source_info *l, int eol)
 void PulseAudioSoundManager::populatePulseaudioDeviceList()
 {
 	m_devices.clear();
-	m_devices.push_back({QStringLiteral("Default device"), QLatin1String("")});
+	m_devices.push_back({tr("Default device"), QLatin1String("")});
 
 	pa_operation *pa_op;
 	pa_op = pa_context_get_source_info_list(m_context,
@@ -250,7 +250,9 @@ void PulseAudioSoundManager::populateDeviceList(QList<SoundManagerDeviceInfo>& d
 	populatePulseaudioDeviceList();
 	recommended = 0;
 	for (int i = 0; i < m_devices.size(); i++) {
-		devices.append(SoundManagerDeviceInfo(m_devices[i].first, i));
+		const SoundManagerDeviceInfo::Kind kind =
+			(i == 0) ? SoundManagerDeviceInfo::Default : SoundManagerDeviceInfo::Loopback;
+		devices.append(SoundManagerDeviceInfo(m_devices[i].first, i, kind));
 	}
 }
 

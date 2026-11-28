@@ -313,6 +313,7 @@ private:
 	static const int MoodLampModeIndex;
 #ifdef SOUNDVIZ_SUPPORT
 	static const int SoundVisualizeModeIndex;
+	int m_recommendedSoundVizDevice{ -1 };
 #endif
 
 	QString fimwareVersion;

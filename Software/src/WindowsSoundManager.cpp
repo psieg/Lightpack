@@ -29,7 +29,15 @@
 #include "bass.h"
 #include "basswasapi.h"
 
-#define MAX_DEVICE_ID 100
+namespace {
+// Only inputs (microphones, line-in...) and loopback devices (what an output is playing)
+// can be captured. Plain output endpoints are listed by BASSWASAPI too but are useless here.
+// Note: in BASSWASAPI, loopback devices also have BASS_DEVICE_INPUT set.
+bool isCaptureDevice(const BASS_WASAPI_DEVICEINFO &inf)
+{
+	return (inf.flags & BASS_DEVICE_ENABLED) && (inf.flags & BASS_DEVICE_INPUT);
+}
+} // namespace
 
 WindowsSoundManager::WindowsSoundManager(int hWnd, QObject *parent) : SoundManagerBase(parent)
 {
@@ -68,18 +76,23 @@ DWORD CALLBACK DuffRecording(void *buffer, DWORD length, void *user)
 
 void WindowsSoundManager::populateDeviceList(QList<SoundManagerDeviceInfo>& devices, int& recommended)
 {
-	for (int i = 0; i < MAX_DEVICE_ID; i++) {
-		BASS_WASAPI_DEVICEINFO inf;
-		if (BASS_WASAPI_GetDeviceInfo(i, &inf)) {
-			if (inf.flags & BASS_DEVICE_ENABLED) {
-				devices.append(SoundManagerDeviceInfo(inf.name, i));
+	devices.append(SoundManagerDeviceInfo(tr("Default device"), -1, SoundManagerDeviceInfo::Default));
+	recommended = -1;
 
-				if (inf.flags & BASS_DEVICE_LOOPBACK) {
-					devices.last().name.append(tr(" (loopback)"));
-					if (!recommended) recommended = i;
-				}
-			}
-		}
+	// Windows retains historical/unplugged endpoints and BASSWASAPI indexes disabled ones too,
+	// so there can be well over 100 entries; enumerate until BASS_WASAPI_GetDeviceInfo fails.
+	BASS_WASAPI_DEVICEINFO inf;
+	for (int i = 0; BASS_WASAPI_GetDeviceInfo(static_cast<DWORD>(i), &inf); i++) {
+		if (!isCaptureDevice(inf))
+			continue;
+		const bool isLoopback = (inf.flags & BASS_DEVICE_LOOPBACK) != 0;
+		QString name = QString::fromUtf8(inf.name);
+		if (isLoopback)
+			name.append(tr(" (loopback)"));
+		devices.append(SoundManagerDeviceInfo(
+			name,
+			i,
+			isLoopback ? SoundManagerDeviceInfo::Loopback : SoundManagerDeviceInfo::Input));
 	}
 }
 
@@ -102,44 +115,38 @@ void WindowsSoundManager::start(bool isEnabled)
 			}
 		}
 
-		int device = -2;
-		if (m_device == -1) {
-			// Fallback: first enabled loopback device (recommended)
-			for (int i = 0; i < MAX_DEVICE_ID; i++) {
-				BASS_WASAPI_DEVICEINFO inf;
-				if (BASS_WASAPI_GetDeviceInfo(i, &inf)) {
-					if ((inf.flags & BASS_DEVICE_ENABLED) &&
-						(inf.flags & BASS_DEVICE_LOOPBACK)) {
-						device = i;
-						break;
-					}
-				}
-			}
-			if (device == -2) {
-				qWarning() << Q_FUNC_INFO << "No saved device. No auto fallback device found.";
-			} else {
-				DEBUG_LOW_LEVEL << Q_FUNC_INFO << "No saved device. Falling back to first enabled loopback: " << device;
-			}
-		} else {
+		int device = -1;
+		if (m_device != -1) {
 			BASS_WASAPI_DEVICEINFO inf;
-			if (BASS_WASAPI_GetDeviceInfo(m_device, &inf)) {
-				if (!(inf.flags & BASS_DEVICE_ENABLED)) {
-					qCritical() << Q_FUNC_INFO << "Selected device is not enabled!";
-					return;
-				}
-				if (!(inf.flags & BASS_DEVICE_LOOPBACK)) {
-					qWarning() << Q_FUNC_INFO << "Selected device is not a loopback device";
-				}
+			if (m_device < 0 || !BASS_WASAPI_GetDeviceInfo(static_cast<DWORD>(m_device), &inf)) {
+				qWarning() << Q_FUNC_INFO << "Unable to get device info for" << m_device << "- falling back to default device";
+			} else if (!(inf.flags & BASS_DEVICE_ENABLED)) {
+				qWarning() << Q_FUNC_INFO << "Selected device" << m_device << "is not enabled - falling back to default device";
+			} else if (!(inf.flags & BASS_DEVICE_INPUT)) {
+				qWarning() << Q_FUNC_INFO << "Selected device" << m_device << "is an output, which can't be captured - falling back to default device";
 			} else {
-				qCritical() << Q_FUNC_INFO << "Unable to get device info for" << m_device;
-				return;
+				device = m_device;
 			}
-			device = m_device;
 		}
 
 		// initialize input WASAPI device
-		if (!BASS_WASAPI_Init(device, 0, 0, BASS_WASAPI_BUFFER, 1, 0.1f, &DuffRecording, NULL)) {
+		bool inited = false;
+		if (device >= 0) {
+			inited = BASS_WASAPI_Init(device, 0, 0, BASS_WASAPI_BUFFER, 1, 0.1f, &DuffRecording, NULL);
+		} else {
+			// BASSWASAPI virtual devices: -3 = default loopback input, -2 = default recording input
+			inited = BASS_WASAPI_Init(-3, 0, 0, BASS_WASAPI_BUFFER, 1, 0.1f, &DuffRecording, NULL);
+			if (!inited) {
+				qWarning() << Q_FUNC_INFO << "Default loopback device unavailable (" << BASS_ErrorGetCode() << "), trying default input device";
+				inited = BASS_WASAPI_Init(-2, 0, 0, BASS_WASAPI_BUFFER, 1, 0.1f, &DuffRecording, NULL);
+			}
+			if (inited)
+				DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Using default WASAPI capture device:" << BASS_WASAPI_GetDevice();
+		}
+
+		if (!inited) {
 			qCritical() << Q_FUNC_INFO << "Can't initialize WASAPI device" << BASS_ErrorGetCode();
+			m_isEnabled = false;
 			return;
 		}
 

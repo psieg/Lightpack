@@ -999,15 +999,25 @@ void SettingsWindow::updateAvailableSoundVizDevices(const QList<SoundManagerDevi
 {
 	ui->comboBox_SoundVizDevice->blockSignals(true);
 	ui->comboBox_SoundVizDevice->clear();
+	m_recommendedSoundVizDevice = recommended;
 	int selectedDevice = Settings::getSoundVisualizerDevice();
 	if (selectedDevice == -1) selectedDevice = recommended;
 	int selectIndex = -1;
+	int recommendedIndex = -1;
 	for (int i = 0; i < devices.size(); i++) {
+		if (i > 0 && devices[i].kind != devices[i - 1].kind)
+			ui->comboBox_SoundVizDevice->insertSeparator(ui->comboBox_SoundVizDevice->count());
+		const int itemIndex = ui->comboBox_SoundVizDevice->count();
 		ui->comboBox_SoundVizDevice->addItem(devices[i].name, devices[i].id);
 		if (devices[i].id == selectedDevice) {
-			selectIndex = i;
+			selectIndex = itemIndex;
+		}
+		if (devices[i].id == recommended) {
+			recommendedIndex = itemIndex;
 		}
 	}
+	if (selectIndex == -1)
+		selectIndex = recommendedIndex;
 	ui->comboBox_SoundVizDevice->setCurrentIndex(selectIndex);
 	ui->comboBox_SoundVizDevice->blockSignals(false);
 }
@@ -1517,8 +1527,11 @@ void SettingsWindow::onMoodLampLiquidMode_Toggled(bool checked)
 void SettingsWindow::onSoundVizDevice_currentIndexChanged(int index)
 {
 	if (!updatingFromSettings) {
-		DEBUG_MID_LEVEL << Q_FUNC_INFO << index << ui->comboBox_SoundVizDevice->currentData().toInt();
-		Settings::setSoundVisualizerDevice(ui->comboBox_SoundVizDevice->currentData().toInt());
+		const QVariant data = ui->comboBox_SoundVizDevice->itemData(index);
+		if (!data.isValid())
+			return;
+		DEBUG_MID_LEVEL << Q_FUNC_INFO << index << data.toInt();
+		Settings::setSoundVisualizerDevice(data.toInt());
 	}
 }
 
@@ -1960,12 +1973,26 @@ void SettingsWindow::updateUiFromSettings()
 	}
 
 #ifdef SOUNDVIZ_SUPPORT
+	int selectedSoundVizDevice = Settings::getSoundVisualizerDevice();
+	if (selectedSoundVizDevice == -1)
+		selectedSoundVizDevice = m_recommendedSoundVizDevice;
+	int selectSoundVizIndex = -1;
+	int recommendedSoundVizIndex = -1;
 	for (int i = 0; i < ui->comboBox_SoundVizDevice->count(); i++) {
-		if (ui->comboBox_SoundVizDevice->itemData(i).toInt() == Settings::getSoundVisualizerDevice()) {
-			ui->comboBox_SoundVizDevice->setCurrentIndex(i);
-			break;
+		const QVariant itemData = ui->comboBox_SoundVizDevice->itemData(i);
+		if (!itemData.isValid())
+			continue;
+		const int deviceId = itemData.toInt();
+		if (deviceId == selectedSoundVizDevice) {
+			selectSoundVizIndex = i;
+		}
+		if (deviceId == m_recommendedSoundVizDevice) {
+			recommendedSoundVizIndex = i;
 		}
 	}
+	if (selectSoundVizIndex == -1)
+		selectSoundVizIndex = recommendedSoundVizIndex;
+	ui->comboBox_SoundVizDevice->setCurrentIndex(selectSoundVizIndex);
 
 	for (int i = 0; i < ui->comboBox_SoundVizVisualizer->count(); i++) {
 		if (ui->comboBox_SoundVizVisualizer->itemData(i).toInt() == Settings::getSoundVisualizerVisualizer()) {
