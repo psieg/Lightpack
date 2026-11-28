@@ -44,6 +44,12 @@ Wizard::Wizard(bool isInitFromSettings, QWidget *parent) :
 	_transSettings = new TransientSettings;
 
 	_ui->setupUi(this);
+#ifdef Q_OS_WIN
+	// Avoid QWizard::AeroStyle on Windows (QTBUG-123853): it hardcodes a white
+	// page background and blue title, breaking dark mode. Calling setWizardStyle()
+	// unconditionally also clears QWizard's vistaInitPending flag before show().
+	setWizardStyle(ModernStyle);
+#endif
 	this->setPage(Page_LightpackDiscovery, new LightpackDiscoveryPage(_isInitFromSettings, _transSettings) );
 	this->setPage(Page_ChooseDevice, new SelectDevicePage(_isInitFromSettings, _transSettings) );
 	this->setPage(Page_ConfigureDevice, new ConfigureDevicePage(_isInitFromSettings, _transSettings) );
