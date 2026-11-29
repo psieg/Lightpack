@@ -83,6 +83,16 @@ float* SoundManagerBase::fft() const
 	return m_fft;
 }
 
+QString SoundManagerBase::defaultOutputDeviceName()
+{
+	return tr("Default output (loopback)");
+}
+
+QString SoundManagerBase::defaultInputDeviceName()
+{
+	return tr("Default input");
+}
+
 void SoundManagerBase::requestDeviceList()
 {
 	if (!m_isInited)
@@ -100,6 +110,7 @@ void SoundManagerBase::requestDeviceList()
 
 	// Group by role (Default -> Loopback -> Input), then sort alphabetically
 	// (case-insensitive and number-aware, e.g. "In 2" < "In 10"); entries are matched by id.
+	// Keep insertion order for Default entries so Default output (loopback) stays before Default input.
 	// Fall back from the C/POSIX locale so numeric collation is active under LANG=C / C.UTF-8 too.
 	const QLocale locale;
 	QCollator collator(locale.language() == QLocale::C ? QLocale(QLocale::English) : locale);
@@ -108,6 +119,8 @@ void SoundManagerBase::requestDeviceList()
 	std::stable_sort(devices.begin(), devices.end(), [&collator](const SoundManagerDeviceInfo &a, const SoundManagerDeviceInfo &b) {
 		if (a.kind != b.kind)
 			return a.kind < b.kind;
+		if (a.kind == SoundManagerDeviceInfo::Default)
+			return false;
 		return collator.compare(a.name, b.name) < 0;
 	});
 
@@ -180,7 +193,8 @@ void SoundManagerBase::settingsProfileChanged(const QString &profileName)
 
 void SoundManagerBase::initFromSettings()
 {
-	m_device = Settings::getSoundVisualizerDevice();
+	if (const int device = Settings::getSoundVisualizerDevice(); m_device != device)
+		setDevice(device);
 
 	setVisualizer(Settings::getSoundVisualizerVisualizer());
 

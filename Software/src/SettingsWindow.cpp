@@ -44,6 +44,7 @@
 #include <QStringBuilder>
 #include <QScrollBar>
 #include <QMessageBox>
+#include <QStandardItemModel>
 #ifdef Q_OS_WIN
 #include "WinUtils.hpp"
 #endif
@@ -59,6 +60,31 @@ namespace {
 const QString BaudrateWarningSign = QStringLiteral(" <b>!!!</b>");
 #else
 const QString BaudrateWarningSign = QStringLiteral(" ⚠️");
+#endif
+
+#ifdef SOUNDVIZ_SUPPORT
+int findSoundVizDeviceIndex(const QComboBox *comboBox, int recommendedId)
+{
+	int selectedDevice = Settings::getSoundVisualizerDevice();
+	if (selectedDevice == -1)
+		selectedDevice = recommendedId;
+	int selectIndex = -1;
+	int recommendedIndex = -1;
+	const QAbstractItemModel *model = comboBox->model();
+	for (int i = 0; i < comboBox->count(); i++) {
+		if (model && !(model->index(i, 0).flags() & Qt::ItemIsEnabled))
+			continue;
+		const QVariant itemData = comboBox->itemData(i);
+		if (!itemData.isValid())
+			continue;
+		const int deviceId = itemData.toInt();
+		if (deviceId == selectedDevice)
+			selectIndex = i;
+		if (deviceId == recommendedId)
+			recommendedIndex = i;
+	}
+	return selectIndex != -1 ? selectIndex : recommendedIndex;
+}
 #endif
 }
 const QString SettingsWindow::DeviceFirmvareVersionUndef = QStringLiteral("undef");
@@ -390,6 +416,11 @@ void SettingsWindow::changeEvent(QEvent *e)
 
 
 		ui->comboBox_Language->setItemText(0, tr("System default"));
+
+#ifdef SOUNDVIZ_SUPPORT
+		if (ui->comboBox_SoundVizDevice->count() > 0)
+			emit requestSoundVizDevices();
+#endif
 
 		updateStatusBar();
 
@@ -1000,25 +1031,18 @@ void SettingsWindow::updateAvailableSoundVizDevices(const QList<SoundManagerDevi
 	ui->comboBox_SoundVizDevice->blockSignals(true);
 	ui->comboBox_SoundVizDevice->clear();
 	m_recommendedSoundVizDevice = recommended;
-	int selectedDevice = Settings::getSoundVisualizerDevice();
-	if (selectedDevice == -1) selectedDevice = recommended;
-	int selectIndex = -1;
-	int recommendedIndex = -1;
+	QStandardItemModel *model = qobject_cast<QStandardItemModel *>(ui->comboBox_SoundVizDevice->model());
 	for (int i = 0; i < devices.size(); i++) {
 		if (i > 0 && devices[i].kind != devices[i - 1].kind)
 			ui->comboBox_SoundVizDevice->insertSeparator(ui->comboBox_SoundVizDevice->count());
 		const int itemIndex = ui->comboBox_SoundVizDevice->count();
 		ui->comboBox_SoundVizDevice->addItem(devices[i].name, devices[i].id);
-		if (devices[i].id == selectedDevice) {
-			selectIndex = itemIndex;
-		}
-		if (devices[i].id == recommended) {
-			recommendedIndex = itemIndex;
+		if (!devices[i].supported && model) {
+			if (QStandardItem *item = model->item(itemIndex))
+				item->setFlags(item->flags() & ~(Qt::ItemIsEnabled | Qt::ItemIsSelectable));
 		}
 	}
-	if (selectIndex == -1)
-		selectIndex = recommendedIndex;
-	ui->comboBox_SoundVizDevice->setCurrentIndex(selectIndex);
+	ui->comboBox_SoundVizDevice->setCurrentIndex(findSoundVizDeviceIndex(ui->comboBox_SoundVizDevice, recommended));
 	ui->comboBox_SoundVizDevice->blockSignals(false);
 }
 
@@ -1527,6 +1551,8 @@ void SettingsWindow::onMoodLampLiquidMode_Toggled(bool checked)
 void SettingsWindow::onSoundVizDevice_currentIndexChanged(int index)
 {
 	if (!updatingFromSettings) {
+		if (index < 0 || !(ui->comboBox_SoundVizDevice->model()->index(index, 0).flags() & Qt::ItemIsEnabled))
+			return;
 		const QVariant data = ui->comboBox_SoundVizDevice->itemData(index);
 		if (!data.isValid())
 			return;
@@ -1973,26 +1999,7 @@ void SettingsWindow::updateUiFromSettings()
 	}
 
 #ifdef SOUNDVIZ_SUPPORT
-	int selectedSoundVizDevice = Settings::getSoundVisualizerDevice();
-	if (selectedSoundVizDevice == -1)
-		selectedSoundVizDevice = m_recommendedSoundVizDevice;
-	int selectSoundVizIndex = -1;
-	int recommendedSoundVizIndex = -1;
-	for (int i = 0; i < ui->comboBox_SoundVizDevice->count(); i++) {
-		const QVariant itemData = ui->comboBox_SoundVizDevice->itemData(i);
-		if (!itemData.isValid())
-			continue;
-		const int deviceId = itemData.toInt();
-		if (deviceId == selectedSoundVizDevice) {
-			selectSoundVizIndex = i;
-		}
-		if (deviceId == m_recommendedSoundVizDevice) {
-			recommendedSoundVizIndex = i;
-		}
-	}
-	if (selectSoundVizIndex == -1)
-		selectSoundVizIndex = recommendedSoundVizIndex;
-	ui->comboBox_SoundVizDevice->setCurrentIndex(selectSoundVizIndex);
+	ui->comboBox_SoundVizDevice->setCurrentIndex(findSoundVizDeviceIndex(ui->comboBox_SoundVizDevice, m_recommendedSoundVizDevice));
 
 	for (int i = 0; i < ui->comboBox_SoundVizVisualizer->count(); i++) {
 		if (ui->comboBox_SoundVizVisualizer->itemData(i).toInt() == Settings::getSoundVisualizerVisualizer()) {

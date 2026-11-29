@@ -37,13 +37,18 @@ struct SoundManagerDeviceInfo {
 		Input = 2
 	};
 
-	SoundManagerDeviceInfo() : name(QLatin1String("")), id(-1), kind(Input) {}
-	SoundManagerDeviceInfo(const QString& name, int id, Kind kind = Input)
-		: name(name), id(id), kind(kind) {}
+	static constexpr int DefaultOutputId = -1;
+	static constexpr int DefaultInputId = -2;
+
+	SoundManagerDeviceInfo()
+		: name(QLatin1String("")), id(DefaultOutputId), kind(Input), supported(true) {}
+	SoundManagerDeviceInfo(const QString& name, int id, Kind kind = Input, bool supported = true)
+		: name(name), id(id), kind(kind), supported(supported) {}
 
 	QString name;
 	int id;
 	Kind kind;
+	bool supported;
 };
 Q_DECLARE_METATYPE(SoundManagerDeviceInfo);
 
@@ -86,6 +91,8 @@ public slots:
 	void setSendDataOnlyIfColorsChanged(bool state);
 
 protected:
+	static QString defaultOutputDeviceName();
+	static QString defaultInputDeviceName();
 	virtual bool init() = 0;
 	void initColors(int numberOfLeds);
 	virtual void populateDeviceList(QList<SoundManagerDeviceInfo>& devices, int& recommended) = 0;

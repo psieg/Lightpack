@@ -666,14 +666,14 @@ void MacOSSoundManager::populateDeviceList(QList<SoundManagerDeviceInfo>& device
 		if (!compatible)
 			name += tr(" (not supported)");
 
-		devices.append(SoundManagerDeviceInfo(name, static_cast<int>(index), SoundManagerDeviceInfo::Input));
+		devices.append(SoundManagerDeviceInfo(name, static_cast<int>(index), SoundManagerDeviceInfo::Input, static_cast<bool>(compatible)));
 	}];
 
 	if (hasCompatible) {
-		devices.prepend(SoundManagerDeviceInfo(tr("Default device"), -1, SoundManagerDeviceInfo::Default));
-		recommendedIdx = -1;
+		devices.prepend(SoundManagerDeviceInfo(defaultInputDeviceName(), SoundManagerDeviceInfo::DefaultOutputId, SoundManagerDeviceInfo::Default));
+		recommendedIdx = SoundManagerDeviceInfo::DefaultOutputId;
 	} else {
-		recommendedIdx = -1;
+		recommendedIdx = SoundManagerDeviceInfo::DefaultOutputId;
 		qCritical() << Q_FUNC_INFO << "No supported devices (LPCM, 44100Hz, 16/24/32 BPC)";
 	}
 }
@@ -707,10 +707,10 @@ void MacOSSoundManager::start(bool isEnabled)
 			if (selected.isCompatible) {
 				device = selected;
 			} else {
-				qWarning() << Q_FUNC_INFO << "Selected device is not supported:" << selected.description.UTF8String << "(" << selected.activeFormat.description.UTF8String << ") - falling back to default device";
+				qWarning() << Q_FUNC_INFO << "Selected device is not supported:" << selected.description.UTF8String << "(" << selected.activeFormat.description.UTF8String << ") - falling back to default input";
 			}
-		} else if (m_device != -1) {
-			qWarning() << Q_FUNC_INFO << "Saved device index" << m_device << "out of range - falling back to default device";
+		} else if (m_device != SoundManagerDeviceInfo::DefaultOutputId) {
+			qWarning() << Q_FUNC_INFO << "Saved device index" << m_device << "out of range - falling back to default input";
 		}
 
 		if (device == nil) {

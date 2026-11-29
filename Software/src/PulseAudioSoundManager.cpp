@@ -28,7 +28,6 @@
 #include "debug.h"
 
 #include <algorithm>
-#include <cassert>
 #include <cstring>
 
 #ifndef M_PI
@@ -214,46 +213,104 @@ static void pa_devicelist_cb(pa_context *c, const pa_source_info *l, int eol, vo
 
 void PulseAudioSoundManager::addDevice(const pa_source_info *l, int eol)
 {
-	if (eol > 0) {
+	if (eol != 0 || !l) {
 		pa_threaded_mainloop_signal(m_main_loop, 0);
 		return;
 	}
-	if (l->monitor_of_sink != PA_INVALID_INDEX)
-		m_devices.push_back({l->description, l->name});
+	if (!l->name || l->name[0] == '\0')
+		return;
+	const SoundManagerDeviceInfo::Kind kind = (l->monitor_of_sink != PA_INVALID_INDEX)
+		? SoundManagerDeviceInfo::Loopback
+		: SoundManagerDeviceInfo::Input;
+	const char *desc = (l->description && l->description[0] != '\0') ? l->description : l->name;
+	m_devices.push_back({QString::fromUtf8(desc), QString::fromUtf8(l->name), kind});
 }
 
 void PulseAudioSoundManager::populatePulseaudioDeviceList()
 {
 	m_devices.clear();
-	m_devices.push_back({tr("Default device"), QLatin1String("")});
+	if (!m_main_loop || !m_context)
+		return;
 
-	pa_operation *pa_op;
-	pa_op = pa_context_get_source_info_list(m_context,
-		pa_devicelist_cb, this);
-
-	for (;;) {
-		switch (pa_operation_get_state(pa_op)) {
-		case PA_OPERATION_RUNNING:
-			pa_threaded_mainloop_wait(m_main_loop);
-			continue;
-		case PA_OPERATION_CANCELLED:
-		case PA_OPERATION_DONE:
-		default:
+	pa_threaded_mainloop_lock(m_main_loop);
+	if (m_pa_ready == 1) {
+		pa_operation *pa_op = pa_context_get_source_info_list(m_context, pa_devicelist_cb, this);
+		if (pa_op) {
+			while (pa_operation_get_state(pa_op) == PA_OPERATION_RUNNING) {
+				if (m_pa_ready != 1 || !m_cont) {
+					pa_operation_cancel(pa_op);
+					break;
+				}
+				pa_threaded_mainloop_wait(m_main_loop);
+			}
 			pa_operation_unref(pa_op);
-			return;
 		}
 	}
+	pa_threaded_mainloop_unlock(m_main_loop);
+
+	// Keep sink monitors (id = 1..M) ahead of physical inputs (id = M+1..M+K)
+	// so existing saved monitor indices stay stable across upgrades.
+	std::stable_partition(m_devices.begin(), m_devices.end(), [](const PulseDevice &d) {
+		return d.kind == SoundManagerDeviceInfo::Loopback;
+	});
 }
 
 void PulseAudioSoundManager::populateDeviceList(QList<SoundManagerDeviceInfo>& devices, int& recommended)
 {
 	populatePulseaudioDeviceList();
-	recommended = 0;
+	devices.append(SoundManagerDeviceInfo(defaultOutputDeviceName(), SoundManagerDeviceInfo::DefaultOutputId, SoundManagerDeviceInfo::Default));
+	devices.append(SoundManagerDeviceInfo(defaultInputDeviceName(), SoundManagerDeviceInfo::DefaultInputId, SoundManagerDeviceInfo::Default));
+	recommended = SoundManagerDeviceInfo::DefaultOutputId;
 	for (int i = 0; i < m_devices.size(); i++) {
-		const SoundManagerDeviceInfo::Kind kind =
-			(i == 0) ? SoundManagerDeviceInfo::Default : SoundManagerDeviceInfo::Loopback;
-		devices.append(SoundManagerDeviceInfo(m_devices[i].first, i, kind));
+		devices.append(SoundManagerDeviceInfo(m_devices[i].description, i + 1, m_devices[i].kind));
 	}
+}
+
+namespace {
+void cleanupStream(pa_stream *&stream)
+{
+	if (!stream)
+		return;
+	pa_stream_set_state_callback(stream, nullptr, nullptr);
+	pa_stream_set_read_callback(stream, nullptr, nullptr);
+	pa_stream_disconnect(stream);
+	pa_stream_unref(stream);
+	stream = nullptr;
+}
+} // namespace
+
+bool PulseAudioSoundManager::connectRecordStream(const QByteArray &sourceName, const pa_buffer_attr &bufferAttr)
+{
+	m_stream = pa_stream_new(m_context, "Prismatik", &m_ss, nullptr);
+	if (!m_stream)
+		return false;
+
+	pa_stream_set_state_callback(m_stream, stream_state_cb, this);
+	pa_stream_set_read_callback(m_stream, stream_read_cb, this);
+
+	const char *dev = sourceName.isEmpty() ? nullptr : sourceName.constData();
+	const int ret = pa_stream_connect_record(m_stream, dev, &bufferAttr, PA_STREAM_ADJUST_LATENCY);
+	if (ret != PA_OK) {
+		qWarning() << Q_FUNC_INFO << "Pulseaudio failed to connect to device" << sourceName << ":" << pa_strerror(ret);
+	} else {
+		for (;;) {
+			const pa_stream_state_t stream_state = pa_stream_get_state(m_stream);
+			if (stream_state == PA_STREAM_READY)
+				return true;
+			if (!PA_STREAM_IS_GOOD(stream_state)) {
+				qWarning() << Q_FUNC_INFO << "Pulseaudio stream failed to connect to device" << sourceName << "state:" << stream_state;
+				break;
+			}
+			if (m_pa_ready != 1 || !m_cont) {
+				qWarning() << Q_FUNC_INFO << "Pulseaudio context lost while connecting to device" << sourceName;
+				break;
+			}
+			pa_threaded_mainloop_wait(m_main_loop);
+		}
+	}
+
+	cleanupStream(m_stream);
+	return false;
 }
 
 void PulseAudioSoundManager::stream_state_cb(pa_stream *s, void *userdata)
@@ -273,8 +330,6 @@ void PulseAudioSoundManager::context_state_cb(pa_context *c, void *userdata)
 
 void PulseAudioSoundManager::start(bool isEnabled)
 {
-	int ret;
-
 	if (m_isEnabled == isEnabled)
 		return;
 
@@ -292,14 +347,6 @@ void PulseAudioSoundManager::start(bool isEnabled)
 
 		if (!m_stream)
 		{
-			pa_threaded_mainloop_lock(m_main_loop);
-			m_stream = pa_stream_new(m_context, "Prismatik", &m_ss, nullptr);
-
-			if (!m_stream)
-				goto unlock_and_fail;
-
-			pa_stream_set_state_callback(m_stream, stream_state_cb, this);
-
 			// Sets individual read callback fragsize but recording itself
 			// still "lags" ~1sec (read_cb is called in bursts) without
 			// PA_STREAM_ADJUST_LATENCY
@@ -310,35 +357,39 @@ void PulseAudioSoundManager::start(bool isEnabled)
 			buffer_attr.minreq = (uint32_t) -1;
 			buffer_attr.fragsize = pa_usec_to_bytes(m_buffering * 1000, &m_ss);
 
-			pa_stream_set_read_callback(m_stream, stream_read_cb, this);
-
-			QString dev;
-			if (m_device > 0 && m_device < m_devices.size()) {
-				dev = m_devices[m_device].second;
-				qInfo() << "Pulseaudio device:" << m_devices[m_device].first;
+			QByteArray sourceName;
+			bool useSavedDevice = false;
+			if (m_device == SoundManagerDeviceInfo::DefaultOutputId) {
+				sourceName = QByteArrayLiteral("@DEFAULT_MONITOR@");
+				qInfo() << "Pulseaudio device: Default output (loopback)";
+			} else if (m_device == SoundManagerDeviceInfo::DefaultInputId) {
+				sourceName = QByteArrayLiteral("@DEFAULT_SOURCE@");
+				qInfo() << "Pulseaudio device: Default input";
+			} else if (m_device >= 1 && m_device <= m_devices.size()) {
+				const PulseDevice &dev = m_devices[m_device - 1];
+				sourceName = dev.name.toUtf8();
+				useSavedDevice = true;
+				qInfo() << "Pulseaudio device:" << dev.description;
 			} else {
-				qInfo() << "Pulseaudio device: Default device";
+				if (m_device != 0)
+					qWarning() << Q_FUNC_INFO << "Saved device index" << m_device << "out of range - falling back to default output (loopback)";
+				else
+					qInfo() << "Pulseaudio device: Default output (loopback)";
+				sourceName = QByteArrayLiteral("@DEFAULT_MONITOR@");
 			}
 
-			ret = pa_stream_connect_record(m_stream, !dev.isEmpty() ? dev.toUtf8().constData() : nullptr, &buffer_attr, PA_STREAM_ADJUST_LATENCY);
-
-			if (ret != PA_OK) {
-				qCritical() << "Pulseaudio failed to connect to device" << (!dev.isEmpty() ? dev : QStringLiteral("Default device"));
-				goto unlock_and_fail;
+			pa_threaded_mainloop_lock(m_main_loop);
+			bool connected = connectRecordStream(sourceName, buffer_attr);
+			if (!connected && useSavedDevice) {
+				qWarning() << Q_FUNC_INFO << "Pulseaudio failed to connect to saved device" << sourceName << "- falling back to default output (loopback)";
+				connected = connectRecordStream(QByteArrayLiteral("@DEFAULT_MONITOR@"), buffer_attr);
 			}
-
-			// Wait for the stream to be ready
-			for(;;) {
-				pa_stream_state_t stream_state = pa_stream_get_state(m_stream);
-				assert(PA_STREAM_IS_GOOD(stream_state));
-				if (stream_state == PA_STREAM_READY) break;
-				if (stream_state == PA_STREAM_FAILED) {
-					qCritical() << "Pulseaudio stream failed to connect to device" << dev;
-					goto unlock_and_fail;
-				}
-				pa_threaded_mainloop_wait(m_main_loop);
+			if (!connected) {
+				qCritical() << Q_FUNC_INFO << "Pulseaudio failed to connect to stream";
+				pa_threaded_mainloop_unlock(m_main_loop);
+				m_isEnabled = false;
+				return;
 			}
-
 			pa_threaded_mainloop_unlock(m_main_loop);
 		}
 
@@ -365,9 +416,11 @@ void PulseAudioSoundManager::start(bool isEnabled)
 		m_timer.stop();
 		m_pa_alive_timer.stop();
 		if (m_stream) {
-			ret = pa_stream_disconnect(m_stream);
-			pa_stream_unref(m_stream);
-			m_stream = nullptr;
+			if (m_main_loop)
+				pa_threaded_mainloop_lock(m_main_loop);
+			cleanupStream(m_stream);
+			if (m_main_loop)
+				pa_threaded_mainloop_unlock(m_main_loop);
 		}
 	}
 
@@ -377,17 +430,6 @@ void PulseAudioSoundManager::start(bool isEnabled)
 		m_visualizer->start();
 	else
 		m_visualizer->stop();
-
-	return;
-
-unlock_and_fail:
-	if (m_stream) {
-		ret = pa_stream_disconnect(m_stream);
-		pa_stream_unref(m_stream);
-		m_stream = nullptr;
-	}
-	pa_threaded_mainloop_unlock(m_main_loop);
-
 }
 
 void PulseAudioSoundManager::updateFft()

@@ -305,7 +305,7 @@ You can do it either via the gear icon of the each zone OR via the global color 
     <message>
         <location filename="../../src/MacOSSoundManager.mm" line="667"/>
         <source> (not supported)</source>
-        <translation type="unfinished">（不支持）</translation>
+        <translation>（不支持）</translation>
     </message>
 </context>
 <context>
@@ -1352,6 +1352,19 @@ Note: You can disable this message by enabling expert mode.</source>
     </message>
 </context>
 <context>
+    <name>SoundManagerBase</name>
+    <message>
+        <location filename="../../src/SoundManagerBase.cpp" line="88"/>
+        <source>Default output (loopback)</source>
+        <translation>默认输出（环路返回）</translation>
+    </message>
+    <message>
+        <location filename="../../src/SoundManagerBase.cpp" line="93"/>
+        <source>Default input</source>
+        <translation>默认输入</translation>
+    </message>
+</context>
+<context>
     <name>SysTrayIcon</name>
     <message>
         <location filename="../../src/systrayicon/SysTrayIcon.cpp" line="96"/>
@@ -1499,9 +1512,9 @@ Note: You can disable this message by enabling expert mode.</source>
 <context>
     <name>WindowsSoundManager</name>
     <message>
-        <location filename="../../src/WindowsSoundManager.cpp" line="78"/>
+        <location filename="../../src/WindowsSoundManager.cpp" line="92"/>
         <source> (loopback)</source>
-        <translation type="unfinished">（环路返回）</translation>
+        <translation>（环路返回）</translation>
     </message>
 </context>
 <context>
