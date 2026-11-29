@@ -102,6 +102,8 @@ private:
 		int startingLed{ 0 };
 	};
 	void saveMonitorSettings(MonitorSettings& settings);
+	void loadStoredMonitorSettings(MonitorSettings& settings, int screenIdx) const;
+	void storeMonitorSettings(const MonitorSettings& settings, int screenIdx) const;
 
 	QMap<int, MonitorSettings> _screens;
 	QList<GrabWidget*> _zonePool;
