@@ -1066,6 +1066,19 @@ Internally emulates the effects of f.lux, redshift, Night Light, Night Shift...<
     </message>
 </context>
 <context>
+    <name>SoundManagerBase</name>
+    <message>
+        <location filename="../../src/SoundManagerBase.cpp" line="88"/>
+        <source>Default output (loopback)</source>
+        <translation>Domyślne wyjście (pętla zwrotna)</translation>
+    </message>
+    <message>
+        <location filename="../../src/SoundManagerBase.cpp" line="93"/>
+        <source>Default input</source>
+        <translation>Domyślne wejście</translation>
+    </message>
+</context>
+<context>
     <name>SysTrayIcon</name>
     <message>
         <location filename="../../src/systrayicon/SysTrayIcon.cpp" line="96"/>
@@ -1154,9 +1167,9 @@ Internally emulates the effects of f.lux, redshift, Night Light, Night Shift...<
 <context>
     <name>WindowsSoundManager</name>
     <message>
-        <location filename="../../src/WindowsSoundManager.cpp" line="78"/>
+        <location filename="../../src/WindowsSoundManager.cpp" line="92"/>
         <source> (loopback)</source>
-        <translation type="unfinished"></translation>
+        <translation> (pętla zwrotna)</translation>
     </message>
 </context>
 <context>

@@ -31,10 +31,24 @@
 #include "SoundVisualizer.hpp"
 
 struct SoundManagerDeviceInfo {
-	SoundManagerDeviceInfo(){ this->name = QLatin1String(""); this->id = -1; }
-	SoundManagerDeviceInfo(const QString& name, int id){ this->name = name; this->id = id; }
+	enum Kind {
+		Default = 0,
+		Loopback = 1,
+		Input = 2
+	};
+
+	static constexpr int DefaultOutputId = -1;
+	static constexpr int DefaultInputId = -2;
+
+	SoundManagerDeviceInfo()
+		: name(QLatin1String("")), id(DefaultOutputId), kind(Input), supported(true) {}
+	SoundManagerDeviceInfo(const QString& name, int id, Kind kind = Input, bool supported = true)
+		: name(name), id(id), kind(kind), supported(supported) {}
+
 	QString name;
 	int id;
+	Kind kind;
+	bool supported;
 };
 Q_DECLARE_METATYPE(SoundManagerDeviceInfo);
 
@@ -77,6 +91,8 @@ public slots:
 	void setSendDataOnlyIfColorsChanged(bool state);
 
 protected:
+	static QString defaultOutputDeviceName();
+	static QString defaultInputDeviceName();
 	virtual bool init() = 0;
 	void initColors(int numberOfLeds);
 	virtual void populateDeviceList(QList<SoundManagerDeviceInfo>& devices, int& recommended) = 0;

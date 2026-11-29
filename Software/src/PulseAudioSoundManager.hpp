@@ -63,10 +63,17 @@ protected:
 	void checkPulse();
 
 private:
+	struct PulseDevice {
+		QString description;
+		QString name;
+		SoundManagerDeviceInfo::Kind kind;
+	};
+
 	void Uninit();
 	void init_buffers();
 	void process_fft();
 	void populatePulseaudioDeviceList();
+	bool connectRecordStream(const QByteArray &sourceName, const pa_buffer_attr &bufferAttr);
 
 	static void *pa_fft_thread(void *arg);
 	static void context_state_cb(pa_context *c, void *userdata);
@@ -93,7 +100,7 @@ private:
 	int m_error;
 	pa_sample_spec m_ss;
 	int m_buffering = 50;
-	QList<QPair<QString, QString>> m_devices; // buffer devices for index-to-name mapping purposes
+	QList<PulseDevice> m_devices; // buffer devices for index-to-name mapping purposes
 
 	/* Buffer */
 	std::vector<float> m_pa_buf;

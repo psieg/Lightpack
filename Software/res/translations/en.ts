@@ -1062,6 +1062,19 @@ Internally emulates the effects of f.lux, redshift, Night Light, Night Shift...<
     </message>
 </context>
 <context>
+    <name>SoundManagerBase</name>
+    <message>
+        <location filename="../../src/SoundManagerBase.cpp" line="88"/>
+        <source>Default output (loopback)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <location filename="../../src/SoundManagerBase.cpp" line="93"/>
+        <source>Default input</source>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
     <name>SysTrayIcon</name>
     <message>
         <location filename="../../src/systrayicon/SysTrayIcon.cpp" line="96"/>
