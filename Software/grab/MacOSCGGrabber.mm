@@ -61,8 +61,11 @@ namespace {
 		if (!screen.associatedData)
 			screen.associatedData = new MacOSCGScreenData();
 		((MacOSCGScreenData*)screen.associatedData)->setImageDataRefs(CGDataProviderCopyData(provider), imageRef);
-		// get pixel ratio of the actual display being grabbed
-		screen.scale = MacOSCGGrabber::getDisplayScalingRatio(display);
+		// derive pixel-to-logical scale from the actual captured image dimensions
+		const int logicalWidth = screen.screenInfo.rect.width();
+		screen.scale = logicalWidth > 0
+			? static_cast<double>(CGImageGetWidth(imageRef)) / logicalWidth
+			: MacOSCGGrabber::getDisplayScalingRatio(display);
 		screen.bytesPerRow = CGImageGetBytesPerRow(imageRef);
 		screen.imgDataSize = screen.bytesPerRow * CGImageGetHeight(imageRef);
 		screen.imgData = CFDataGetBytePtr(((MacOSCGScreenData*)screen.associatedData)->imageDataRef);

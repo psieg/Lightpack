@@ -344,7 +344,10 @@ namespace {
 			screen.associatedData = new MacOSAVScreenData;
 		((MacOSAVScreenData*)screen.associatedData)->setImageRef(imageRef);
 		screen.bytesPerRow = CVPixelBufferGetBytesPerRow(imageRef);
-		screen.scale = kScaleFactor;
+		const int logicalWidth = screen.screenInfo.rect.width();
+		screen.scale = logicalWidth > 0
+			? static_cast<double>(CVPixelBufferGetWidth(imageRef)) / logicalWidth
+			: kScaleFactor;
 		screen.imgData = (unsigned char*)CVPixelBufferGetBaseAddress(imageRef);
 		screen.imgDataSize = CVPixelBufferGetHeight(imageRef) * screen.bytesPerRow;
 	}
