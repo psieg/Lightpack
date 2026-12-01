@@ -84,14 +84,14 @@ Name: "{group}\{cm:ProgramOnTheWeb,{#MyAppName}}"; Filename: "{#MyAppURL}"; Flag
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"; Flags: excludefromshowinnewinstall
 Name: "{commondesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 Name: "{userappdata}\Microsoft\Internet Explorer\Quick Launch\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: quicklaunchicon
-Name: "{commonstartup}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: startupicon
+Name: "{commonstartup}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Check: ShouldCreateStartupIcon
 
 [Run]
 Filename: "{app}\UpdateElevate"; Parameters: "install"; Flags: runhidden
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 Filename: "https://github.com/psieg/Lightpack/wiki"; Description: "{cm:OpenWiki}"; Flags: postinstall unchecked shellexec skipifsilent runasoriginaluser
-Filename: "{sys}\schtasks.exe"; Parameters: "/create /f /RU Administrators /RL HIGHEST /SC onlogon /TN ""Prismatik with Admin Rights"" /TR ""\""{app}\{#MyAppExeName}\"""""; Tasks: adminstartuptask; Flags: runhidden
-Filename: "{sys}\schtasks.exe"; Parameters: "/delete /f /TN ""Prismatik with Admin Rights"""; Tasks: not adminstartuptask; Flags: runhidden
+Filename: "{sys}\schtasks.exe"; Parameters: "/create /f /RU Administrators /RL HIGHEST /SC onlogon /TN ""Prismatik with Admin Rights"" /TR ""\""{app}\{#MyAppExeName}\"""""; Check: ShouldCreateOrUpdateAdminTask; Flags: runhidden
+Filename: "{sys}\schtasks.exe"; Parameters: "/delete /f /TN ""Prismatik with Admin Rights"""; Check: ShouldDeleteAdminTask; Flags: runhidden
 
 [UninstallRun]
 Filename: "{app}\UpdateElevate"; Parameters: "uninstall"; Flags: runhidden
@@ -103,6 +103,7 @@ Type: files; Name: "{app}\libcrypto*.dll"
 Type: files; Name: "{app}\libssl*.dll"
 Type: files; Name: "{app}\libeay32.dll"
 Type: files; Name: "{app}\ssleay32.dll"
+Type: files; Name: "{commonstartup}\{#MyAppName}.lnk"; Check: ShouldDeleteStartupIcon
 
 [UninstallDelete]
 Name: "{app}\*.*"; Type: filesandordirs
@@ -136,6 +137,8 @@ english.IAgree =I agree
 ; https://stackoverflow.com/questions/51290580/on-inno-setup-license-page-replace-checkboxes-by-i-agree-button
 [Code]
 
+#include "startup_tasks.iss"
+
 procedure InitializeWizard();
 begin
   // Hide radio buttons and pre-select "accept", to enable "next" button
@@ -146,6 +149,8 @@ begin
     WizardForm.LicenseNotAcceptedRadio.Top +
     WizardForm.LicenseNotAcceptedRadio.Height -
     WizardForm.LicenseMemo.Top - ScaleY(5);
+
+  StartupTasksInitializeWizard();
 end;
 
 procedure CurPageChanged(CurPageID: Integer);
@@ -155,4 +160,10 @@ begin
   begin
     WizardForm.NextButton.Caption := '&I agree';
   end;
+  StartupTasksPageChanged(CurPageID);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  StartupTasksStepChanged(CurStep);
 end;
