@@ -13,6 +13,15 @@ _/_/_/_/  _/    _/_/_/  _/    _/      _/_/  _/_/_/      _/_/_/    _/_/_/  _/    
 #    Software changelog
 ===================================================================================
 
+Version 5.11.2.33
+---------------
+December 2, 2026
+
+* Fix Windows installer resurrecting broken scheduled startup tasks on update (#660)
+* Fix macOS screen scaling in AVFoundation and CoreGraphics grabbers (#628)
+* Improve sound visualizer device listing, default output/input selection, and profile switching (#658)
+* Fix unreadable setup wizard in Windows dark mode (#653, #657)
+
 Version 5.11.2.32
 ---------------
 November 22, 2026
