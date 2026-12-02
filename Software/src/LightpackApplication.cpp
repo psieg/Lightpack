@@ -27,8 +27,10 @@
 #include "LightpackApplication.hpp"
 #include "LedDeviceLightpack.hpp"
 #include "version.h"
+#include <QElapsedTimer>
 #include <QMessageBox>
 #include <QHBoxLayout>
+#include <QThread>
 #include "ApiServer.hpp"
 #include "LightpackPluginInterface.hpp"
 #include "PluginsManager.hpp"
@@ -539,8 +541,15 @@ void LightpackApplication::processCommandLineArguments()
 		if (isRunning()) {
 			DEBUG_LOW_LEVEL << "Application still running, telling it to quit";
 			sendMessage(QStringLiteral("quitForWizard"));
+			static constexpr qint64 kWizardQuitTimeoutMs = 10000;
+			QElapsedTimer waitTimer;
+			waitTimer.start();
 			while (isRunning()) {
-				QThread::sleep(200);
+				if (waitTimer.elapsed() >= kWizardQuitTimeoutMs) {
+					qWarning() << "Timed out waiting for running instance to quit before launching wizard";
+					::exit(WizardQuitTimeout_ErrorCode);
+				}
+				QThread::msleep(200);
 			}
 		}
 		bool isInitFromSettings = Settings::Initialize(m_configDirPath, false);
