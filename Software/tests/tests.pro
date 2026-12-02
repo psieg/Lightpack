@@ -146,6 +146,32 @@ unix:!macx {
     SOURCES   += ../src/hidapi/linux/hid-libusb.c
 }
 
+unix:!macx:contains(DEFINES, PULSEAUDIO_SUPPORT) {
+    CONFIG    += link_pkgconfig
+    PKGCONFIG += libpulse fftw3f
+    DEFINES   += SOUNDVIZ_SUPPORT
+    INCLUDEPATH += $${PULSEAUDIO_INC_DIR} \
+                   $${FFTW3_INC_DIR}
+    defined(PULSEAUDIO_LIB_DIR, var) {
+        LIBS += -L$${PULSEAUDIO_LIB_DIR}
+    }
+    defined(FFTW3_LIB_DIR, var) {
+        LIBS += -L$${FFTW3_LIB_DIR}
+    }
+    HEADERS += \
+        ../src/SoundManagerBase.hpp \
+        ../src/SoundVisualizer.hpp \
+        ../src/LiquidColorGenerator.hpp \
+        ../src/PulseAudioSoundManager.hpp \
+        PulseAudioSoundManagerTest.hpp
+    SOURCES += \
+        ../src/SoundManagerBase.cpp \
+        ../src/SoundVisualizer.cpp \
+        ../src/LiquidColorGenerator.cpp \
+        ../src/PulseAudioSoundManager.cpp \
+        PulseAudioSoundManagerTest.cpp
+}
+
 macx {
     # AGL.framework was removed in Xcode 26 / macOS 26 SDK (QTBUG-137687)
     QMAKE_LIBS_OPENGL = -framework OpenGL

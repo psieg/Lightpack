@@ -28,6 +28,7 @@
 #include "debug.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 
 #ifndef M_PI
@@ -469,35 +470,75 @@ void PulseAudioSoundManager::init_buffers()
 		m_output = nullptr;
 	}
 
+	m_buffer_samples = fftSize() * 2;
+	const size_t channels = std::max<size_t>(1, m_ss.channels);
+
 	/* Pulse buffer */
 	m_pa_samples_read = 0;
-	m_pa_buf.resize(m_buffer_samples * m_ss.channels);
+	m_pa_buf.resize(m_buffer_samples * channels);
 
 	/* FFTW buffer */
 	m_output = (fftwf_complex*) fftwf_alloc_complex(fftSize() + 1);
 	m_input.resize(m_buffer_samples);
-	m_plan = fftwf_plan_dft_r2c_1d(m_input.size(), m_input.data(), m_output, 0);
+	m_plan = fftwf_plan_dft_r2c_1d(static_cast<int>(m_input.size()), m_input.data(), m_output, 0);
 
-	m_weights.resize(fftSize() + 1);
-	weights_init(m_weights.data(), m_weights.size(), WINDOW_HANNING); // TODO: BASS does hanning?
+	m_weights.resize(m_buffer_samples);
+	weights_init(m_weights.data(), static_cast<int>(m_weights.size()), WINDOW_HANNING);
 }
 
 void PulseAudioSoundManager::process_fft()
 {
-	for (size_t i = 0; i < m_pa_buf.size(); i += m_ss.channels /* Mono anyway but... */) {
-		m_input[i] = m_pa_buf[i];
+	const size_t channels = std::max<size_t>(1, m_ss.channels);
+	if (!m_plan || !m_output || !m_fft
+		|| m_input.size() < m_buffer_samples
+		|| m_weights.size() < m_buffer_samples
+		|| m_pa_buf.size() < m_buffer_samples * channels)
+		return;
+
+	for (size_t i = 0; i < m_buffer_samples; i++) {
+		m_input[i] = m_pa_buf[i * channels] * m_weights[i];
 	}
 
 	fftwf_execute(m_plan);
 
-	for (size_t i = 0; i < fftSize(); i++ ) {
-		m_fft[i] = sqrtf( pow(m_output[i][0], 2) + pow(m_output[i][1], 2) ) * m_weights[i];
+	const size_t nFft = fftSize();
+	for (size_t i = 0; i < nFft; i++) {
+		const float scale = (i == 0) ? 1.0f : 2.0f;
+		m_fft[i] = std::hypotf(m_output[i][0], m_output[i][1]) * scale;
+	}
+}
+
+void PulseAudioSoundManager::consumeAudioData(const void *padata, size_t nbytes)
+{
+	constexpr size_t sizeof_sample = sizeof(decltype(m_pa_buf)::value_type); // int16_t or float or...
+	const size_t channels = std::max<size_t>(1, m_ss.channels);
+	const size_t frame_bytes = sizeof_sample * channels;
+
+	if (!padata || m_buffer_samples == 0 || m_pa_buf.size() < m_buffer_samples * channels)
+		return;
+
+	if (m_pa_samples_read >= m_buffer_samples)
+		m_pa_samples_read = 0;
+
+	const uint8_t *src = static_cast<const uint8_t *>(padata);
+	size_t remaining_frames = nbytes / frame_bytes;
+	while (remaining_frames > 0) {
+		const size_t frames_to_copy = std::min(remaining_frames, m_buffer_samples - m_pa_samples_read);
+		const size_t bytes_to_copy = frames_to_copy * frame_bytes;
+		memcpy(&m_pa_buf[m_pa_samples_read * channels], src, bytes_to_copy);
+		src += bytes_to_copy;
+		remaining_frames -= frames_to_copy;
+		m_pa_samples_read += frames_to_copy;
+
+		if (m_pa_samples_read >= m_buffer_samples) {
+			process_fft();
+			m_pa_samples_read = 0;
+		}
 	}
 }
 
 void PulseAudioSoundManager::stream_read_cb (pa_stream *p, size_t nbytes, void *userdata)
 {
-	constexpr size_t sizeof_sample = sizeof(decltype(PulseAudioSoundManager::m_pa_buf)::value_type); // int16_t or float or...
 	PulseAudioSoundManager *pa = reinterpret_cast<PulseAudioSoundManager *> (userdata);
 	const void* padata = nullptr;
 
@@ -511,25 +552,16 @@ void PulseAudioSoundManager::stream_read_cb (pa_stream *p, size_t nbytes, void *
 	if (ret != PA_OK)
 		return;
 
-	if ((!padata && nbytes /* hole */)) {
-		ret = pa_stream_drop(p);
+	if (!padata) {
+		if (nbytes > 0) { // hole
+			ret = pa_stream_drop(p);
+			if (ret != PA_OK)
+				qCritical() << Q_FUNC_INFO << "pa_stream_drop:" << pa_strerror(ret);
+		}
 		return;
 	}
 
-	// read data until buffer is full
-	size_t n_read_bytes = std::min(nbytes, (pa->m_buffer_samples - pa->m_pa_samples_read) * sizeof_sample);
-	if (n_read_bytes > 0)
-		memcpy(&pa->m_pa_buf[pa->m_pa_samples_read], padata, n_read_bytes);
-
-	pa->m_pa_samples_read += nbytes / sizeof_sample;
-
-	// if buffer is full, process FFT and read rest of the data if any
-	if (pa->m_pa_samples_read >= pa->m_buffer_samples)
-	{
-		pa->process_fft();
-		pa->m_pa_samples_read = 0;
-		memcpy(&pa->m_pa_buf[0], (uint8_t *)padata + n_read_bytes, std::min(nbytes - n_read_bytes, pa->m_buffer_samples * sizeof_sample));
-	}
+	pa->consumeAudioData(padata, nbytes);
 
 	//if copy succeeded, drop samples at pulse's side
 	ret = pa_stream_drop(p);
