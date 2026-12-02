@@ -114,6 +114,9 @@ private Q_SLOTS:
 	void testFirmwareVersionRequestedWhileOpeningIsReplayed();
 	void testOpenTimeoutRetriesCleanly();
 	void testRealDevicesSingleAckAndCleanDestructor();
+	void testDisabledLedsExcludedFromColorModifications();
+	void testDisabledLedsSkippedInDithering();
+	void testLedEnabledSettingsAndManagerUpdate();
 
 private:
 	SupportedDevices::DeviceType m_prevConnectedDevice{ SupportedDevices::DefaultDeviceType };

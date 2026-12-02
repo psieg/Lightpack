@@ -254,6 +254,7 @@ public:
 	static QPoint getLedPosition(int ledIndex);
 	static void setLedPosition(int ledIndex, QPoint position);
 	static bool isLedEnabled(int ledIndex);
+	static QList<bool> getLedEnabled();
 	static void setLedEnabled(int ledIndex, bool isEnabled);
 
 	static bool isCheckForUpdatesEnabled();
