@@ -147,16 +147,20 @@ unix:!macx {
 }
 
 unix:!macx:contains(DEFINES, PULSEAUDIO_SUPPORT) {
-    CONFIG    += link_pkgconfig
-    PKGCONFIG += libpulse fftw3f
     DEFINES   += SOUNDVIZ_SUPPORT
     INCLUDEPATH += $${PULSEAUDIO_INC_DIR} \
                    $${FFTW3_INC_DIR}
-    defined(PULSEAUDIO_LIB_DIR, var) {
+    defined(PULSEAUDIO_LIB_DIR, var):!isEmpty(PULSEAUDIO_LIB_DIR) {
         LIBS += -L$${PULSEAUDIO_LIB_DIR}
     }
-    defined(FFTW3_LIB_DIR, var) {
+    defined(FFTW3_LIB_DIR, var):!isEmpty(FFTW3_LIB_DIR) {
         LIBS += -L$${FFTW3_LIB_DIR}
+    }
+    packagesExist(libpulse fftw3f) {
+        CONFIG    += link_pkgconfig
+        PKGCONFIG += libpulse fftw3f
+    } else {
+        LIBS += -lpulse -lfftw3f
     }
     HEADERS += \
         ../src/SoundManagerBase.hpp \

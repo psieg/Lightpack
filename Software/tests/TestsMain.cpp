@@ -6,7 +6,7 @@
 #ifdef Q_OS_WIN
 #include "HooksTest.h"
 #endif
-#ifdef PULSEAUDIO_SUPPORT
+#if !defined(Q_OS_WIN) && !defined(Q_OS_MACOS) && defined(PULSEAUDIO_SUPPORT)
 #include "PulseAudioSoundManagerTest.hpp"
 #endif
 #include "LightpackCommandLineParserTest.hpp"
@@ -44,7 +44,7 @@ int main(int argc, char *argv[])
 	tests.append(new LightpackCommandLineParserTest());
 	tests.append(new LedDeviceManagerTest());
 	tests.append(new PluginHardeningTest());
-#ifdef PULSEAUDIO_SUPPORT
+#if !defined(Q_OS_WIN) && !defined(Q_OS_MACOS) && defined(PULSEAUDIO_SUPPORT)
 	tests.append(new PulseAudioSoundManagerTest());
 #endif
 

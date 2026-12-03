@@ -495,8 +495,20 @@ void PulseAudioSoundManager::process_fft()
 		|| m_pa_buf.size() < m_buffer_samples * channels)
 		return;
 
-	for (size_t i = 0; i < m_buffer_samples; i++) {
-		m_input[i] = m_pa_buf[i * channels] * m_weights[i];
+	if (channels == 1) {
+		for (size_t i = 0; i < m_buffer_samples; i++) {
+			m_input[i] = m_pa_buf[i] * m_weights[i];
+		}
+	} else {
+		const float invChannels = 1.0f / static_cast<float>(channels);
+		for (size_t i = 0; i < m_buffer_samples; i++) {
+			float sum = 0.0f;
+			const size_t base = i * channels;
+			for (size_t ch = 0; ch < channels; ch++) {
+				sum += m_pa_buf[base + ch];
+			}
+			m_input[i] = (sum * invChannels) * m_weights[i];
+		}
 	}
 
 	fftwf_execute(m_plan);
