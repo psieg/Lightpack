@@ -5,6 +5,17 @@
 #include <QSignalSpy>
 #include <QTimer>
 
+#include <cstdio>
+
+#ifdef Q_OS_LINUX
+#include <QRegularExpression>
+#include <QtSerialPort/QSerialPort>
+#include <algorithm>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <unistd.h>
+#endif
+
 #include "../src/Settings.hpp"
 #include "../src/SystemSession.hpp"
 #include "../src/LedDeviceLightpack.hpp"
@@ -810,4 +821,211 @@ void LedDeviceManagerTest::testRealDevicesSingleAckAndCleanDestructor()
 		// Destructor finished without hanging or warning
 		QVERIFY(deviceThread != nullptr);
 	}
+}
+
+namespace {
+
+class ScopedWarningCapture
+{
+public:
+	ScopedWarningCapture()
+	{
+		QMutexLocker locker(&s_mutex);
+		s_captured = &m_warnings;
+		s_prevHandler = qInstallMessageHandler(&ScopedWarningCapture::handler);
+	}
+
+	~ScopedWarningCapture()
+	{
+		QMutexLocker locker(&s_mutex);
+		qInstallMessageHandler(s_prevHandler);
+		s_captured = nullptr;
+		s_prevHandler = nullptr;
+	}
+
+	ScopedWarningCapture(const ScopedWarningCapture &) = delete;
+	ScopedWarningCapture &operator=(const ScopedWarningCapture &) = delete;
+
+	QStringList takeWarnings()
+	{
+		QMutexLocker locker(&s_mutex);
+		QStringList out = m_warnings;
+		m_warnings.clear();
+		return out;
+	}
+
+private:
+	static void handler(QtMsgType type, const QMessageLogContext &ctx, const QString &msg)
+	{
+		QtMessageHandler prev = nullptr;
+		{
+			QMutexLocker locker(&s_mutex);
+			if (type == QtWarningMsg && s_captured) {
+				s_captured->append(msg);
+				return;
+			}
+			prev = s_prevHandler;
+		}
+		if (prev) {
+			prev(type, ctx, msg);
+		} else if (type >= QtCriticalMsg) {
+			const QByteArray formatted = qFormatLogMessage(type, ctx, msg).toLocal8Bit();
+			std::fwrite(formatted.constData(), 1, static_cast<std::size_t>(formatted.size()), stderr);
+			std::fputc('\n', stderr);
+		}
+	}
+
+	QStringList m_warnings;
+	static inline QMutex s_mutex;
+	static inline QStringList *s_captured = nullptr;
+	static inline QtMessageHandler s_prevHandler = nullptr;
+};
+
+#ifdef Q_OS_LINUX
+struct ScopedPty
+{
+	ScopedPty() = default;
+	~ScopedPty()
+	{
+		if (masterFd >= 0)
+			::close(masterFd);
+	}
+
+	ScopedPty(const ScopedPty &) = delete;
+	ScopedPty &operator=(const ScopedPty &) = delete;
+	ScopedPty(ScopedPty &&) = delete;
+	ScopedPty &operator=(ScopedPty &&) = delete;
+
+	bool create()
+	{
+		masterFd = ::posix_openpt(O_RDWR | O_NOCTTY);
+		if (masterFd < 0)
+			return false;
+		if (::grantpt(masterFd) != 0 || ::unlockpt(masterFd) != 0)
+			return false;
+		const char *name = ::ptsname(masterFd);
+		if (!name)
+			return false;
+		const int flags = ::fcntl(masterFd, F_GETFL, 0);
+		if (flags < 0 || ::fcntl(masterFd, F_SETFL, flags | O_NONBLOCK) != 0)
+			return false;
+		slavePath = QString::fromLocal8Bit(name);
+		return !slavePath.isEmpty();
+	}
+
+	int masterFd = -1;
+	QString slavePath;
+};
+#endif
+
+} // namespace
+
+void LedDeviceManagerTest::testSerialDevicesOpenDtrBehavior()
+{
+	auto verifyNonexistentPort = [](AbstractLedDevice &dev) {
+		ScopedWarningCapture capture;
+		QSignalSpy openSpy(&dev, &AbstractLedDevice::openDeviceSuccess);
+		QSignalSpy ackSpy(&dev, &AbstractLedDevice::commandCompleted);
+
+		dev.open();
+
+		QCOMPARE(openSpy.count(), 1);
+		QCOMPARE(openSpy.at(0).at(0).toBool(), false);
+		QCOMPARE(ackSpy.count(), 0);
+
+		const QStringList warnings = capture.takeWarnings();
+		QVERIFY(!warnings.isEmpty());
+		for (const QString &w : warnings) {
+			QVERIFY(!w.contains(QStringLiteral("DTR")));
+		}
+	};
+
+	{
+		LedDeviceAdalight ada(QStringLiteral("COM_NONEXISTENT_TEST"), 115200);
+		verifyNonexistentPort(ada);
+	}
+	{
+		LedDeviceArdulight ardu(QStringLiteral("COM_NONEXISTENT_TEST"), 115200);
+		verifyNonexistentPort(ardu);
+	}
+
+#ifdef Q_OS_LINUX
+	auto verifyVirtualPortDtrWarningNonFatal = [](AbstractLedDevice &dev, const auto &getSerialPort, const QString &portName, int masterFd, const QByteArray &expectedHeader, int expectedPacketSize) {
+		ScopedWarningCapture capture;
+		QSignalSpy openSpy(&dev, &AbstractLedDevice::openDeviceSuccess);
+		QSignalSpy ackSpy(&dev, &AbstractLedDevice::commandCompleted);
+
+		// QSerialPort::portName() strips a leading "/dev/" prefix on Unix.
+		const QString expectedPortName = portName.startsWith(QStringLiteral("/dev/"))
+			? portName.mid(5)
+			: portName;
+
+		// First open: PTY does not support modem control lines, so setDataTerminalReady(true)
+		// returns false and logs a warning, but open() must still succeed and clear the error.
+		dev.open();
+		QCOMPARE(openSpy.count(), 1);
+		QCOMPARE(openSpy.at(0).at(0).toBool(), true);
+		QVERIFY(getSerialPort() != nullptr);
+		QVERIFY(getSerialPort()->isOpen());
+		QCOMPARE(getSerialPort()->error(), QSerialPort::NoError);
+
+		const QRegularExpression errorWithDetailsRe(QStringLiteral("Error -?\\d+ \\S+"));
+		const auto hasExpectedDtrWarning = [&expectedPortName, &errorWithDetailsRe](const QStringList &warnings) {
+			return std::any_of(warnings.cbegin(), warnings.cend(), [&expectedPortName, &errorWithDetailsRe](const QString &w) {
+				return w.contains(expectedPortName)
+					&& w.contains(QStringLiteral("DTR"))
+					&& errorWithDetailsRe.match(w).hasMatch();
+			});
+		};
+
+		const QStringList firstWarnings = capture.takeWarnings();
+		QVERIFY2(hasExpectedDtrWarning(firstWarnings), qPrintable(firstWarnings.join(QStringLiteral("\n"))));
+
+		// Second open (re-open path): must also succeed, attempt DTR setup cleanly, and clear the error.
+		dev.open();
+		QCOMPARE(openSpy.count(), 2);
+		QCOMPARE(openSpy.at(1).at(0).toBool(), true);
+		QVERIFY(getSerialPort() != nullptr);
+		QVERIFY(getSerialPort()->isOpen());
+		QCOMPARE(getSerialPort()->error(), QSerialPort::NoError);
+		const QStringList secondWarnings = capture.takeWarnings();
+		QVERIFY2(hasExpectedDtrWarning(secondWarnings), qPrintable(secondWarnings.join(QStringLiteral("\n"))));
+
+		// Writing LED colors must still succeed after non-fatal DTR failure.
+		dev.setColors({ qRgb(10, 20, 30) });
+		QCOMPARE(ackSpy.count(), 1);
+		QCOMPARE(ackSpy.at(0).at(0).toBool(), true);
+		QCOMPARE(getSerialPort()->error(), QSerialPort::NoError);
+
+		QByteArray received;
+		QTRY_VERIFY_WITH_TIMEOUT([&]() {
+			char buf[64];
+			const ssize_t n = ::read(masterFd, buf, sizeof(buf));
+			if (n > 0)
+				received.append(buf, static_cast<int>(n));
+			return received.size() >= expectedPacketSize;
+		}(), 2000);
+		QCOMPARE(received.size(), expectedPacketSize);
+		QVERIFY(received.startsWith(expectedHeader));
+
+		ackSpy.clear();
+		dev.close();
+		QCOMPARE(ackSpy.count(), 0);
+	};
+
+	{
+		ScopedPty pty;
+		if (!pty.create())
+			QSKIP("POSIX PTY creation unavailable in this environment");
+		LedDeviceAdalight ada(pty.slavePath, 115200);
+		verifyVirtualPortDtrWarningNonFatal(ada, [&ada]() { return ada.m_AdalightDevice; }, pty.slavePath, pty.masterFd, QByteArrayLiteral("Ada"), 9);
+	}
+	{
+		ScopedPty pty;
+		if (!pty.create())
+			QSKIP("POSIX PTY creation unavailable in this environment");
+		LedDeviceArdulight ardu(pty.slavePath, 115200);
+		verifyVirtualPortDtrWarningNonFatal(ardu, [&ardu]() { return ardu.m_ArdulightDevice; }, pty.slavePath, pty.masterFd, QByteArray(1, static_cast<char>(0xff)), 4);
+	}
+#endif
 }

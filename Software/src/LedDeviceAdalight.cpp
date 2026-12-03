@@ -237,6 +237,12 @@ void LedDeviceAdalight::open()
 			ok = m_AdalightDevice->setDataBits(QSerialPort::Data8);
 			if (ok)
 			{
+				if (!m_AdalightDevice->setDataTerminalReady(true))
+				{
+					qWarning() << Q_FUNC_INFO << "Serial device" << m_AdalightDevice->portName() << "set DTR fail. Error" << (int)m_AdalightDevice->error() << m_AdalightDevice->errorString();
+					m_AdalightDevice->clearError();
+				}
+
 				DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Baud rate	:" << m_AdalightDevice->baudRate();
 				DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Data bits	:" << m_AdalightDevice->dataBits();
 				DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Parity		:" << m_AdalightDevice->parity();

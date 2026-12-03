@@ -243,6 +243,12 @@ void LedDeviceArdulight::open()
 			ok = m_ArdulightDevice->setDataBits(QSerialPort::Data8);
 			if (ok)
 			{
+				if (!m_ArdulightDevice->setDataTerminalReady(true))
+				{
+					qWarning() << Q_FUNC_INFO << "Serial device" << m_ArdulightDevice->portName() << "set DTR fail. Error" << (int)m_ArdulightDevice->error() << m_ArdulightDevice->errorString();
+					m_ArdulightDevice->clearError();
+				}
+
 				DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Baud rate	:" << m_ArdulightDevice->baudRate();
 				DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Data bits	:" << m_ArdulightDevice->dataBits();
 				DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Parity		:" << m_ArdulightDevice->parity();

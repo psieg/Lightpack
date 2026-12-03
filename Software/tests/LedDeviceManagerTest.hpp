@@ -114,6 +114,7 @@ private Q_SLOTS:
 	void testFirmwareVersionRequestedWhileOpeningIsReplayed();
 	void testOpenTimeoutRetriesCleanly();
 	void testRealDevicesSingleAckAndCleanDestructor();
+	void testSerialDevicesOpenDtrBehavior();
 
 private:
 	SupportedDevices::DeviceType m_prevConnectedDevice{ SupportedDevices::DefaultDeviceType };
