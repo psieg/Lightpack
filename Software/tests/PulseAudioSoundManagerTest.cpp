@@ -21,10 +21,10 @@
 #include "PulseAudioSoundManagerTest.hpp"
 
 #include <QtTest>
+#include <QScopeGuard>
 #include <QTemporaryDir>
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 #include <memory>
 #include <vector>
 
@@ -50,42 +50,44 @@ std::vector<float> makeSineWave(size_t count, double bin, float amplitude = 1.0f
 	return samples;
 }
 
-void verifyIntegerBinSineSpectrum(const float *fft, size_t fftSize, size_t targetBin)
+void verifyIntegerBinSineSpectrum(const float *fft, size_t fftSize, size_t targetBin, float expectedAmplitude = 1.0f)
 {
 	QVERIFY(fft != nullptr);
 	QVERIFY(targetBin >= 2);
 	QVERIFY(targetBin + 3 < fftSize);
 
-	// Peak at target bin should match unit sine amplitude (~1.0)
-	QVERIFY2(std::abs(fft[targetBin] - 1.0f) < 0.01f,
-		qPrintable(QStringLiteral("Expected fft[%1] ~ 1.0, got %2").arg(targetBin).arg(fft[targetBin])));
+	const float tol = 0.01f * expectedAmplitude;
 
-	// Hann window main-lobe spreads half-amplitude (~0.5) into adjacent +/-1 bins
-	QVERIFY2(std::abs(fft[targetBin - 1] - 0.5f) < 0.01f,
-		qPrintable(QStringLiteral("Expected fft[%1] ~ 0.5, got %2").arg(targetBin - 1).arg(fft[targetBin - 1])));
-	QVERIFY2(std::abs(fft[targetBin + 1] - 0.5f) < 0.01f,
-		qPrintable(QStringLiteral("Expected fft[%1] ~ 0.5, got %2").arg(targetBin + 1).arg(fft[targetBin + 1])));
+	// Peak at target bin should match expected sine amplitude
+	QVERIFY2(std::abs(fft[targetBin] - expectedAmplitude) < tol,
+		qPrintable(QStringLiteral("Expected fft[%1] ~ %2, got %3").arg(targetBin).arg(expectedAmplitude).arg(fft[targetBin])));
+
+	// Hann window main-lobe spreads half-amplitude (~0.5 * expectedAmplitude) into adjacent +/-1 bins
+	QVERIFY2(std::abs(fft[targetBin - 1] - 0.5f * expectedAmplitude) < tol,
+		qPrintable(QStringLiteral("Expected fft[%1] ~ %2, got %3").arg(targetBin - 1).arg(0.5f * expectedAmplitude).arg(fft[targetBin - 1])));
+	QVERIFY2(std::abs(fft[targetBin + 1] - 0.5f * expectedAmplitude) < tol,
+		qPrintable(QStringLiteral("Expected fft[%1] ~ %2, got %3").arg(targetBin + 1).arg(0.5f * expectedAmplitude).arg(fft[targetBin + 1])));
 
 	// Hann main-lobe zero crossings at +/-2 bins
-	QVERIFY2(fft[targetBin - 2] < 0.005f,
-		qPrintable(QStringLiteral("Expected fft[%1] < 0.005, got %2").arg(targetBin - 2).arg(fft[targetBin - 2])));
-	QVERIFY2(fft[targetBin + 2] < 0.005f,
-		qPrintable(QStringLiteral("Expected fft[%1] < 0.005, got %2").arg(targetBin + 2).arg(fft[targetBin + 2])));
+	QVERIFY2(fft[targetBin - 2] < 0.005f * expectedAmplitude,
+		qPrintable(QStringLiteral("Expected fft[%1] < %2, got %3").arg(targetBin - 2).arg(0.005f * expectedAmplitude).arg(fft[targetBin - 2])));
+	QVERIFY2(fft[targetBin + 2] < 0.005f * expectedAmplitude,
+		qPrintable(QStringLiteral("Expected fft[%1] < %2, got %3").arg(targetBin + 2).arg(0.005f * expectedAmplitude).arg(fft[targetBin + 2])));
 
 	// First sidelobe at +/-3 bins is suppressed to <= -31.5 dB (~0.027)
-	QVERIFY2(fft[targetBin + 3] < 0.03f,
-		qPrintable(QStringLiteral("Expected fft[%1] < 0.03, got %2").arg(targetBin + 3).arg(fft[targetBin + 3])));
+	QVERIFY2(fft[targetBin + 3] < 0.03f * expectedAmplitude,
+		qPrintable(QStringLiteral("Expected fft[%1] < %2, got %3").arg(targetBin + 3).arg(0.03f * expectedAmplitude).arg(fft[targetBin + 3])));
 	if (targetBin >= 3) {
-		QVERIFY2(fft[targetBin - 3] < 0.03f,
-			qPrintable(QStringLiteral("Expected fft[%1] < 0.03, got %2").arg(targetBin - 3).arg(fft[targetBin - 3])));
+		QVERIFY2(fft[targetBin - 3] < 0.03f * expectedAmplitude,
+			qPrintable(QStringLiteral("Expected fft[%1] < %2, got %3").arg(targetBin - 3).arg(0.03f * expectedAmplitude).arg(fft[targetBin - 3])));
 	}
 
 	// Far bins must be strongly attenuated
 	for (size_t i = 0; i < fftSize; ++i) {
 		const size_t dist = (i > targetBin) ? (i - targetBin) : (targetBin - i);
 		if (dist >= 10) {
-			QVERIFY2(fft[i] < 0.002f,
-				qPrintable(QStringLiteral("Expected far bin fft[%1] < 0.002, got %2").arg(i).arg(fft[i])));
+			QVERIFY2(fft[i] < 0.002f * expectedAmplitude,
+				qPrintable(QStringLiteral("Expected far bin fft[%1] < %2, got %3").arg(i).arg(0.002f * expectedAmplitude).arg(fft[i])));
 		}
 	}
 }
@@ -271,25 +273,76 @@ void PulseAudioSoundManagerTest::testStreamBufferLeftoverSampleTracking()
 	verifyIntegerBinSineSpectrum(manager.fft(), nFft, 100);
 }
 
-void PulseAudioSoundManagerTest::testStereoChannelExtraction()
+void PulseAudioSoundManagerTest::testStereoChannelDownmix()
 {
 	PulseAudioSoundManager manager;
 	manager.m_ss.channels = 2;
 	manager.init_buffers();
 
 	const size_t N = manager.m_buffer_samples;
+	const size_t nFft = manager.fftSize();
 	const std::vector<float> left = makeSineWave(N, 46.0, 1.0f, N);
 	const std::vector<float> right = makeSineWave(N, 200.0, 1.0f, N);
 
 	std::vector<float> interleaved(N * 2);
+
+	// Channel 0 silent, channel 1 active -> downmix produces 0.5x amplitude at channel 1's bin 200
+	for (size_t i = 0; i < N; ++i) {
+		interleaved[i * 2] = 0.0f;
+		interleaved[i * 2 + 1] = right[i];
+	}
+	manager.consumeAudioData(interleaved.data(), interleaved.size() * sizeof(float));
+	QCOMPARE(manager.m_pa_samples_read, size_t(0));
+	verifyIntegerBinSineSpectrum(manager.fft(), nFft, 200, 0.5f);
+
+	// Both channels active at distinct frequencies -> both appear at 0.5x amplitude
 	for (size_t i = 0; i < N; ++i) {
 		interleaved[i * 2] = left[i];
 		interleaved[i * 2 + 1] = right[i];
 	}
+	manager.consumeAudioData(interleaved.data(), interleaved.size() * sizeof(float));
+	QCOMPARE(manager.m_pa_samples_read, size_t(0));
+	const float *fft = manager.fft();
+	QVERIFY2(std::abs(fft[46] - 0.5f) < 0.005f,
+		qPrintable(QStringLiteral("Expected stereo downmix fft[46] ~ 0.5, got %1").arg(fft[46])));
+	QVERIFY2(std::abs(fft[200] - 0.5f) < 0.005f,
+		qPrintable(QStringLiteral("Expected stereo downmix fft[200] ~ 0.5, got %1").arg(fft[200])));
+	for (size_t i = 0; i < nFft; ++i) {
+		const size_t dist46 = (i > 46) ? (i - 46) : (46 - i);
+		const size_t dist200 = (i > 200) ? (i - 200) : (200 - i);
+		if (dist46 >= 10 && dist200 >= 10) {
+			QVERIFY2(fft[i] < 0.002f,
+				qPrintable(QStringLiteral("Expected far bin fft[%1] < 0.002, got %2").arg(i).arg(fft[i])));
+		}
+	}
+
+	// Identical signal on both channels preserves unit amplitude
+	for (size_t i = 0; i < N; ++i) {
+		interleaved[i * 2] = left[i];
+		interleaved[i * 2 + 1] = left[i];
+	}
+	manager.consumeAudioData(interleaved.data(), interleaved.size() * sizeof(float));
+	QCOMPARE(manager.m_pa_samples_read, size_t(0));
+	verifyIntegerBinSineSpectrum(manager.fft(), nFft, 46, 1.0f);
+}
+
+void PulseAudioSoundManagerTest::testMultiChannelDownmix()
+{
+	PulseAudioSoundManager manager;
+	manager.m_ss.channels = 4;
+	manager.init_buffers();
+
+	const size_t N = manager.m_buffer_samples;
+	const std::vector<float> ch3 = makeSineWave(N, 100.0, 1.0f, N);
+
+	std::vector<float> interleaved(N * 4, 0.0f);
+	for (size_t i = 0; i < N; ++i) {
+		interleaved[i * 4 + 3] = ch3[i];
+	}
 
 	manager.consumeAudioData(interleaved.data(), interleaved.size() * sizeof(float));
 	QCOMPARE(manager.m_pa_samples_read, size_t(0));
-	verifyIntegerBinSineSpectrum(manager.fft(), manager.fftSize(), 46);
+	verifyIntegerBinSineSpectrum(manager.fft(), manager.fftSize(), 100, 0.25f);
 }
 
 void PulseAudioSoundManagerTest::testVisualizerRespondsToLowAndMidFrequencies()
@@ -301,6 +354,11 @@ void PulseAudioSoundManagerTest::testVisualizerRespondsToLowAndMidFrequencies()
 		prevEnabled.append(Settings::isLedEnabled(i));
 		Settings::setLedEnabled(i, true);
 	}
+	const auto restoreLeds = qScopeGuard([&prevEnabled]() {
+		for (int i = 0; i < prevEnabled.size(); ++i) {
+			Settings::setLedEnabled(i, prevEnabled[i]);
+		}
+	});
 
 	std::unique_ptr<SoundVisualizerBase> visualizer(SoundVisualizerBase::createWithID(0));
 	QVERIFY(visualizer != nullptr);
@@ -330,8 +388,4 @@ void PulseAudioSoundManagerTest::testVisualizerRespondsToLowAndMidFrequencies()
 	QVERIFY2(qRed(colors[6]) > 240 && qGreen(colors[6]) > 240 && qBlue(colors[6]) > 240,
 		qPrintable(QStringLiteral("Expected mid-frequency LED[6] bright, got rgb(%1,%2,%3)")
 			.arg(qRed(colors[6])).arg(qGreen(colors[6])).arg(qBlue(colors[6]))));
-
-	for (int i = 0; i < kNumLeds; ++i) {
-		Settings::setLedEnabled(i, prevEnabled[i]);
-	}
 }

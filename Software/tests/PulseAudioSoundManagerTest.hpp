@@ -37,6 +37,7 @@ private Q_SLOTS:
 	void testFractionalBinHannSidelobeSuppression();
 	void testDcScalingAndAmplitudeProportionality();
 	void testStreamBufferLeftoverSampleTracking();
-	void testStereoChannelExtraction();
+	void testStereoChannelDownmix();
+	void testMultiChannelDownmix();
 	void testVisualizerRespondsToLowAndMidFrequencies();
 };
