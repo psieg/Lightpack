@@ -831,7 +831,22 @@ public:
 		applyDithering(colors, colorDepth);
 	}
 
-	const QList<bool> &ledEnabled() const { return m_ledEnabled; }
+	using LedDeviceVirtual::updateLedEnabled;
+
+	void updateLedEnabled(const QList<bool> &enabled, bool updateColors = true) override
+	{
+		QMutexLocker locker(&m_ledEnabledMutex);
+		LedDeviceVirtual::updateLedEnabled(enabled, updateColors);
+	}
+
+	QList<bool> ledEnabled() const
+	{
+		QMutexLocker locker(&m_ledEnabledMutex);
+		return m_ledEnabled;
+	}
+
+private:
+	mutable QMutex m_ledEnabledMutex;
 };
 } // namespace
 
@@ -1134,7 +1149,7 @@ void LedDeviceManagerTest::testLedEnabledSettingsAndManagerUpdate()
 
 	mgr.init();
 	QTRY_VERIFY_WITH_TIMEOUT(openSpy.count() == 1 && mgr.m_linkState == LedDeviceManager::LinkState::Ready, 1500);
-	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted, 1500);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
 	QCOMPARE(virt->ledEnabled(), QList<bool>({ true, false, true, false }));
 
 	colorsSpy.clear();
@@ -1147,7 +1162,7 @@ void LedDeviceManagerTest::testLedEnabledSettingsAndManagerUpdate()
 	};
 	mgr.setColors(frame);
 	QTRY_COMPARE_WITH_TIMEOUT(colorsSpy.count(), 1, 1500);
-	QTRY_VERIFY(mgr.m_isLastCommandCompleted);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
 
 	QList<QRgb> out = colorsSpy.takeFirst().at(0).value<QList<QRgb>>();
 	QCOMPARE(out[1], qRgb(0, 0, 0));
@@ -1158,35 +1173,43 @@ void LedDeviceManagerTest::testLedEnabledSettingsAndManagerUpdate()
 	ioSpy.clear();
 	Settings::setLedEnabled(1, true);
 	QTRY_COMPARE_WITH_TIMEOUT(colorsSpy.count(), 1, 1500);
-	QTRY_VERIFY(ioSpy.count() >= 1 && ioSpy.last().at(0).toBool() == true);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && ioSpy.last().at(0).toBool() == true
+							 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
 
 	out = colorsSpy.takeFirst().at(0).value<QList<QRgb>>();
 	QVERIFY(out[1] != qRgb(0, 0, 0));
 	QCOMPARE(out[3], qRgb(0, 0, 0));
 
 	// When backlight is OFF, updateLedEnabled must ack without turning LEDs back on
+	ioSpy.clear();
 	mgr.switchOffLeds();
-	QTRY_VERIFY_WITH_TIMEOUT(mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
 	QTRY_COMPARE_WITH_TIMEOUT(colorsSpy.count(), 1, 1500);
 	colorsSpy.clear();
 	ioSpy.clear();
 
 	Settings::setLedEnabled(1, false);
-	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted, 1500);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
 	QCOMPARE(ioSpy.last().at(0).toBool(), true);
 	QCOMPARE(virt->ledEnabled(), QList<bool>({ true, false, true, false }));
 	QTest::qWait(50);
 	QCOMPARE(colorsSpy.count(), 0);
 
 	// Prepare secondary profiles while backlight is OFF, then test loadOrCreateProfile & resetDefaults in StatusOff
+	ioSpy.clear();
 	Settings::loadOrCreateProfile(profileB);
-	QTRY_VERIFY_WITH_TIMEOUT(mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
+	QCOMPARE(ioSpy.last().at(0).toBool(), true);
+
+	ioSpy.clear();
 	Settings::setLedEnabled(0, false);
 	Settings::setLedEnabled(1, true);
 	Settings::setLedEnabled(2, false);
 	Settings::setLedEnabled(3, true);
-	QTRY_VERIFY_WITH_TIMEOUT(virt->ledEnabled() == QList<bool>({ false, true, false, true })
-							 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
+	QCOMPARE(ioSpy.last().at(0).toBool(), true);
+	QCOMPARE(virt->ledEnabled(), QList<bool>({ false, true, false, true }));
+	QTest::qWait(50);
 	QCOMPARE(colorsSpy.count(), 0);
 
 	ioSpy.clear();
@@ -1197,12 +1220,19 @@ void LedDeviceManagerTest::testLedEnabledSettingsAndManagerUpdate()
 	QTest::qWait(50);
 	QCOMPARE(colorsSpy.count(), 0);
 
+	ioSpy.clear();
 	Settings::loadOrCreateProfile(profileC);
-	QTRY_VERIFY_WITH_TIMEOUT(mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
+	QCOMPARE(ioSpy.last().at(0).toBool(), true);
+
+	ioSpy.clear();
 	Settings::setLedEnabled(0, false);
 	Settings::setLedEnabled(2, false);
-	QTRY_VERIFY_WITH_TIMEOUT(virt->ledEnabled() == QList<bool>({ false, false, false, false })
-							 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
+	QCOMPARE(ioSpy.last().at(0).toBool(), true);
+	QCOMPARE(virt->ledEnabled(), QList<bool>({ false, false, false, false }));
+	QTest::qWait(50);
+	QCOMPARE(colorsSpy.count(), 0);
 
 	ioSpy.clear();
 	Settings::resetDefaults();
@@ -1213,15 +1243,17 @@ void LedDeviceManagerTest::testLedEnabledSettingsAndManagerUpdate()
 	QCOMPARE(colorsSpy.count(), 0);
 
 	// Turn backlight ON and verify loadOrCreateProfile & resetDefaults refresh colors live
+	ioSpy.clear();
 	mgr.switchOnLeds();
 	QTRY_COMPARE_WITH_TIMEOUT(colorsSpy.count(), 1, 1500);
-	QTRY_VERIFY(mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty());
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
 	colorsSpy.clear();
 	ioSpy.clear();
 
 	Settings::loadOrCreateProfile(profileB);
 	QTRY_COMPARE_WITH_TIMEOUT(colorsSpy.count(), 1, 1500);
-	QTRY_VERIFY(ioSpy.count() >= 1 && ioSpy.last().at(0).toBool() == true && mgr.m_isLastCommandCompleted);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && ioSpy.last().at(0).toBool() == true
+							 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
 	QCOMPARE(virt->ledEnabled(), QList<bool>({ false, true, false, true }));
 	out = colorsSpy.takeFirst().at(0).value<QList<QRgb>>();
 	QCOMPARE(out[0], qRgb(0, 0, 0));
@@ -1232,7 +1264,8 @@ void LedDeviceManagerTest::testLedEnabledSettingsAndManagerUpdate()
 	ioSpy.clear();
 	Settings::resetDefaults();
 	QTRY_COMPARE_WITH_TIMEOUT(colorsSpy.count(), 1, 1500);
-	QTRY_VERIFY(ioSpy.count() >= 1 && ioSpy.last().at(0).toBool() == true && mgr.m_isLastCommandCompleted);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && ioSpy.last().at(0).toBool() == true
+							 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
 	QCOMPARE(virt->ledEnabled(), QList<bool>({ true, true, true, true }));
 	out = colorsSpy.takeFirst().at(0).value<QList<QRgb>>();
 	QVERIFY(qBlue(out[0]) > 0);
