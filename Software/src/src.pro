@@ -360,7 +360,8 @@ HEADERS += \
     wizard/CustomDistributor.hpp \
     systrayicon/SysTrayIcon.hpp \
     UpdatesProcessor.hpp \
-    LightpackCommandLineParser.hpp
+    LightpackCommandLineParser.hpp \
+    WizardWaitHelper.hpp
 
 contains(DEFINES,SOUNDVIZ_SUPPORT) {
     SOURCES += SoundManagerBase.cpp SoundVisualizer.cpp

@@ -38,11 +38,14 @@
 #include "Plugin.hpp"
 #include "SystemSession.hpp"
 #include "LightpackCommandLineParser.hpp"
+#include "WizardWaitHelper.hpp"
 
 #ifdef Q_OS_WIN
 #include "WinUtils.hpp"
 #endif
 
+#include <cstdint>
+#include <cstdlib>
 #include <stdio.h>
 #include <iostream>
 
@@ -541,15 +544,20 @@ void LightpackApplication::processCommandLineArguments()
 		if (isRunning()) {
 			DEBUG_LOW_LEVEL << "Application still running, telling it to quit";
 			sendMessage(QStringLiteral("quitForWizard"));
-			static constexpr qint64 kWizardQuitTimeoutMs = 10000;
 			QElapsedTimer waitTimer;
 			waitTimer.start();
-			while (isRunning()) {
-				if (waitTimer.elapsed() >= kWizardQuitTimeoutMs) {
-					qWarning() << "Timed out waiting for running instance to quit before launching wizard";
-					::exit(WizardQuitTimeout_ErrorCode);
-				}
-				QThread::msleep(200);
+			const bool quitCompleted = WizardWaitHelper::waitForInstanceQuit(
+				[this]() { return isRunning(); },
+				[&waitTimer]() { return waitTimer.elapsed(); },
+				[](std::int64_t ms) {
+					QThread::msleep(ms > 0 ? static_cast<unsigned long>(ms) : 0UL);
+				});
+			if (!quitCompleted) {
+				static constexpr char kTimeoutMessage[] =
+					"Timed out waiting for running instance to quit before launching wizard.";
+				qWarning() << kTimeoutMessage;
+				outputMessage(QString::fromLatin1(kTimeoutMessage));
+				::exit(WizardQuitTimeout_ErrorCode);
 			}
 		}
 		bool isInitFromSettings = Settings::Initialize(m_configDirPath, false);
