@@ -56,6 +56,7 @@ void WizardPageUsingDevice::resetDeviceSettings()
 	}
 
 	device()->updateWBAdjustments(adjustments);
+	device()->updateLedEnabled(QList<bool>(), false);
 	device()->setBrightness(SettingsScope::Profile::Device::BrightnessDefault);
 	device()->setSmoothSlowdown(SettingsScope::Profile::Device::SmoothDefault);
 	device()->setGamma(SettingsScope::Profile::Device::GammaDefault);

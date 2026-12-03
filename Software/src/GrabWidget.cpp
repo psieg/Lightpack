@@ -196,7 +196,9 @@ void GrabWidget::settingsProfileChanged()
 		m_coefs.green = Settings::getLedCoefGreen(m_selfId);
 		m_coefs.blue = Settings::getLedCoefBlue(m_selfId);
 
+		m_isUpdatingFromSettings = true;
 		m_configWidget->setIsAreaEnabled(Settings::isLedEnabled(m_selfId));
+		m_isUpdatingFromSettings = false;
 		m_configWidget->setCoefs(m_coefs.red, m_coefs.green, m_coefs.blue);
 
 		const QPoint ledPos = Settings::getLedPosition(m_selfId);
@@ -838,7 +840,7 @@ void GrabWidget::onIsAreaEnabled_Toggled(const bool state)
 {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << state;
 
-	if (m_features & SyncSettings) {
+	if ((m_features & SyncSettings) && !m_isUpdatingFromSettings) {
 		Settings::setLedEnabled(m_selfId, state);
 	}
 	setBackgroundColor(m_backgroundColor);

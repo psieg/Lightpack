@@ -150,6 +150,7 @@ private:
 	QString m_widthHeight;
 
 	int m_features;
+	bool m_isUpdatingFromSettings{ false };
 	QList<GrabWidget*> *m_fellows;
 
 protected:

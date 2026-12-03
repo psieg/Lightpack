@@ -736,6 +736,7 @@ void LightpackApplication::startLedDeviceManager()
 	connect(settings(), &Settings::ledCoefRedChanged,			m_ledDeviceManager, &LedDeviceManager::updateWBAdjustments,				Qt::QueuedConnection);
 	connect(settings(), &Settings::ledCoefGreenChanged,		m_ledDeviceManager, &LedDeviceManager::updateWBAdjustments,				Qt::QueuedConnection);
 	connect(settings(), &Settings::ledEnabledChanged,			m_ledDeviceManager, &LedDeviceManager::updateLedEnabled,					Qt::QueuedConnection);
+	connect(settings(), &Settings::currentProfileInited,		m_ledDeviceManager, &LedDeviceManager::updateLedEnabled,					Qt::QueuedConnection);
 
 
 	if (!m_noGui)
