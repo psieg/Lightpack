@@ -46,11 +46,16 @@ LedDeviceArdulight::LedDeviceArdulight(const QString &portName, const int baudRa
 	m_writeBufferHeader.append((char)255);
 
 //	m_colorSequence = Settings::getColorSequence(SupportedDevices::DeviceTypeArdulight);
-	m_ArdulightDevice = NULL;
+	initSerialPort();
 
 	m_lastWillTimer = new QTimer(this);
 	m_lastWillTimer->setTimerType(Qt::PreciseTimer);
 	connect(m_lastWillTimer, &QTimer::timeout, this, qOverload<>(&LedDeviceArdulight::writeLastWill));
+
+	m_txStallTimer = new QTimer(this);
+	m_txStallTimer->setSingleShot(true);
+	m_txStallTimer->setInterval(m_txStallTimeoutMs);
+	connect(m_txStallTimer, &QTimer::timeout, this, &LedDeviceArdulight::onTxStallTimeout);
 
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << "initialized";
 }
@@ -58,23 +63,109 @@ LedDeviceArdulight::LedDeviceArdulight(const QString &portName, const int baudRa
 LedDeviceArdulight::~LedDeviceArdulight()
 {
 	close();
-	delete m_lastWillTimer;
+}
+
+void LedDeviceArdulight::initSerialPort()
+{
+	if (m_ArdulightDevice != nullptr)
+		return;
+
+	m_ArdulightDevice = new QSerialPort(this);
+	connect(m_ArdulightDevice, &QSerialPort::errorOccurred, this, &LedDeviceArdulight::onSerialError);
+	connect(m_ArdulightDevice, &QSerialPort::bytesWritten, this, &LedDeviceArdulight::onBytesWritten);
+}
+
+void LedDeviceArdulight::closeSerialPort()
+{
+	if (m_ArdulightDevice == nullptr)
+		return;
+
+	if (m_ArdulightDevice->isOpen())
+		m_ArdulightDevice->close();
+	if (m_ArdulightDevice->error() != QSerialPort::NoError)
+		m_ArdulightDevice->clearError();
 }
 
 void LedDeviceArdulight::close()
 {
+	if (m_isClosing)
+		return;
+	m_isClosing = true;
+
+	if (m_txStallTimer)
+		m_txStallTimer->stop();
+
 	if (m_lastWillTimer && m_lastWillTimer->isActive()) {
 		m_lastWillTimer->stop();
 		writeLastWill(true);
 	}
 
-	if (m_ArdulightDevice == NULL)
+	closeSerialPort();
+
+	m_isClosing = false;
+}
+
+void LedDeviceArdulight::handleSerialFailure()
+{
+	m_isClosing = true;
+	if (m_txStallTimer)
+		m_txStallTimer->stop();
+	if (m_lastWillTimer)
+		m_lastWillTimer->stop();
+
+	closeSerialPort();
+	m_isClosing = false;
+
+	emit ioDeviceSuccess(false);
+}
+
+void LedDeviceArdulight::onSerialError(QSerialPort::SerialPortError error)
+{
+	if (m_isOpening || m_isClosing)
 		return;
 
-	m_ArdulightDevice->close();
+	switch (error) {
+	case QSerialPort::ResourceError:
+	case QSerialPort::WriteError:
+	case QSerialPort::DeviceNotFoundError:
+	case QSerialPort::PermissionError:
+	case QSerialPort::OpenError:
+	case QSerialPort::NotOpenError:
+		break;
+	default:
+		return;
+	}
 
-	delete m_ArdulightDevice;
-	m_ArdulightDevice = NULL;
+	qWarning() << Q_FUNC_INFO << "Serial device" << m_portName << "error" << (int)error
+			   << (m_ArdulightDevice ? m_ArdulightDevice->errorString() : QString());
+
+	handleSerialFailure();
+}
+
+void LedDeviceArdulight::onBytesWritten(qint64 bytes)
+{
+	if (m_isOpening || m_isClosing || m_ArdulightDevice == nullptr || !m_txStallTimer)
+		return;
+
+	if (!m_ArdulightDevice->isOpen() || m_ArdulightDevice->bytesToWrite() == 0) {
+		m_txStallTimer->stop();
+	} else if (bytes > 0) {
+		m_txStallTimer->start(m_txStallTimeoutMs);
+	}
+}
+
+void LedDeviceArdulight::onTxStallTimeout()
+{
+	if (m_isOpening || m_isClosing || m_ArdulightDevice == nullptr)
+		return;
+
+	if (!m_ArdulightDevice->isOpen() || m_ArdulightDevice->bytesToWrite() == 0)
+		return;
+
+	qWarning() << Q_FUNC_INFO << "Serial device" << m_portName << "TX stalled with"
+			   << m_ArdulightDevice->bytesToWrite() << "bytes pending; closing port";
+
+	handleSerialFailure();
 }
 
 void LedDeviceArdulight::setColors(const QList<QRgb> & colors)
@@ -214,10 +305,15 @@ void LedDeviceArdulight::open()
 //	m_gamma = Settings::getDeviceGamma();
 //	m_brightness = Settings::getDeviceBrightness();
 
-	if (m_ArdulightDevice != NULL)
-		m_ArdulightDevice->close();
-	else
-		m_ArdulightDevice = new QSerialPort();
+	m_isOpening = true;
+
+	if (m_txStallTimer)
+		m_txStallTimer->stop();
+	if (m_lastWillTimer)
+		m_lastWillTimer->stop();
+
+	initSerialPort();
+	closeSerialPort();
 
 	m_ArdulightDevice->setPortName(m_portName);
 
@@ -229,6 +325,8 @@ void LedDeviceArdulight::open()
 	{
 		qWarning() << Q_FUNC_INFO << "Serial device" << m_ArdulightDevice->portName() << "open fail, will retry. Error" << (int)m_ArdulightDevice->error() << m_ArdulightDevice->errorString();
 		// Try one more time
+		if (m_ArdulightDevice->error() != QSerialPort::NoError)
+			m_ArdulightDevice->clearError();
 		m_ArdulightDevice->open(QIODevice::WriteOnly);
 		ok = m_ArdulightDevice->isOpen();
 	}
@@ -255,6 +353,9 @@ void LedDeviceArdulight::open()
 			qWarning() << Q_FUNC_INFO << "Set baud rate" << m_baudRate << "fail. Error" << (int)m_ArdulightDevice->error() << m_ArdulightDevice->errorString();
 		}
 
+		if (!ok)
+			closeSerialPort();
+
 	} else {
 		qWarning() << Q_FUNC_INFO << "Serial device" << m_ArdulightDevice->portName() << "open fail. Error" << (int)m_ArdulightDevice->error() << m_ArdulightDevice->errorString();
 		DEBUG_OUT << Q_FUNC_INFO << "Available ports:";
@@ -262,8 +363,10 @@ void LedDeviceArdulight::open()
 		for(int i=0; i < availPorts.size(); i++) {
 			DEBUG_OUT << Q_FUNC_INFO << availPorts[i].portName();
 		}
+		closeSerialPort();
 	}
 
+	m_isOpening = false;
 	emit openDeviceSuccess(ok);
 }
 
@@ -274,12 +377,12 @@ void LedDeviceArdulight::writeLastWill()
 
 void LedDeviceArdulight::writeLastWill(const bool force)
 {
-	if (m_ArdulightDevice == NULL || !m_ArdulightDevice->isOpen())
+	if (m_ArdulightDevice == nullptr || !m_ArdulightDevice->isOpen())
 		return;
 
 	if (force || m_ArdulightDevice->bytesToWrite() == 0) {
 		DEBUG_MID_LEVEL << Q_FUNC_INFO << "Writing last will frame";
-		if (!writeColors(m_colorsSaved, force) && !force)
+		if (!writeColors(m_colorsSaved, force) && !force && m_ArdulightDevice->isOpen())
 			emit ioDeviceSuccess(false);
 	}
 }
@@ -288,7 +391,7 @@ bool LedDeviceArdulight::writeBuffer(const QByteArray & buff, bool force)
 {
 	DEBUG_MID_LEVEL << Q_FUNC_INFO << "Hex:" << buff.toHex();
 
-	if (m_ArdulightDevice == NULL || m_ArdulightDevice->isOpen() == false)
+	if (m_ArdulightDevice == nullptr || m_ArdulightDevice->isOpen() == false)
 		return false;
 
 	if (!force && m_ArdulightDevice->bytesToWrite() > 0) {
@@ -301,12 +404,21 @@ bool LedDeviceArdulight::writeBuffer(const QByteArray & buff, bool force)
 	}
 	m_lastWillTimer->stop();
 
-	int bytesWritten = m_ArdulightDevice->write(buff);
+	const qint64 bytesWritten = m_ArdulightDevice->write(buff);
 
-	if (bytesWritten != buff.count())
+	if (bytesWritten != buff.size() || !m_ArdulightDevice->isOpen())
 	{
-		qWarning() << Q_FUNC_INFO << "bytesWritten != buff.count():" << bytesWritten << buff.count() << " " << m_ArdulightDevice->errorString();
+		qWarning() << Q_FUNC_INFO << "bytesWritten != buff.size():" << bytesWritten << buff.size() << " " << m_ArdulightDevice->errorString();
+		if (m_txStallTimer && m_txStallTimer->isActive())
+			m_txStallTimer->stop();
 		return false;
+	}
+
+	if (!m_isClosing && m_ArdulightDevice->bytesToWrite() > 0) {
+		if (m_txStallTimer && !m_txStallTimer->isActive())
+			m_txStallTimer->start(m_txStallTimeoutMs);
+	} else if (m_txStallTimer && m_txStallTimer->isActive()) {
+		m_txStallTimer->stop();
 	}
 
 	return true;

@@ -43,10 +43,15 @@ LedDeviceAdalight::LedDeviceAdalight(const QString &portName, const int baudRate
 //	m_gamma = Settings::getDeviceGamma();
 //	m_brightness = Settings::getDeviceBrightness();
 //	m_colorSequence =Settings::getColorSequence(SupportedDevices::DeviceTypeAdalight);
-	m_AdalightDevice = NULL;
+	initSerialPort();
 	m_lastWillTimer = new QTimer(this);
 	m_lastWillTimer->setTimerType(Qt::PreciseTimer);
 	connect(m_lastWillTimer, &QTimer::timeout, this, qOverload<>(&LedDeviceAdalight::writeLastWill));
+
+	m_txStallTimer = new QTimer(this);
+	m_txStallTimer->setSingleShot(true);
+	m_txStallTimer->setInterval(m_txStallTimeoutMs);
+	connect(m_txStallTimer, &QTimer::timeout, this, &LedDeviceAdalight::onTxStallTimeout);
 	// TODO: think about init m_savedColors in all ILedDevices
 
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << "initialized";
@@ -55,7 +60,16 @@ LedDeviceAdalight::LedDeviceAdalight(const QString &portName, const int baudRate
 LedDeviceAdalight::~LedDeviceAdalight()
 {
 	close();
-	delete m_lastWillTimer;
+}
+
+void LedDeviceAdalight::initSerialPort()
+{
+	if (m_AdalightDevice != nullptr)
+		return;
+
+	m_AdalightDevice = new QSerialPort(this);
+	connect(m_AdalightDevice, &QSerialPort::errorOccurred, this, &LedDeviceAdalight::onSerialError);
+	connect(m_AdalightDevice, &QSerialPort::bytesWritten, this, &LedDeviceAdalight::onBytesWritten);
 }
 
 int LedDeviceAdalight::maxLedsCount()
@@ -63,20 +77,97 @@ int LedDeviceAdalight::maxLedsCount()
 	return MaximumNumberOfLeds::Adalight;
 }
 
+void LedDeviceAdalight::closeSerialPort()
+{
+	if (m_AdalightDevice == nullptr)
+		return;
+
+	if (m_AdalightDevice->isOpen())
+		m_AdalightDevice->close();
+	if (m_AdalightDevice->error() != QSerialPort::NoError)
+		m_AdalightDevice->clearError();
+}
+
 void LedDeviceAdalight::close()
 {
+	if (m_isClosing)
+		return;
+	m_isClosing = true;
+
+	if (m_txStallTimer)
+		m_txStallTimer->stop();
+
 	if (m_lastWillTimer && m_lastWillTimer->isActive()) {
 		m_lastWillTimer->stop();
 		writeLastWill(true);
 	}
 
-	if (m_AdalightDevice == NULL)
+	closeSerialPort();
+
+	m_isClosing = false;
+}
+
+void LedDeviceAdalight::handleSerialFailure()
+{
+	m_isClosing = true;
+	if (m_txStallTimer)
+		m_txStallTimer->stop();
+	if (m_lastWillTimer)
+		m_lastWillTimer->stop();
+
+	closeSerialPort();
+	m_isClosing = false;
+
+	emit ioDeviceSuccess(false);
+}
+
+void LedDeviceAdalight::onSerialError(QSerialPort::SerialPortError error)
+{
+	if (m_isOpening || m_isClosing)
 		return;
 
-	m_AdalightDevice->close();
+	switch (error) {
+	case QSerialPort::ResourceError:
+	case QSerialPort::WriteError:
+	case QSerialPort::DeviceNotFoundError:
+	case QSerialPort::PermissionError:
+	case QSerialPort::OpenError:
+	case QSerialPort::NotOpenError:
+		break;
+	default:
+		return;
+	}
 
-	delete m_AdalightDevice;
-	m_AdalightDevice = NULL;
+	qWarning() << Q_FUNC_INFO << "Serial device" << m_portName << "error" << (int)error
+			   << (m_AdalightDevice ? m_AdalightDevice->errorString() : QString());
+
+	handleSerialFailure();
+}
+
+void LedDeviceAdalight::onBytesWritten(qint64 bytes)
+{
+	if (m_isOpening || m_isClosing || m_AdalightDevice == nullptr || !m_txStallTimer)
+		return;
+
+	if (!m_AdalightDevice->isOpen() || m_AdalightDevice->bytesToWrite() == 0) {
+		m_txStallTimer->stop();
+	} else if (bytes > 0) {
+		m_txStallTimer->start(m_txStallTimeoutMs);
+	}
+}
+
+void LedDeviceAdalight::onTxStallTimeout()
+{
+	if (m_isOpening || m_isClosing || m_AdalightDevice == nullptr)
+		return;
+
+	if (!m_AdalightDevice->isOpen() || m_AdalightDevice->bytesToWrite() == 0)
+		return;
+
+	qWarning() << Q_FUNC_INFO << "Serial device" << m_portName << "TX stalled with"
+			   << m_AdalightDevice->bytesToWrite() << "bytes pending; closing port";
+
+	handleSerialFailure();
 }
 
 void LedDeviceAdalight::setColors(const QList<QRgb> & colors)
@@ -209,10 +300,15 @@ void LedDeviceAdalight::open()
 //	m_gamma = Settings::getDeviceGamma();
 //	m_brightness = Settings::getDeviceBrightness();
 
-	if (m_AdalightDevice != NULL)
-		m_AdalightDevice->close();
-	else
-		m_AdalightDevice = new QSerialPort();
+	m_isOpening = true;
+
+	if (m_txStallTimer)
+		m_txStallTimer->stop();
+	if (m_lastWillTimer)
+		m_lastWillTimer->stop();
+
+	initSerialPort();
+	closeSerialPort();
 
 	m_AdalightDevice->setPortName(m_portName);// Settings::getAdalightSerialPortName());
 
@@ -224,6 +320,8 @@ void LedDeviceAdalight::open()
 	{
 		qWarning() << Q_FUNC_INFO << "Serial device" << m_AdalightDevice->portName() << "open fail, will retry. Error" << (int)m_AdalightDevice->error() << m_AdalightDevice->errorString();
 		// Try one more time
+		if (m_AdalightDevice->error() != QSerialPort::NoError)
+			m_AdalightDevice->clearError();
 		m_AdalightDevice->open(QIODevice::WriteOnly);
 		ok = m_AdalightDevice->isOpen();
 	}
@@ -249,6 +347,9 @@ void LedDeviceAdalight::open()
 			qWarning() << Q_FUNC_INFO << "Set baud rate" << m_baudRate << "fail. Error" << (int)m_AdalightDevice->error() << m_AdalightDevice->errorString();
 		}
 
+		if (!ok)
+			closeSerialPort();
+
 	} else {
 		qWarning() << Q_FUNC_INFO << "Serial device" << m_AdalightDevice->portName() << "open fail. Error" << (int)m_AdalightDevice->error() << m_AdalightDevice->errorString();
 		DEBUG_OUT << Q_FUNC_INFO << "Available ports:";
@@ -256,8 +357,10 @@ void LedDeviceAdalight::open()
 		for(int i=0; i < availPorts.size(); i++) {
 			DEBUG_OUT << Q_FUNC_INFO << availPorts[i].portName();
 		}
+		closeSerialPort();
 	}
 
+	m_isOpening = false;
 	emit openDeviceSuccess(ok);
 }
 
@@ -268,12 +371,12 @@ void LedDeviceAdalight::writeLastWill()
 
 void LedDeviceAdalight::writeLastWill(const bool force)
 {
-	if (m_AdalightDevice == NULL || !m_AdalightDevice->isOpen())
+	if (m_AdalightDevice == nullptr || !m_AdalightDevice->isOpen())
 		return;
 
 	if (force || m_AdalightDevice->bytesToWrite() == 0) {
 		DEBUG_MID_LEVEL << Q_FUNC_INFO << "Writing last will frame";
-		if (!writeColors(m_colorsSaved, force) && !force)
+		if (!writeColors(m_colorsSaved, force) && !force && m_AdalightDevice->isOpen())
 			emit ioDeviceSuccess(false);
 	}
 }
@@ -282,7 +385,7 @@ bool LedDeviceAdalight::writeBuffer(const QByteArray & buff, bool force)
 {
 	DEBUG_MID_LEVEL << Q_FUNC_INFO << "Hex:" << buff.toHex();
 
-	if (m_AdalightDevice == NULL || m_AdalightDevice->isOpen() == false)
+	if (m_AdalightDevice == nullptr || m_AdalightDevice->isOpen() == false)
 		return false;
 
 	if (!force && m_AdalightDevice->bytesToWrite() > 0) {
@@ -295,12 +398,21 @@ bool LedDeviceAdalight::writeBuffer(const QByteArray & buff, bool force)
 	}
 	m_lastWillTimer->stop();
 
-	int bytesWritten = m_AdalightDevice->write(buff);
+	const qint64 bytesWritten = m_AdalightDevice->write(buff);
 
-	if (bytesWritten != buff.count())
+	if (bytesWritten != buff.size() || !m_AdalightDevice->isOpen())
 	{
-		qWarning() << Q_FUNC_INFO << "bytesWritten != buff.count():" << bytesWritten << buff.count() << " " << m_AdalightDevice->errorString();
+		qWarning() << Q_FUNC_INFO << "bytesWritten != buff.size():" << bytesWritten << buff.size() << " " << m_AdalightDevice->errorString();
+		if (m_txStallTimer && m_txStallTimer->isActive())
+			m_txStallTimer->stop();
 		return false;
+	}
+
+	if (!m_isClosing && m_AdalightDevice->bytesToWrite() > 0) {
+		if (m_txStallTimer && !m_txStallTimer->isActive())
+			m_txStallTimer->start(m_txStallTimeoutMs);
+	} else if (m_txStallTimer && m_txStallTimer->isActive()) {
+		m_txStallTimer->stop();
 	}
 
 	return true;
