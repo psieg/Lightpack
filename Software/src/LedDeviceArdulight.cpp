@@ -92,10 +92,9 @@ void LedDeviceArdulight::close()
 		return;
 	m_isClosing = true;
 
-	if (m_txStallTimer)
-		m_txStallTimer->stop();
+	m_txStallTimer->stop();
 
-	if (m_lastWillTimer && m_lastWillTimer->isActive()) {
+	if (m_lastWillTimer->isActive()) {
 		m_lastWillTimer->stop();
 		writeLastWill(true);
 	}
@@ -108,10 +107,8 @@ void LedDeviceArdulight::close()
 void LedDeviceArdulight::handleSerialFailure()
 {
 	m_isClosing = true;
-	if (m_txStallTimer)
-		m_txStallTimer->stop();
-	if (m_lastWillTimer)
-		m_lastWillTimer->stop();
+	m_txStallTimer->stop();
+	m_lastWillTimer->stop();
 
 	closeSerialPort();
 	m_isClosing = false;
@@ -144,7 +141,7 @@ void LedDeviceArdulight::onSerialError(QSerialPort::SerialPortError error)
 
 void LedDeviceArdulight::onBytesWritten(qint64 bytes)
 {
-	if (m_isOpening || m_isClosing || m_ArdulightDevice == nullptr || !m_txStallTimer)
+	if (m_isOpening || m_isClosing || m_ArdulightDevice == nullptr)
 		return;
 
 	if (!m_ArdulightDevice->isOpen() || m_ArdulightDevice->bytesToWrite() == 0) {
@@ -307,10 +304,8 @@ void LedDeviceArdulight::open()
 
 	m_isOpening = true;
 
-	if (m_txStallTimer)
-		m_txStallTimer->stop();
-	if (m_lastWillTimer)
-		m_lastWillTimer->stop();
+	m_txStallTimer->stop();
+	m_lastWillTimer->stop();
 
 	initSerialPort();
 	closeSerialPort();
@@ -383,7 +378,7 @@ void LedDeviceArdulight::writeLastWill(const bool force)
 	if (force || m_ArdulightDevice->bytesToWrite() == 0) {
 		DEBUG_MID_LEVEL << Q_FUNC_INFO << "Writing last will frame";
 		if (!writeColors(m_colorsSaved, force) && !force && m_ArdulightDevice->isOpen())
-			emit ioDeviceSuccess(false);
+			handleSerialFailure();
 	}
 }
 
@@ -409,15 +404,15 @@ bool LedDeviceArdulight::writeBuffer(const QByteArray & buff, bool force)
 	if (bytesWritten != buff.size() || !m_ArdulightDevice->isOpen())
 	{
 		qWarning() << Q_FUNC_INFO << "bytesWritten != buff.size():" << bytesWritten << buff.size() << " " << m_ArdulightDevice->errorString();
-		if (m_txStallTimer && m_txStallTimer->isActive())
+		if (m_txStallTimer->isActive())
 			m_txStallTimer->stop();
 		return false;
 	}
 
 	if (!m_isClosing && m_ArdulightDevice->bytesToWrite() > 0) {
-		if (m_txStallTimer && !m_txStallTimer->isActive())
+		if (!m_txStallTimer->isActive())
 			m_txStallTimer->start(m_txStallTimeoutMs);
-	} else if (m_txStallTimer && m_txStallTimer->isActive()) {
+	} else if (m_txStallTimer->isActive()) {
 		m_txStallTimer->stop();
 	}
 

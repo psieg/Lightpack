@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 #endif
 
@@ -1072,7 +1073,7 @@ void LedDeviceManagerTest::testSerialDevicesRealPortRecoveryAndTxStall()
 		// 1b. Normal drain stops watchdog; partial drain restarts watchdog; stalled TX fires watchdog, stops last-will, closes port, emits ioDeviceSuccess(false)
 		{
 			auto dev = makeDevice(pty.slavePath, 115200);
-			dev->m_txStallTimeoutMs = 250;
+			dev->m_txStallTimeoutMs = 600;
 			QSerialPort *port = getPort(*dev);
 			QSignalSpy openSpy(dev.get(), &AbstractLedDevice::openDeviceSuccess);
 			QSignalSpy ioSpy(dev.get(), &AbstractLedDevice::ioDeviceSuccess);
@@ -1103,22 +1104,51 @@ void LedDeviceManagerTest::testSerialDevicesRealPortRecoveryAndTxStall()
 			QVERIFY(port->bytesToWrite() > 0);
 			QVERIFY(dev->m_txStallTimer->isActive());
 
+			// Queue enough pending bytes (force=true) above master's unread buffer so draining
+			// pty.masterFd produces a real QSerialPort::bytesWritten signal while bytesToWrite() stays > 0
+			int masterReadable = 0;
+			if (::ioctl(pty.masterFd, FIONREAD, &masterReadable) != 0 || masterReadable <= 0)
+				masterReadable = 4096;
+			const qint64 minQueuedBytes = qMax<qint64>(16384, static_cast<qint64>(masterReadable) * 3);
+			for (int i = 0; i < 512 && port->bytesToWrite() < minQueuedBytes; ++i) {
+				QVERIFY(dev->writeColors(bigFrame, true));
+			}
+			QVERIFY(port->bytesToWrite() >= minQueuedBytes);
+
 			// Next frame is skipped while bytesToWrite() > 0 and arms m_lastWillTimer
 			dev->setColors(bigFrame);
 			QVERIFY(dev->m_lastWillTimer->isActive());
 
-			// Partial drain progress while bytesToWrite() > 0 restarts the stall watchdog
-			QTest::qWait(120);
+			// Wait with >= 200 ms margin before 600 ms timeout, then trigger real PTY partial drain
+			QTest::qWait(250);
 			QCOMPARE(ioSpy.count(), 0);
 			QVERIFY(dev->m_txStallTimer->isActive());
+
+			QSignalSpy bytesWrittenSpy(port, &QSerialPort::bytesWritten);
+			const QByteArray partialDrain = pty.drainMaster();
+			QVERIFY(!partialDrain.isEmpty());
+			QTRY_VERIFY_WITH_TIMEOUT(bytesWrittenSpy.count() >= 1, 250);
+			QVERIFY(port->bytesToWrite() > 0);
+			QVERIFY(port->isOpen());
+			QVERIFY(dev->m_txStallTimer->isActive());
+
+			// Past original 600 ms deadline (250 + 370 = 620 ms), still open with >= 200 ms margin left
+			QTest::qWait(370);
+			QCOMPARE(ioSpy.count(), 0);
+			QVERIFY(port->isOpen());
+			QVERIFY(dev->m_txStallTimer->isActive());
+
+			// Also verify direct onBytesWritten(1) slot reset extends the watchdog past another 600 ms
+			const int writtenEventsBeforeSlot = bytesWrittenSpy.count();
 			dev->onBytesWritten(1);
-			QTest::qWait(160);
+			QTest::qWait(370);
+			QCOMPARE(bytesWrittenSpy.count(), writtenEventsBeforeSlot);
 			QCOMPARE(ioSpy.count(), 0);
 			QVERIFY(port->isOpen());
 			QVERIFY(dev->m_txStallTimer->isActive());
 
 			// Do not drain master: TX-stall watchdog must close port and emit ioDeviceSuccess(false)
-			QTRY_COMPARE_WITH_TIMEOUT(ioSpy.count(), 1, 1000);
+			QTRY_COMPARE_WITH_TIMEOUT(ioSpy.count(), 1, 1500);
 			QCOMPARE(ioSpy.at(0).at(0).toBool(), false);
 			QVERIFY(!port->isOpen());
 			QVERIFY(!dev->m_lastWillTimer->isActive());
