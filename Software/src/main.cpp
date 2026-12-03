@@ -43,6 +43,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include "WindowsPowerThrottling.hpp"
 #endif
 
 #ifdef Q_OS_MACOS
@@ -136,6 +137,10 @@ int main(int argc, char **argv)
 	SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_APPLICATION_DIR);
 	SetSearchPathMode(BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE | BASE_SEARCH_PATH_PERMANENT);
 
+	// Opt out of Windows background EcoQoS and timer-resolution throttling when minimized to tray.
+	const WindowsPowerThrottling::PowerThrottlingResult powerThrottlingResult =
+		WindowsPowerThrottling::disableWindowsPowerThrottling();
+
 	// Mutex used by InnoSetup to detect that app is runnning.
 	// http://www.jrsoftware.org/ishelp/index.php?topic=setup_appmutex
 	HANDLE appMutex = CreateMutexW(NULL, FALSE, L"LightpackAppMutex");
@@ -153,6 +158,10 @@ int main(int argc, char **argv)
 	const int logInitResult = g_debugLevel > 0 ? logWriter.initEnabled(lightpackApp.configDir() + "/Logs") : logWriter.initDisabled(lightpackApp.configDir() + "/Logs");
 	if (logInitResult != LightpackApplication::OK_ErrorCode)
 		exit(logInitResult);
+
+#ifdef Q_OS_WIN
+	WindowsPowerThrottling::logPowerThrottlingResult(powerThrottlingResult);
+#endif
 
 	Q_INIT_RESOURCE(LightpackResources);
 
