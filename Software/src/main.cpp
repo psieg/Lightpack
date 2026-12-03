@@ -43,6 +43,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include "WindowsPowerThrottling.hpp"
 #endif
 
 #ifdef Q_OS_MACOS
@@ -103,143 +104,6 @@ QString getApplicationDirectoryPath(const char * firstCmdArgument)
 	return appDirPath;
 }
 
-#ifdef Q_OS_WIN
-namespace {
-
-// Guard SDK power-throttling definitions: ProcessPowerThrottling is an enum value
-// (not a preprocessor macro), while PROCESS_POWER_THROTTLING_CURRENT_VERSION is
-// defined alongside PROCESS_POWER_THROTTLING_STATE and ProcessPowerThrottling in
-// Windows 10 RS3+ SDKs (<processthreadsapi.h>).
-#ifdef PROCESS_POWER_THROTTLING_CURRENT_VERSION
-constexpr int kProcessPowerThrottling = 4;
-using SetProcessInformationFn = BOOL (WINAPI *)(HANDLE, PROCESS_INFORMATION_CLASS, LPVOID, DWORD);
-constexpr PROCESS_INFORMATION_CLASS kPowerThrottlingInfoClass =
-	static_cast<PROCESS_INFORMATION_CLASS>(kProcessPowerThrottling);
-#else
-#define PROCESS_POWER_THROTTLING_CURRENT_VERSION 1
-typedef struct _PROCESS_POWER_THROTTLING_STATE {
-	ULONG Version;
-	ULONG ControlMask;
-	ULONG StateMask;
-} PROCESS_POWER_THROTTLING_STATE;
-using SetProcessInformationFn = BOOL (WINAPI *)(HANDLE, int, LPVOID, DWORD);
-constexpr int kPowerThrottlingInfoClass = 4;
-#endif
-
-#ifndef PROCESS_POWER_THROTTLING_EXECUTION_SPEED
-#define PROCESS_POWER_THROTTLING_EXECUTION_SPEED 0x1
-#endif
-#ifndef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
-#define PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION 0x4
-#endif
-
-struct PowerThrottlingResult
-{
-	enum class Status
-	{
-		DisabledAll,
-		DisabledExecutionSpeedOnly,
-		Unavailable,
-		Failed
-	};
-
-	Status status = Status::Unavailable;
-	DWORD error = ERROR_SUCCESS;
-	DWORD fallbackError = ERROR_SUCCESS;
-};
-
-PowerThrottlingResult disableWindowsPowerThrottling()
-{
-	PowerThrottlingResult result;
-
-	const HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
-	if (hKernel32 == nullptr) {
-		result.status = PowerThrottlingResult::Status::Failed;
-		result.error = GetLastError();
-		return result;
-	}
-
-#if defined(__clang__)
-#ifdef __has_warning
-#if __has_warning("-Wcast-function-type")
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wcast-function-type"
-#endif
-#endif
-#elif defined(__GNUC__) && (__GNUC__ >= 8)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wcast-function-type"
-#endif
-	const SetProcessInformationFn setProcessInformation =
-		reinterpret_cast<SetProcessInformationFn>(GetProcAddress(hKernel32, "SetProcessInformation"));
-#if defined(__clang__)
-#ifdef __has_warning
-#if __has_warning("-Wcast-function-type")
-#pragma clang diagnostic pop
-#endif
-#endif
-#elif defined(__GNUC__) && (__GNUC__ >= 8)
-#pragma GCC diagnostic pop
-#endif
-	if (setProcessInformation == nullptr) {
-		result.status = PowerThrottlingResult::Status::Unavailable;
-		result.error = GetLastError();
-		return result;
-	}
-
-	PROCESS_POWER_THROTTLING_STATE powerThrottling{};
-	powerThrottling.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-	powerThrottling.ControlMask =
-		PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
-	powerThrottling.StateMask = 0;
-
-	if (setProcessInformation(GetCurrentProcess(), kPowerThrottlingInfoClass, &powerThrottling,
-			static_cast<DWORD>(sizeof(powerThrottling))) != FALSE) {
-		result.status = PowerThrottlingResult::Status::DisabledAll;
-		return result;
-	}
-
-	result.error = GetLastError();
-
-	// Windows 10 rejects PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION with
-	// ERROR_INVALID_PARAMETER; fall back to disabling EcoQoS execution-speed throttling.
-	powerThrottling.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
-	powerThrottling.StateMask = 0;
-	if (setProcessInformation(GetCurrentProcess(), kPowerThrottlingInfoClass, &powerThrottling,
-			static_cast<DWORD>(sizeof(powerThrottling))) != FALSE) {
-		result.status = PowerThrottlingResult::Status::DisabledExecutionSpeedOnly;
-		return result;
-	}
-
-	result.status = PowerThrottlingResult::Status::Failed;
-	result.fallbackError = GetLastError();
-	return result;
-}
-
-void logWindowsPowerThrottlingResult(const PowerThrottlingResult& result)
-{
-	switch (result.status) {
-	case PowerThrottlingResult::Status::DisabledAll:
-		qDebug() << "Disabled Windows power and timer-resolution throttling";
-		break;
-	case PowerThrottlingResult::Status::DisabledExecutionSpeedOnly:
-		qDebug() << "Disabled Windows execution-speed power throttling; timer-resolution flag unsupported, error:"
-			<< result.error;
-		break;
-	case PowerThrottlingResult::Status::Unavailable:
-		qDebug() << "SetProcessInformation unavailable, error:" << result.error
-			<< "- skipping Windows power throttling opt-out";
-		break;
-	case PowerThrottlingResult::Status::Failed:
-		qWarning() << "Failed to disable Windows power throttling, initial error:" << result.error
-			<< "fallback error:" << result.fallbackError;
-		break;
-	}
-}
-
-} // namespace
-#endif
-
 int main(int argc, char **argv)
 {
 
@@ -274,7 +138,8 @@ int main(int argc, char **argv)
 	SetSearchPathMode(BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE | BASE_SEARCH_PATH_PERMANENT);
 
 	// Opt out of Windows background EcoQoS and timer-resolution throttling when minimized to tray.
-	const PowerThrottlingResult powerThrottlingResult = disableWindowsPowerThrottling();
+	const WindowsPowerThrottling::PowerThrottlingResult powerThrottlingResult =
+		WindowsPowerThrottling::disableWindowsPowerThrottling();
 
 	// Mutex used by InnoSetup to detect that app is runnning.
 	// http://www.jrsoftware.org/ishelp/index.php?topic=setup_appmutex
@@ -295,7 +160,7 @@ int main(int argc, char **argv)
 		exit(logInitResult);
 
 #ifdef Q_OS_WIN
-	logWindowsPowerThrottlingResult(powerThrottlingResult);
+	WindowsPowerThrottling::logPowerThrottlingResult(powerThrottlingResult);
 #endif
 
 	Q_INIT_RESOURCE(LightpackResources);

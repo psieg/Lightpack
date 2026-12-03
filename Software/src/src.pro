@@ -363,7 +363,8 @@ HEADERS += \
     systrayicon/SysTrayIcon.hpp \
     UpdatesProcessor.hpp \
     LightpackCommandLineParser.hpp \
-    WizardWaitHelper.hpp
+    WizardWaitHelper.hpp \
+    WindowsPowerThrottling.hpp
 
 contains(DEFINES,SOUNDVIZ_SUPPORT) {
     SOURCES += SoundManagerBase.cpp SoundVisualizer.cpp
