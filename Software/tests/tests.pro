@@ -82,10 +82,12 @@ HEADERS += \
     ../src/LedDeviceManager.hpp \
     ../src/SystemSession.hpp \
     ../src/TimeEvaluations.hpp \
+    ../src/WindowsPowerThrottling.hpp \
     LightpackCommandLineParserTest.hpp \
     SettingsMigrationTest.hpp \
     LedDeviceManagerTest.hpp \
-    PluginHardeningTest.hpp
+    PluginHardeningTest.hpp \
+    WindowsPowerThrottlingTest.hpp
 
 SOURCES += \
     ../src/ApiServerSetColorTask.cpp \
@@ -114,7 +116,8 @@ SOURCES += \
     ../src/UpdatesProcessor.cpp \
     LightpackCommandLineParserTest.cpp \
     SettingsMigrationTest.cpp \
-    LedDeviceManagerTest.cpp
+    LedDeviceManagerTest.cpp \
+    WindowsPowerThrottlingTest.cpp
 
 win32{
     HEADERS += \

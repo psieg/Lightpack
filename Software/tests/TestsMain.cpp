@@ -10,6 +10,7 @@
 #include "SettingsMigrationTest.hpp"
 #include "LedDeviceManagerTest.hpp"
 #include "PluginHardeningTest.hpp"
+#include "WindowsPowerThrottlingTest.hpp"
 #include "debug.h"
 
 #include <iostream>
@@ -41,6 +42,7 @@ int main(int argc, char *argv[])
 	tests.append(new LightpackCommandLineParserTest());
 	tests.append(new LedDeviceManagerTest());
 	tests.append(new PluginHardeningTest());
+	tests.append(new WindowsPowerThrottlingTest());
 
 	int exitCode = 0;
 	for(int i=0; i < tests.size(); i++) {
