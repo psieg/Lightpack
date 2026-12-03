@@ -307,6 +307,8 @@ void LightpackApplication::startBacklight()
 
 	bool isBacklightEnabled = (m_backlightStatus == Backlight::StatusOn || m_backlightStatus == Backlight::StatusDeviceError);
 	bool isCanStart = (isBacklightEnabled && m_deviceLockStatus == DeviceLocked::Unlocked);
+	if (isBacklightEnabled)
+		m_isPreparingForShutdown = false;
 
 	m_pluginInterface->resultBacklightStatus(m_backlightStatus);
 
@@ -736,7 +738,6 @@ void LightpackApplication::startLedDeviceManager()
 	if (!m_noGui)
 	{
 		connect(m_settingsWindow, &SettingsWindow::requestFirmwareVersion,			m_ledDeviceManager, &LedDeviceManager::requestFirmwareVersion,							Qt::QueuedConnection);
-		connect(m_settingsWindow, &SettingsWindow::switchOffLeds,					m_ledDeviceManager, &LedDeviceManager::switchOffLeds,									Qt::QueuedConnection);
 		connect(m_settingsWindow, &SettingsWindow::switchOnLeds,					m_ledDeviceManager, &LedDeviceManager::switchOnLeds,									Qt::QueuedConnection);
 		connect(m_ledDeviceManager, &LedDeviceManager::openDeviceSuccess,		m_settingsWindow, &SettingsWindow::ledDeviceOpenSuccess,						Qt::QueuedConnection);
 		connect(m_ledDeviceManager, &LedDeviceManager::ioDeviceSuccess,			m_settingsWindow, &SettingsWindow::ledDeviceCallSuccess,						Qt::QueuedConnection);
@@ -878,6 +879,10 @@ void LightpackApplication::prepareForShutdown()
 {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO;
 
+	if (m_isPreparingForShutdown)
+		return;
+	m_isPreparingForShutdown = true;
+
 	if (m_grabManager)
 		m_grabManager->start(false);
 	if (m_moodlampManager)
@@ -938,6 +943,8 @@ void LightpackApplication::settingsChanged()
 
 	bool isBacklightEnabled = Settings::isBacklightEnabled();
 	bool isCanStart = (isBacklightEnabled && m_deviceLockStatus == DeviceLocked::Unlocked);
+	if (isBacklightEnabled)
+		m_isPreparingForShutdown = false;
 
 //	numberOfLedsChanged(Settings::getNumberOfLeds(Settings::getConnectedDevice()));
 

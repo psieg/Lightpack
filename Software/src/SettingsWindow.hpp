@@ -62,7 +62,6 @@ public:
 	QWidget* getSettingBox();
 
 signals:
-	void switchOffLeds();
 	void switchOnLeds();
 	void showLedWidgets(bool visible);
 	void setColoredLedWidget(bool colored);

@@ -802,23 +802,70 @@ void LedDeviceManagerTest::testSwitchOffLedsSyncFlushesWithInFlightSetColors()
 
 	// Second SetColors stays queued while first is in flight and must be dropped by switchOffLedsSync
 	QVERIFY(QMetaObject::invokeMethod(mgr, "setColors", Qt::QueuedConnection, Q_ARG(QList<QRgb>, red)));
+	bool redQueued = false;
+	QVERIFY(QMetaObject::invokeMethod(mgr, [mgr, &redQueued]() {
+		redQueued = mgr->m_cmdQueue.contains(LedDeviceCommands::SetColors);
+	}, Qt::BlockingQueuedConnection));
+	QVERIFY(redQueued);
 
-	bool offLedsEntered = false;
-	QThread *releaser = QThread::create([dev, &offLedsEntered]() {
-		QThread::msleep(40);
+	std::atomic<bool> offLedsEntered{ false };
+	struct ReleaserThreadGuard {
+		QThread *thread{ nullptr };
+		MockLedDevice *dev{ nullptr };
+		bool join(unsigned long timeoutMs = 2000) {
+			if (!thread)
+				return true;
+			const bool finished = thread->wait(timeoutMs);
+			if (finished) {
+				delete thread;
+				thread = nullptr;
+			}
+			return finished;
+		}
+		~ReleaserThreadGuard() {
+			if (thread) {
+				thread->requestInterruption();
+				dev->holdSetColors.store(false);
+				dev->holdOffLeds.store(false);
+				dev->setColorsReleaseSem.release(4);
+				dev->offLedsEnteredSem.release(1);
+				dev->offLedsReleaseSem.release(4);
+				thread->wait(2000);
+				delete thread;
+				thread = nullptr;
+			}
+		}
+	} releaserGuard{ nullptr, dev };
+
+	releaserGuard.thread = QThread::create([mgr, dev, &offLedsEntered]() {
+		// Wait deterministically until switchOffLedsSync() has run enqueueSwitchOffLeds()
+		// and entered its local QEventLoop on mgrThread.
+		bool syncWaiting = false;
+		QElapsedTimer syncWaitTimer;
+		syncWaitTimer.start();
+		while (!syncWaiting && !QThread::currentThread()->isInterruptionRequested() && syncWaitTimer.elapsed() < 1000) {
+			QMetaObject::invokeMethod(mgr, [mgr, &syncWaiting]() {
+				syncWaiting = (mgr->m_backlightStatus == Backlight::StatusOff
+					&& mgr->m_cmdQueue.contains(LedDeviceCommands::OffLeds));
+			}, Qt::BlockingQueuedConnection);
+			if (!syncWaiting)
+				QThread::msleep(1);
+		}
+		if (!syncWaiting || QThread::currentThread()->isInterruptionRequested())
+			return;
+
 		dev->holdSetColors.store(false);
 		dev->setColorsReleaseSem.release();
-		offLedsEntered = dev->offLedsEnteredSem.tryAcquire(1, 1000);
-		QThread::msleep(30);
+		offLedsEntered.store(dev->offLedsEnteredSem.tryAcquire(1, 1000));
 		dev->holdOffLeds.store(false);
 		dev->offLedsReleaseSem.release();
 	});
-	releaser->start();
+	QVERIFY(releaserGuard.thread != nullptr);
+	releaserGuard.thread->start();
 
 	QVERIFY(QMetaObject::invokeMethod(mgr, "switchOffLedsSync", Qt::BlockingQueuedConnection, Q_ARG(int, 1000)));
-	QVERIFY(releaser->wait(2000));
-	delete releaser;
-	QVERIFY(offLedsEntered);
+	QVERIFY(releaserGuard.join(2000));
+	QVERIFY(offLedsEntered.load());
 
 	// Immediately upon return (no waiting), OffLeds must have already completed on the device
 	const QStringList events = dev->eventsSnapshot();

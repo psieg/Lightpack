@@ -144,4 +144,5 @@ private:
 	bool m_isLightsWereOnBeforeLock = false;
 	bool m_isLightsWereOnBeforeDisplaySleep = false;
 	bool m_isLightsWereOnBeforeSuspend = false;
+	bool m_isPreparingForShutdown = false;
 };
