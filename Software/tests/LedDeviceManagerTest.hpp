@@ -41,10 +41,13 @@ public:
 
 	std::atomic<bool> holdOpen{ false };
 	std::atomic<bool> holdSetColors{ false };
+	std::atomic<bool> holdOffLeds{ false };
 	QSemaphore openEnteredSem{ 0 };
 	QSemaphore openReleaseSem{ 0 };
 	QSemaphore setColorsEnteredSem{ 0 };
 	QSemaphore setColorsReleaseSem{ 0 };
+	QSemaphore offLedsEnteredSem{ 0 };
+	QSemaphore offLedsReleaseSem{ 0 };
 
 public slots:
 	void open() override;
@@ -113,6 +116,8 @@ private Q_SLOTS:
 	void testPendingOpensSelfHealsAfterConsecutiveTimeouts();
 	void testFirmwareVersionRequestedWhileOpeningIsReplayed();
 	void testOpenTimeoutRetriesCleanly();
+	void testSwitchOffLedsSyncFlushesWithInFlightSetColors();
+	void testSwitchOffLedsSyncBoundedTimeoutWhenStalled();
 	void testRealDevicesSingleAckAndCleanDestructor();
 
 private:

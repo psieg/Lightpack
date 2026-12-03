@@ -441,7 +441,7 @@ void SettingsWindow::closeEvent(QCloseEvent *event)
 	}
 	else {
 		// terminate application if we're running in "trayless" mode
-		QApplication::quit();
+		quit();
 	}
 }
 
@@ -1016,7 +1016,7 @@ void SettingsWindow::processMessage(const QString &message)
 		profileSwitch(profile);
 	} else if (message == QStringLiteral("quitForWizard")) {
 		qWarning() << "Wizard was started, quitting!";
-		LightpackApplication::quit();
+		quit();
 	} else if (m_trayIcon != NULL) { // "alreadyRunning"
 		qWarning() << message;
 		m_trayIcon->showMessage(SysTrayIcon::MessageAnotherInstance);
@@ -2122,14 +2122,8 @@ bool SettingsWindow::isDx1011CaptureEnabled() {
 
 void SettingsWindow::quit()
 {
-	if (!ui->checkBox_KeepLightsOnAfterExit->isChecked())
-	{
-		// Process all currently pending signals (which may include updating the color signals)
-		QApplication::processEvents(QEventLoop::AllEvents, 1000);
-
-		emit switchOffLeds();
-		QApplication::processEvents(QEventLoop::AllEvents, 1000);
-	}
+	if (LightpackApplication *app = getLightpackApp())
+		app->prepareForShutdown();
 
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << "trayIcon->hide();";
 
