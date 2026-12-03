@@ -29,6 +29,7 @@
 #include "Settings.hpp"
 #include "debug.h"
 #include "stdio.h"
+#include <QElapsedTimer>
 #include <QtSerialPort/QSerialPortInfo>
 
 using namespace SettingsScope;
@@ -164,7 +165,16 @@ void LedDeviceArdulight::switchOffLeds()
 						.append((char)0);
 	}
 
-	bool ok = writeBuffer(m_writeBuffer);
+	bool ok = writeBuffer(m_writeBuffer, true);
+	if (ok && m_ArdulightDevice && m_ArdulightDevice->isOpen()) {
+		QElapsedTimer flushTimer;
+		flushTimer.start();
+		while (m_ArdulightDevice->bytesToWrite() > 0) {
+			const qint64 remaining = 250 - flushTimer.elapsed();
+			if (remaining <= 0 || !m_ArdulightDevice->waitForBytesWritten(static_cast<int>(remaining)))
+				break;
+		}
+	}
 
 	ack(ok);
 }

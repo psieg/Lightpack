@@ -237,6 +237,10 @@ void LightpackApplication::initializeAll()
 	for (EventFilters::const_iterator it = m_EventFilters.cbegin(); it != m_EventFilters.cend(); ++it)
 		this->installNativeEventFilter(it->data());
 
+#ifndef QT_NO_SESSIONMANAGER
+	connect(this, &QGuiApplication::commitDataRequest, this, &LightpackApplication::commitData);
+#endif
+
 	emit postInitialization();
 }
 
@@ -395,15 +399,7 @@ void LightpackApplication::onSessionChange(SystemSession::Status change)
 	switch (change)
 	{
 		case SystemSession::Status::Ending:
-			if (!SettingsScope::Settings::isKeepLightsOnAfterExit())
-			{
-				// Process all currently pending signals (which may include updating the color signals)
-				QApplication::processEvents(QEventLoop::AllEvents, 500);
-
-				if (m_ledDeviceManager)
-					QMetaObject::invokeMethod(m_ledDeviceManager, "switchOffLeds", Qt::QueuedConnection);
-				QApplication::processEvents(QEventLoop::AllEvents, 500);
-			}
+			prepareForShutdown();
 			break;
 		case SystemSession::Status::Locking:
 			if (!m_isSessionLocked)
@@ -878,26 +874,45 @@ void LightpackApplication::initGrabManager()
 #endif
 }
 
+void LightpackApplication::prepareForShutdown()
+{
+	DEBUG_LOW_LEVEL << Q_FUNC_INFO;
+
+	if (m_grabManager)
+		m_grabManager->start(false);
+	if (m_moodlampManager)
+		m_moodlampManager->start(false);
+#ifdef SOUNDVIZ_SUPPORT
+	if (m_soundManager)
+		m_soundManager->start(false);
+#endif
+
+	if (!SettingsScope::Settings::isKeepLightsOnAfterExit()
+		&& m_ledDeviceManager
+		&& m_ledDeviceManagerThread
+		&& m_ledDeviceManagerThread->isRunning())
+	{
+		if (QThread::currentThread() == m_ledDeviceManagerThread) {
+			m_ledDeviceManager->switchOffLedsSync(1000);
+		} else {
+			QMetaObject::invokeMethod(
+				m_ledDeviceManager,
+				"switchOffLedsSync",
+				Qt::BlockingQueuedConnection,
+				Q_ARG(int, 1000));
+		}
+	}
+}
+
+#ifndef QT_NO_SESSIONMANAGER
 void LightpackApplication::commitData(QSessionManager &sessionManager)
 {
 	Q_UNUSED(sessionManager);
 
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Off leds before quit";
-
-	if (m_ledDeviceManager != NULL)
-	{
-		// Disable signals with new colors
-		if (m_settingsWindow)
-			disconnect(m_settingsWindow, &SettingsWindow::updateLedsColors, m_ledDeviceManager, &LedDeviceManager::setColors);
-
-		// Process all currently pending signals
-		QApplication::processEvents(QEventLoop::AllEvents, 1000);
-
-		// Send signal and process it
-		QMetaObject::invokeMethod(m_ledDeviceManager, "switchOffLeds", Qt::QueuedConnection);
-		QApplication::processEvents(QEventLoop::AllEvents, 1000);
-	}
+	prepareForShutdown();
 }
+#endif
 
 void LightpackApplication::profileSwitch(const QString & configName)
 {

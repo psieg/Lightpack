@@ -1,6 +1,7 @@
 #include "LedDeviceManagerTest.hpp"
 
 #include <QtTest>
+#include <QElapsedTimer>
 #include <QTemporaryDir>
 #include <QSignalSpy>
 #include <QTimer>
@@ -128,6 +129,10 @@ void MockLedDevice::setColors(const QList<QRgb> &colors)
 void MockLedDevice::switchOffLeds()
 {
 	recordEvent(QStringLiteral("offLeds"));
+	if (holdOffLeds.load()) {
+		offLedsEnteredSem.release();
+		offLedsReleaseSem.acquire();
+	}
 	ack(nextOffLedsResult.load());
 }
 
@@ -742,6 +747,181 @@ void LedDeviceManagerTest::testOpenTimeoutRetriesCleanly()
 	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 2 && ioSpy.last().at(0).toBool() == true, 1500);
 }
 
+void LedDeviceManagerTest::testSwitchOffLedsSyncFlushesWithInFlightSetColors()
+{
+	MockLedDevice *dev = new MockLedDevice();
+	TestableLedDeviceManager *mgr = new TestableLedDeviceManager(dev);
+	QThread mgrThread;
+	dev->moveToThread(&mgrThread);
+	mgr->moveToThread(&mgrThread);
+	mgrThread.start();
+
+	struct ThreadCleanupGuard {
+		MockLedDevice *dev;
+		TestableLedDeviceManager *&mgr;
+		QThread &mgrThread;
+		~ThreadCleanupGuard() {
+			dev->holdOpen.store(false);
+			dev->holdSetColors.store(false);
+			dev->holdOffLeds.store(false);
+			dev->openReleaseSem.release(4);
+			dev->setColorsReleaseSem.release(4);
+			dev->offLedsReleaseSem.release(4);
+			if (mgr) {
+				QMetaObject::invokeMethod(mgr, [this]() {
+					delete mgr;
+					mgr = nullptr;
+				}, Qt::BlockingQueuedConnection);
+			}
+			mgrThread.quit();
+			mgrThread.wait(2000);
+		}
+	} cleanup{ dev, mgr, mgrThread };
+
+	QSignalSpy openSpy(mgr, &LedDeviceManager::openDeviceSuccess);
+	QSignalSpy ioSpy(mgr, &LedDeviceManager::ioDeviceSuccess);
+
+	QVERIFY(QMetaObject::invokeMethod(mgr, "init", Qt::BlockingQueuedConnection));
+	QTRY_VERIFY_WITH_TIMEOUT(openSpy.count() == 1 && ioSpy.count() >= 1, 2000);
+
+	LedDeviceManager::LinkState linkState = LedDeviceManager::LinkState::Closed;
+	QVERIFY(QMetaObject::invokeMethod(mgr, [mgr, &linkState]() {
+		linkState = mgr->m_linkState;
+	}, Qt::BlockingQueuedConnection));
+	QCOMPARE(linkState, LedDeviceManager::LinkState::Ready);
+
+	// 1. Hold a SetColors command in flight, enqueue a second SetColors, and hold OffLeds briefly
+	dev->takeEvents();
+	dev->holdSetColors.store(true);
+	dev->holdOffLeds.store(true);
+
+	const QList<QRgb> white = { qRgb(255, 255, 255) };
+	const QList<QRgb> red = { qRgb(255, 0, 0) };
+	QVERIFY(QMetaObject::invokeMethod(mgr, "setColors", Qt::QueuedConnection, Q_ARG(QList<QRgb>, white)));
+	QVERIFY(dev->setColorsEnteredSem.tryAcquire(1, 1000));
+
+	// Second SetColors stays queued while first is in flight and must be dropped by switchOffLedsSync
+	QVERIFY(QMetaObject::invokeMethod(mgr, "setColors", Qt::QueuedConnection, Q_ARG(QList<QRgb>, red)));
+
+	bool offLedsEntered = false;
+	QThread *releaser = QThread::create([dev, &offLedsEntered]() {
+		QThread::msleep(40);
+		dev->holdSetColors.store(false);
+		dev->setColorsReleaseSem.release();
+		offLedsEntered = dev->offLedsEnteredSem.tryAcquire(1, 1000);
+		QThread::msleep(30);
+		dev->holdOffLeds.store(false);
+		dev->offLedsReleaseSem.release();
+	});
+	releaser->start();
+
+	QVERIFY(QMetaObject::invokeMethod(mgr, "switchOffLedsSync", Qt::BlockingQueuedConnection, Q_ARG(int, 1000)));
+	QVERIFY(releaser->wait(2000));
+	delete releaser;
+	QVERIFY(offLedsEntered);
+
+	// Immediately upon return (no waiting), OffLeds must have already completed on the device
+	const QStringList events = dev->eventsSnapshot();
+	QCOMPARE(events.count(QStringLiteral("setColors")), 1);
+	QCOMPARE(events.count(QStringLiteral("offLeds")), 1);
+	QVERIFY(events.lastIndexOf(QStringLiteral("offLeds")) > events.lastIndexOf(QStringLiteral("setColors")));
+	QCOMPARE(dev->colorsHistorySnapshot().last(), white);
+
+	Backlight::Status status = Backlight::StatusOn;
+	bool lastCmdDone = false;
+	bool queueEmpty = false;
+	QVERIFY(QMetaObject::invokeMethod(mgr, [mgr, &status, &lastCmdDone, &queueEmpty]() {
+		status = mgr->m_backlightStatus;
+		lastCmdDone = mgr->m_isLastCommandCompleted;
+		queueEmpty = mgr->m_cmdQueue.isEmpty();
+	}, Qt::BlockingQueuedConnection));
+	QCOMPARE(status, Backlight::StatusOff);
+	QVERIFY(lastCmdDone);
+	QVERIFY(queueEmpty);
+
+	// 2. Also verify idle Ready state flushes OffLeds synchronously
+	dev->takeEvents();
+	QVERIFY(QMetaObject::invokeMethod(mgr, "switchOffLedsSync", Qt::BlockingQueuedConnection, Q_ARG(int, 1000)));
+	QCOMPARE(dev->eventsSnapshot().count(QStringLiteral("offLeds")), 1);
+	QVERIFY(QMetaObject::invokeMethod(mgr, [mgr, &status, &lastCmdDone]() {
+		status = mgr->m_backlightStatus;
+		lastCmdDone = mgr->m_isLastCommandCompleted;
+	}, Qt::BlockingQueuedConnection));
+	QCOMPARE(status, Backlight::StatusOff);
+	QVERIFY(lastCmdDone);
+}
+
+void LedDeviceManagerTest::testSwitchOffLedsSyncBoundedTimeoutWhenStalled()
+{
+	// 1. Stalled OffLeds must return within bounded timeoutMs even when m_cmdTimeoutMs is larger
+	{
+		MockLedDevice *dev = new MockLedDevice();
+		TestableLedDeviceManager mgr(dev);
+		mgr.m_cmdTimeoutMs = 5000;
+
+		QSignalSpy openSpy(&mgr, &LedDeviceManager::openDeviceSuccess);
+		QSignalSpy ioSpy(&mgr, &LedDeviceManager::ioDeviceSuccess);
+		mgr.init();
+		QTRY_VERIFY(openSpy.count() == 1 && ioSpy.count() >= 1 && mgr.m_linkState == LedDeviceManager::LinkState::Ready);
+
+		dev->holdOffLeds.store(true);
+
+		QElapsedTimer elapsed;
+		elapsed.start();
+		mgr.switchOffLedsSync(120);
+		const qint64 waitMs = elapsed.elapsed();
+
+		QVERIFY2(waitMs >= 80 && waitMs < 1000, qPrintable(QStringLiteral("Unexpected waitMs=%1").arg(waitMs)));
+		QCOMPARE(mgr.m_backlightStatus, Backlight::StatusOff);
+		QCOMPARE(dev->eventsSnapshot().count(QStringLiteral("offLeds")), 1);
+
+		// Unblock device thread before mgr destruction
+		dev->holdOffLeds.store(false);
+		dev->offLedsReleaseSem.release();
+		QTRY_VERIFY(mgr.m_isLastCommandCompleted);
+	}
+
+	// 2. Stalled SetColors that trips m_cmdTimeoutTimer wakes switchOffLedsSync immediately via resetCommandState()
+	{
+		MockLedDevice *dev = new MockLedDevice();
+		TestableLedDeviceManager mgr(dev);
+		mgr.m_cmdTimeoutMs = 80;
+
+		QSignalSpy openSpy(&mgr, &LedDeviceManager::openDeviceSuccess);
+		QSignalSpy ioSpy(&mgr, &LedDeviceManager::ioDeviceSuccess);
+		mgr.init();
+		QTRY_VERIFY(openSpy.count() == 1 && ioSpy.count() >= 1 && mgr.m_linkState == LedDeviceManager::LinkState::Ready);
+
+		dev->holdSetColors.store(true);
+		const QList<QRgb> blue = { qRgb(0, 0, 255) };
+		mgr.setColors(blue);
+		QVERIFY(dev->setColorsEnteredSem.tryAcquire(1, 1000));
+
+		QElapsedTimer elapsed;
+		elapsed.start();
+		mgr.switchOffLedsSync(2000);
+		const qint64 waitMs = elapsed.elapsed();
+
+		QVERIFY2(waitMs < 1000, qPrintable(QStringLiteral("Did not wake early on resetCommandState; waitMs=%1").arg(waitMs)));
+		QCOMPARE(mgr.m_backlightStatus, Backlight::StatusOff);
+		QCOMPARE(mgr.m_linkState, LedDeviceManager::LinkState::Closed);
+
+		dev->holdSetColors.store(false);
+		dev->setColorsReleaseSem.release();
+	}
+
+	// 3. Closed device returns immediately without waiting
+	{
+		MockLedDevice *dev = new MockLedDevice();
+		TestableLedDeviceManager mgr(dev);
+		QElapsedTimer elapsed;
+		elapsed.start();
+		mgr.switchOffLedsSync(1000);
+		QVERIFY(elapsed.elapsed() < 100);
+		QCOMPARE(mgr.m_backlightStatus, Backlight::StatusOff);
+	}
+}
+
 void LedDeviceManagerTest::testRealDevicesSingleAckAndCleanDestructor()
 {
 	// 1. LedDeviceLightpack: close() must not block ping timer signals; updateDeviceSettings() emits 1 ack
@@ -760,12 +940,16 @@ void LedDeviceManagerTest::testRealDevicesSingleAckAndCleanDestructor()
 		QCOMPARE(lpAckSpy.count(), 1);
 	}
 
-	// 2. LedDeviceAdalight & LedDeviceArdulight: updateDeviceSettings() emits 1 ack, close() emits 0 acks
+	// 2. LedDeviceAdalight & LedDeviceArdulight: updateDeviceSettings() emits 1 ack, switchOffLeds() on closed emits 1 ack(false), close() emits 0 acks
 	{
 		LedDeviceAdalight ada(QStringLiteral("COM_NONEXISTENT_TEST"), 115200);
 		QSignalSpy adaAckSpy(&ada, &AbstractLedDevice::commandCompleted);
 		ada.updateDeviceSettings();
 		QCOMPARE(adaAckSpy.count(), 1);
+		adaAckSpy.clear();
+		ada.switchOffLeds();
+		QCOMPARE(adaAckSpy.count(), 1);
+		QCOMPARE(adaAckSpy.at(0).at(0).toBool(), false);
 		adaAckSpy.clear();
 		ada.close();
 		QCOMPARE(adaAckSpy.count(), 0);
@@ -775,6 +959,10 @@ void LedDeviceManagerTest::testRealDevicesSingleAckAndCleanDestructor()
 		QSignalSpy arduAckSpy(&ardu, &AbstractLedDevice::commandCompleted);
 		ardu.updateDeviceSettings();
 		QCOMPARE(arduAckSpy.count(), 1);
+		arduAckSpy.clear();
+		ardu.switchOffLeds();
+		QCOMPARE(arduAckSpy.count(), 1);
+		QCOMPARE(arduAckSpy.at(0).at(0).toBool(), false);
 		arduAckSpy.clear();
 		ardu.close();
 		QCOMPARE(arduAckSpy.count(), 0);
