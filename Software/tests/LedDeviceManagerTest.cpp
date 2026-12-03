@@ -1,9 +1,19 @@
 #include "LedDeviceManagerTest.hpp"
 
 #include <QtTest>
+#include <QFile>
 #include <QTemporaryDir>
 #include <QSignalSpy>
 #include <QTimer>
+#include <memory>
+
+#ifdef Q_OS_LINUX
+#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+#endif
 
 #include "../src/Settings.hpp"
 #include "../src/SystemSession.hpp"
@@ -811,3 +821,424 @@ void LedDeviceManagerTest::testRealDevicesSingleAckAndCleanDestructor()
 		QVERIFY(deviceThread != nullptr);
 	}
 }
+
+void LedDeviceManagerTest::testAsyncIoErrorTriggersRecoveryAndReplay()
+{
+	MockLedDevice *dev = new MockLedDevice();
+	TestableLedDeviceManager mgr(dev);
+
+	QSignalSpy ioSpy(&mgr, &LedDeviceManager::ioDeviceSuccess);
+	QSignalSpy openSpy(&mgr, &LedDeviceManager::openDeviceSuccess);
+
+	mgr.init();
+	QTRY_VERIFY(openSpy.count() == 1 && mgr.m_linkState == LedDeviceManager::LinkState::Ready);
+	QTRY_VERIFY(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted);
+
+	// 1. Send a color frame and wait until idle (simulates steady state between frames)
+	const QList<QRgb> amber = { qRgb(255, 160, 0) };
+	const QList<QRgb> cyan = { qRgb(0, 220, 255) };
+	mgr.setColors(amber);
+	QTRY_VERIFY(mgr.m_isLastCommandCompleted);
+	QCOMPARE(dev->colorsHistorySnapshot().last(), amber);
+
+	ioSpy.clear();
+	openSpy.clear();
+	dev->takeEvents();
+
+	// Trigger async out-of-band ioDeviceSuccess(false) while no command is in flight
+	dev->emitOutOfBandError();
+
+	QTRY_COMPARE_WITH_TIMEOUT(ioSpy.count(), 1, 1000);
+	QCOMPARE(ioSpy.at(0).at(0).toBool(), false);
+	QCOMPARE(mgr.m_linkState, LedDeviceManager::LinkState::Closed);
+	QVERIFY(mgr.m_recreateTimer->isActive());
+
+	// Frame update arriving during recovery is saved and replayed once reopened
+	mgr.setColors(cyan);
+
+	QTRY_VERIFY_WITH_TIMEOUT(
+		openSpy.count() == 1 &&
+		mgr.m_linkState == LedDeviceManager::LinkState::Ready &&
+		ioSpy.count() >= 3,
+		2000);
+	QCOMPARE(openSpy.at(0).at(0).toBool(), true);
+	QCOMPARE(ioSpy.at(1).at(0).toBool(), true);
+	QCOMPARE(ioSpy.at(2).at(0).toBool(), true);
+
+	const QStringList events = dev->eventsSnapshot();
+	const int closeIdx = events.indexOf(QStringLiteral("close"));
+	const int openIdx = events.indexOf(QStringLiteral("open"), closeIdx + 1);
+	const int settingsIdx = events.indexOf(QStringLiteral("updateDeviceSettings"), openIdx + 1);
+	const int colorsIdx = events.lastIndexOf(QStringLiteral("setColors"));
+	QVERIFY(closeIdx >= 0 && openIdx > closeIdx && settingsIdx > openIdx && colorsIdx > settingsIdx);
+	QCOMPARE(dev->colorsHistorySnapshot().last(), cyan);
+
+	// 2. Async ioDeviceSuccess(false) while backlight is OFF must replay offLeds (not setColors)
+	mgr.switchOffLeds();
+	QTRY_VERIFY(mgr.m_isLastCommandCompleted && mgr.m_backlightStatus == Backlight::StatusOff);
+
+	ioSpy.clear();
+	openSpy.clear();
+	dev->takeEvents();
+	dev->callBaseUpdateSettings.store(false);
+
+	dev->emitOutOfBandError();
+
+	QTRY_VERIFY_WITH_TIMEOUT(
+		openSpy.count() == 1 &&
+		mgr.m_linkState == LedDeviceManager::LinkState::Ready &&
+		dev->eventsSnapshot().contains(QStringLiteral("offLeds")),
+		2000);
+	const QStringList offEvents = dev->eventsSnapshot();
+	const int offSettingsIdx = offEvents.indexOf(QStringLiteral("updateDeviceSettings"));
+	const int offIdx = offEvents.indexOf(QStringLiteral("offLeds"), offSettingsIdx + 1);
+	QVERIFY(offSettingsIdx >= 0 && offIdx > offSettingsIdx);
+	QVERIFY(!offEvents.contains(QStringLiteral("setColors")));
+}
+
+void LedDeviceManagerTest::testSerialDevicesOpenFailureAndErrorHandling()
+{
+	const auto verifySerialDevice = [](auto &dev, QSerialPort *port) {
+		QVERIFY(port != nullptr);
+		QVERIFY(dev.m_lastWillTimer != nullptr);
+		QVERIFY(dev.m_txStallTimer != nullptr);
+		QVERIFY(dev.m_txStallTimer->isSingleShot());
+		QCOMPARE(dev.m_txStallTimer->interval(), 2000);
+
+		QSignalSpy openSpy(&dev, &AbstractLedDevice::openDeviceSuccess);
+		QSignalSpy ioSpy(&dev, &AbstractLedDevice::ioDeviceSuccess);
+		QSignalSpy ackSpy(&dev, &AbstractLedDevice::commandCompleted);
+
+		// Repeated open() on nonexistent port must emit openDeviceSuccess(false) once per call
+		// and NEVER emit ioDeviceSuccess(false) (m_isOpening guard + single QSerialPort connection)
+		dev.open();
+		dev.open();
+		QCOMPARE(openSpy.count(), 2);
+		QCOMPARE(openSpy.at(0).at(0).toBool(), false);
+		QCOMPARE(openSpy.at(1).at(0).toBool(), false);
+		QCOMPARE(ioSpy.count(), 0);
+		QCOMPARE(ackSpy.count(), 0);
+		QVERIFY(!port->isOpen());
+		QCOMPARE(port->error(), QSerialPort::NoError);
+
+		// Non-fatal QSerialPort errors must be ignored and leave timers untouched
+		dev.m_lastWillTimer->start(1000);
+		dev.m_txStallTimer->start(1000);
+		const QSerialPort::SerialPortError nonFatalErrors[] = {
+			QSerialPort::NoError,
+			QSerialPort::TimeoutError,
+			QSerialPort::ReadError,
+			QSerialPort::UnsupportedOperationError,
+			QSerialPort::UnknownError
+		};
+		for (QSerialPort::SerialPortError err : nonFatalErrors) {
+			emit port->errorOccurred(err);
+			QCOMPARE(ioSpy.count(), 0);
+			QVERIFY(dev.m_lastWillTimer->isActive());
+			QVERIFY(dev.m_txStallTimer->isActive());
+		}
+
+		// Guards (m_isOpening / m_isClosing) must suppress even fatal errors
+		dev.m_isOpening = true;
+		emit port->errorOccurred(QSerialPort::ResourceError);
+		QCOMPARE(ioSpy.count(), 0);
+		dev.m_isOpening = false;
+
+		dev.m_isClosing = true;
+		emit port->errorOccurred(QSerialPort::ResourceError);
+		QCOMPARE(ioSpy.count(), 0);
+		dev.m_isClosing = false;
+
+		// Every fatal runtime error must stop timers, clear error, and emit ioDeviceSuccess(false) once
+		const QSerialPort::SerialPortError fatalErrors[] = {
+			QSerialPort::ResourceError,
+			QSerialPort::WriteError,
+			QSerialPort::DeviceNotFoundError,
+			QSerialPort::PermissionError,
+			QSerialPort::OpenError,
+			QSerialPort::NotOpenError
+		};
+		for (QSerialPort::SerialPortError err : fatalErrors) {
+			ioSpy.clear();
+			dev.m_lastWillTimer->start(1000);
+			dev.m_txStallTimer->start(1000);
+
+			emit port->errorOccurred(err);
+
+			QCOMPARE(ioSpy.count(), 1);
+			QCOMPARE(ioSpy.at(0).at(0).toBool(), false);
+			QVERIFY(!dev.m_lastWillTimer->isActive());
+			QVERIFY(!dev.m_txStallTimer->isActive());
+			QCOMPARE(port->error(), QSerialPort::NoError);
+		}
+
+		// close() stops both timers and emits neither ioDeviceSuccess nor commandCompleted
+		ioSpy.clear();
+		ackSpy.clear();
+		dev.m_lastWillTimer->start(1000);
+		dev.m_txStallTimer->start(1000);
+		dev.close();
+		QVERIFY(!dev.m_lastWillTimer->isActive());
+		QVERIFY(!dev.m_txStallTimer->isActive());
+		QCOMPARE(ioSpy.count(), 0);
+		QCOMPARE(ackSpy.count(), 0);
+	};
+
+	LedDeviceAdalight ada(QStringLiteral("COM_NONEXISTENT_TEST"), 115200);
+	verifySerialDevice(ada, ada.m_AdalightDevice);
+
+	LedDeviceArdulight ardu(QStringLiteral("COM_NONEXISTENT_TEST"), 115200);
+	verifySerialDevice(ardu, ardu.m_ArdulightDevice);
+}
+
+#ifdef Q_OS_LINUX
+namespace {
+struct PtyPair
+{
+	int masterFd{ -1 };
+	QString slavePath;
+
+	bool create()
+	{
+		close();
+		masterFd = ::posix_openpt(O_RDWR | O_NOCTTY | O_NONBLOCK);
+		if (masterFd < 0)
+			return false;
+		if (::grantpt(masterFd) != 0 || ::unlockpt(masterFd) != 0) {
+			close();
+			return false;
+		}
+		const char *name = ::ptsname(masterFd);
+		if (!name) {
+			close();
+			return false;
+		}
+		slavePath = QString::fromLocal8Bit(name);
+		return true;
+	}
+
+	QByteArray drainMaster() const
+	{
+		QByteArray out;
+		if (masterFd < 0)
+			return out;
+		char buf[4096];
+		for (;;) {
+			const ssize_t n = ::read(masterFd, buf, sizeof(buf));
+			if (n > 0) {
+				out.append(buf, static_cast<int>(n));
+				continue;
+			}
+			if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+				break;
+			break;
+		}
+		return out;
+	}
+
+	void close()
+	{
+		if (masterFd >= 0) {
+			::close(masterFd);
+			masterFd = -1;
+		}
+	}
+
+	~PtyPair() { close(); }
+};
+} // namespace
+
+void LedDeviceManagerTest::testSerialDevicesRealPortRecoveryAndTxStall()
+{
+	// 1. Verify open() closes port if setBaudRate() fails, and verify TX-stall watchdog
+	//    + reopen on both LedDeviceAdalight and LedDeviceArdulight using a real pty.
+	const auto verifyBaudFailAndTxStall = [](auto makeDevice, auto getPort) {
+		PtyPair pty;
+		QVERIFY(pty.create());
+
+		// 1a. Invalid baud rate (-1) after successful open(): port must be closed before openDeviceSuccess(false)
+		{
+			auto badBaudDev = makeDevice(pty.slavePath, -1);
+			QSerialPort *port = getPort(*badBaudDev);
+			QSignalSpy openSpy(badBaudDev.get(), &AbstractLedDevice::openDeviceSuccess);
+			QSignalSpy ioSpy(badBaudDev.get(), &AbstractLedDevice::ioDeviceSuccess);
+
+			badBaudDev->open();
+			QCOMPARE(openSpy.count(), 1);
+			QCOMPARE(openSpy.at(0).at(0).toBool(), false);
+			QCOMPARE(ioSpy.count(), 0);
+			QVERIFY(!port->isOpen());
+		}
+
+		// 1b. Normal drain stops watchdog; partial drain restarts watchdog; stalled TX fires watchdog, stops last-will, closes port, emits ioDeviceSuccess(false)
+		{
+			auto dev = makeDevice(pty.slavePath, 115200);
+			dev->m_txStallTimeoutMs = 600;
+			QSerialPort *port = getPort(*dev);
+			QSignalSpy openSpy(dev.get(), &AbstractLedDevice::openDeviceSuccess);
+			QSignalSpy ioSpy(dev.get(), &AbstractLedDevice::ioDeviceSuccess);
+			QSignalSpy ackSpy(dev.get(), &AbstractLedDevice::commandCompleted);
+
+			dev->open();
+			QCOMPARE(openSpy.count(), 1);
+			QCOMPARE(openSpy.at(0).at(0).toBool(), true);
+			QVERIFY(port->isOpen());
+
+			// Single frame drains normally without firing TX stall watchdog
+			dev->setColors({ qRgb(255, 0, 0) });
+			QCOMPARE(ackSpy.count(), 1);
+			QCOMPARE(ackSpy.at(0).at(0).toBool(), true);
+			QByteArray initialDrain;
+			QTRY_VERIFY_WITH_TIMEOUT(!(initialDrain += pty.drainMaster()).isEmpty() || port->bytesToWrite() == 0, 500);
+			pty.drainMaster();
+			QTRY_VERIFY_WITH_TIMEOUT(!dev->m_txStallTimer->isActive(), 500);
+			QCOMPARE(ioSpy.count(), 0);
+
+			// Fill kernel pty buffer without draining master so QSerialPort retains bytesToWrite() > 0
+			QList<QRgb> bigFrame;
+			bigFrame.fill(qRgb(12, 34, 56), dev->maxLedsCount());
+			for (int i = 0; i < 128 && port->bytesToWrite() == 0; ++i) {
+				dev->setColors(bigFrame);
+				QCoreApplication::processEvents();
+			}
+			QVERIFY(port->bytesToWrite() > 0);
+			QVERIFY(dev->m_txStallTimer->isActive());
+
+			// Queue enough pending bytes (force=true) above master's unread buffer so draining
+			// pty.masterFd produces a real QSerialPort::bytesWritten signal while bytesToWrite() stays > 0
+			int masterReadable = 0;
+			if (::ioctl(pty.masterFd, FIONREAD, &masterReadable) != 0 || masterReadable <= 0)
+				masterReadable = 4096;
+			const qint64 minQueuedBytes = qMax<qint64>(16384, static_cast<qint64>(masterReadable) * 3);
+			for (int i = 0; i < 512 && port->bytesToWrite() < minQueuedBytes; ++i) {
+				QVERIFY(dev->writeColors(bigFrame, true));
+			}
+			QVERIFY(port->bytesToWrite() >= minQueuedBytes);
+
+			// Next frame is skipped while bytesToWrite() > 0 and arms m_lastWillTimer
+			dev->setColors(bigFrame);
+			QVERIFY(dev->m_lastWillTimer->isActive());
+
+			// Wait with >= 200 ms margin before 600 ms timeout, then trigger real PTY partial drain
+			QTest::qWait(250);
+			QCOMPARE(ioSpy.count(), 0);
+			QVERIFY(dev->m_txStallTimer->isActive());
+
+			QSignalSpy bytesWrittenSpy(port, &QSerialPort::bytesWritten);
+			const QByteArray partialDrain = pty.drainMaster();
+			QVERIFY(!partialDrain.isEmpty());
+			QTRY_VERIFY_WITH_TIMEOUT(bytesWrittenSpy.count() >= 1, 250);
+			QVERIFY(port->bytesToWrite() > 0);
+			QVERIFY(port->isOpen());
+			QVERIFY(dev->m_txStallTimer->isActive());
+
+			// Past original 600 ms deadline (250 + 370 = 620 ms), still open with >= 200 ms margin left
+			QTest::qWait(370);
+			QCOMPARE(ioSpy.count(), 0);
+			QVERIFY(port->isOpen());
+			QVERIFY(dev->m_txStallTimer->isActive());
+
+			// Also verify direct onBytesWritten(1) slot reset extends the watchdog past another 600 ms
+			const int writtenEventsBeforeSlot = bytesWrittenSpy.count();
+			dev->onBytesWritten(1);
+			QTest::qWait(370);
+			QCOMPARE(bytesWrittenSpy.count(), writtenEventsBeforeSlot);
+			QCOMPARE(ioSpy.count(), 0);
+			QVERIFY(port->isOpen());
+			QVERIFY(dev->m_txStallTimer->isActive());
+
+			// Do not drain master: TX-stall watchdog must close port and emit ioDeviceSuccess(false)
+			QTRY_COMPARE_WITH_TIMEOUT(ioSpy.count(), 1, 1500);
+			QCOMPARE(ioSpy.at(0).at(0).toBool(), false);
+			QVERIFY(!port->isOpen());
+			QVERIFY(!dev->m_lastWillTimer->isActive());
+
+			// Reopening on a fresh pty clears stale write buffer and resumes working
+			PtyPair freshPty;
+			QVERIFY(freshPty.create());
+			pty.close();
+			dev->m_portName = freshPty.slavePath;
+
+			openSpy.clear();
+			ioSpy.clear();
+			ackSpy.clear();
+			dev->open();
+			QCOMPARE(openSpy.count(), 1);
+			QCOMPARE(openSpy.at(0).at(0).toBool(), true);
+			QVERIFY(port->isOpen());
+			QCOMPARE(port->bytesToWrite(), qint64(0));
+
+			dev->setColors({ qRgb(0, 255, 0) });
+			QCOMPARE(ackSpy.count(), 1);
+			QCOMPARE(ackSpy.at(0).at(0).toBool(), true);
+			QByteArray freshDrain;
+			QTRY_VERIFY_WITH_TIMEOUT(!(freshDrain += freshPty.drainMaster()).isEmpty(), 500);
+			QCOMPARE(ioSpy.count(), 0);
+		}
+	};
+
+	verifyBaudFailAndTxStall(
+		[](const QString &portName, int baud) { return std::make_unique<LedDeviceAdalight>(portName, baud); },
+		[](LedDeviceAdalight &d) { return d.m_AdalightDevice; });
+	verifyBaudFailAndTxStall(
+		[](const QString &portName, int baud) { return std::make_unique<LedDeviceArdulight>(portName, baud); },
+		[](LedDeviceArdulight &d) { return d.m_ArdulightDevice; });
+
+	// 2. Full end-to-end LedDeviceManager + real LedDeviceAdalight disconnect -> backoff -> reconnect -> replay
+	QTemporaryDir linkDir;
+	QVERIFY(linkDir.isValid());
+	const QString portLink = linkDir.filePath(QStringLiteral("adalight_virtual_port"));
+
+	PtyPair pty1;
+	QVERIFY(pty1.create());
+	QVERIFY(QFile::link(pty1.slavePath, portLink));
+
+	LedDeviceAdalight *ada = new LedDeviceAdalight(portLink, 115200);
+	QHash<SupportedDevices::DeviceType, AbstractLedDevice *> devMap;
+	devMap.insert(Settings::getConnectedDevice(), ada);
+
+	TestableLedDeviceManager mgr(devMap);
+	QSignalSpy openSpy(&mgr, &LedDeviceManager::openDeviceSuccess);
+	QSignalSpy ioSpy(&mgr, &LedDeviceManager::ioDeviceSuccess);
+
+	mgr.init();
+	QTRY_VERIFY_WITH_TIMEOUT(openSpy.count() == 1 && mgr.m_linkState == LedDeviceManager::LinkState::Ready, 1500);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted, 1000);
+
+	// Send initial frame and confirm bytes arrive at pty1 master
+	mgr.setColors({ qRgb(255, 0, 0) });
+	QTRY_VERIFY_WITH_TIMEOUT(mgr.m_isLastCommandCompleted, 1000);
+	QByteArray initialBytes;
+	QTRY_VERIFY_WITH_TIMEOUT(!(initialBytes += pty1.drainMaster()).isEmpty() && initialBytes.contains("Ada"), 1000);
+
+	// Simulate physical disconnect / WLED power-off: remove symlink and close master fd
+	openSpy.clear();
+	ioSpy.clear();
+	QVERIFY(QFile::remove(portLink));
+	pty1.close();
+
+	// Sending a new frame hits the closed/disconnected serial endpoint and triggers ResourceError/failure
+	const QList<QRgb> replayedGreen = { qRgb(0, 255, 0) };
+	mgr.setColors(replayedGreen);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.contains(QList<QVariant>{ false }), 1500);
+
+	// Wait through at least one failed reopen attempt while device is absent
+	QTRY_VERIFY_WITH_TIMEOUT(mgr.m_failedCreationAttempts >= 2, 1500);
+
+	// Reconnect device: new pty appears at the port symlink
+	PtyPair pty2;
+	QVERIFY(pty2.create());
+	QVERIFY(QFile::link(pty2.slavePath, portLink));
+
+	QTRY_VERIFY_WITH_TIMEOUT(
+		openSpy.count() == 1 && mgr.m_linkState == LedDeviceManager::LinkState::Ready,
+		3000);
+
+	// Verify replayed Adalight frame for replayedGreen arrives on the reconnected port
+	const QByteArray expectedGreenFrame = QByteArrayLiteral("Ada\x00\x00\x55\x00\xff\x00");
+	QByteArray reconnectedBytes;
+	QTRY_VERIFY_WITH_TIMEOUT(
+		!(reconnectedBytes += pty2.drainMaster()).isEmpty() && reconnectedBytes.contains(expectedGreenFrame),
+		2000);
+}
+#endif

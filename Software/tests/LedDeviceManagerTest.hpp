@@ -114,6 +114,11 @@ private Q_SLOTS:
 	void testFirmwareVersionRequestedWhileOpeningIsReplayed();
 	void testOpenTimeoutRetriesCleanly();
 	void testRealDevicesSingleAckAndCleanDestructor();
+	void testAsyncIoErrorTriggersRecoveryAndReplay();
+	void testSerialDevicesOpenFailureAndErrorHandling();
+#ifdef Q_OS_LINUX
+	void testSerialDevicesRealPortRecoveryAndTxStall();
+#endif
 
 private:
 	SupportedDevices::DeviceType m_prevConnectedDevice{ SupportedDevices::DefaultDeviceType };

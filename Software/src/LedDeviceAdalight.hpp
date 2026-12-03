@@ -29,6 +29,7 @@
 #include "AbstractLedDevice.hpp"
 #include "colorspace_types.h"
 #include <QtSerialPort/QSerialPort>
+#include <QTimer>
 
 class LedDeviceAdalight : public AbstractLedDevice
 {
@@ -54,18 +55,34 @@ public slots:
 	void writeLastWill();
 	void writeLastWill(const bool force);
 
+private slots:
+	void onSerialError(QSerialPort::SerialPortError error);
+	void onBytesWritten(qint64 bytes);
+	void onTxStallTimeout();
+
 private:
+	void initSerialPort();
+	void closeSerialPort();
+	void handleSerialFailure();
 	bool writeColors(const QList<QRgb> & colors, bool force = false);
 	bool writeBuffer(const QByteArray & buff, bool force = false);
 	void resizeColorsBuffer(int buffSize);
 	void reinitBufferHeader(int ledsCount);
 
+	friend class LedDeviceManagerTest;
+
 private:
-	QSerialPort *m_AdalightDevice;
+	static constexpr int kTxStallTimeoutMs = 2000;
+
+	QSerialPort *m_AdalightDevice{ nullptr };
 
 	QByteArray m_writeBufferHeader;
 	QByteArray m_writeBuffer;
 	QString m_portName;
 	int m_baudRate;
 	QTimer* m_lastWillTimer{nullptr};
+	QTimer* m_txStallTimer{nullptr};
+	int m_txStallTimeoutMs{ kTxStallTimeoutMs };
+	bool m_isOpening{ false };
+	bool m_isClosing{ false };
 };
