@@ -246,6 +246,7 @@ void LedDeviceArdulight::open()
 				if (!m_ArdulightDevice->setDataTerminalReady(true))
 				{
 					qWarning() << Q_FUNC_INFO << "Serial device" << m_ArdulightDevice->portName() << "set DTR fail. Error" << (int)m_ArdulightDevice->error() << m_ArdulightDevice->errorString();
+					m_ArdulightDevice->clearError();
 				}
 
 				DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Baud rate	:" << m_ArdulightDevice->baudRate();

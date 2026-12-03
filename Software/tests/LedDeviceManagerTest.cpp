@@ -1,15 +1,16 @@
 #include "LedDeviceManagerTest.hpp"
 
 #include <QtTest>
-#include <QRegularExpression>
 #include <QTemporaryDir>
 #include <QSignalSpy>
 #include <QTimer>
 
-#include <algorithm>
 #include <cstdio>
 
 #ifdef Q_OS_LINUX
+#include <QRegularExpression>
+#include <QtSerialPort/QSerialPort>
+#include <algorithm>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -869,8 +870,8 @@ private:
 			prev(type, ctx, msg);
 		} else if (type >= QtCriticalMsg) {
 			const QByteArray formatted = qFormatLogMessage(type, ctx, msg).toLocal8Bit();
-			fwrite(formatted.constData(), 1, static_cast<size_t>(formatted.size()), stderr);
-			fputc('\n', stderr);
+			std::fwrite(formatted.constData(), 1, static_cast<std::size_t>(formatted.size()), stderr);
+			std::fputc('\n', stderr);
 		}
 	}
 
@@ -883,11 +884,17 @@ private:
 #ifdef Q_OS_LINUX
 struct ScopedPty
 {
+	ScopedPty() = default;
 	~ScopedPty()
 	{
 		if (masterFd >= 0)
 			::close(masterFd);
 	}
+
+	ScopedPty(const ScopedPty &) = delete;
+	ScopedPty &operator=(const ScopedPty &) = delete;
+	ScopedPty(ScopedPty &&) = delete;
+	ScopedPty &operator=(ScopedPty &&) = delete;
 
 	bool create()
 	{
@@ -943,7 +950,7 @@ void LedDeviceManagerTest::testSerialDevicesOpenDtrBehavior()
 	}
 
 #ifdef Q_OS_LINUX
-	auto verifyVirtualPortDtrWarningNonFatal = [](AbstractLedDevice &dev, const QString &portName, int masterFd, const QByteArray &expectedHeader, int expectedPacketSize) {
+	auto verifyVirtualPortDtrWarningNonFatal = [](AbstractLedDevice &dev, const auto &getSerialPort, const QString &portName, int masterFd, const QByteArray &expectedHeader, int expectedPacketSize) {
 		ScopedWarningCapture capture;
 		QSignalSpy openSpy(&dev, &AbstractLedDevice::openDeviceSuccess);
 		QSignalSpy ackSpy(&dev, &AbstractLedDevice::commandCompleted);
@@ -954,10 +961,13 @@ void LedDeviceManagerTest::testSerialDevicesOpenDtrBehavior()
 			: portName;
 
 		// First open: PTY does not support modem control lines, so setDataTerminalReady(true)
-		// returns false and logs a warning, but open() must still succeed.
+		// returns false and logs a warning, but open() must still succeed and clear the error.
 		dev.open();
 		QCOMPARE(openSpy.count(), 1);
 		QCOMPARE(openSpy.at(0).at(0).toBool(), true);
+		QVERIFY(getSerialPort() != nullptr);
+		QVERIFY(getSerialPort()->isOpen());
+		QCOMPARE(getSerialPort()->error(), QSerialPort::NoError);
 
 		const QRegularExpression errorWithDetailsRe(QStringLiteral("Error -?\\d+ \\S+"));
 		const auto hasExpectedDtrWarning = [&expectedPortName, &errorWithDetailsRe](const QStringList &warnings) {
@@ -971,10 +981,13 @@ void LedDeviceManagerTest::testSerialDevicesOpenDtrBehavior()
 		const QStringList firstWarnings = capture.takeWarnings();
 		QVERIFY2(hasExpectedDtrWarning(firstWarnings), qPrintable(firstWarnings.join(QStringLiteral("\n"))));
 
-		// Second open (re-open path): must also succeed and attempt DTR setup cleanly.
+		// Second open (re-open path): must also succeed, attempt DTR setup cleanly, and clear the error.
 		dev.open();
 		QCOMPARE(openSpy.count(), 2);
 		QCOMPARE(openSpy.at(1).at(0).toBool(), true);
+		QVERIFY(getSerialPort() != nullptr);
+		QVERIFY(getSerialPort()->isOpen());
+		QCOMPARE(getSerialPort()->error(), QSerialPort::NoError);
 		const QStringList secondWarnings = capture.takeWarnings();
 		QVERIFY2(hasExpectedDtrWarning(secondWarnings), qPrintable(secondWarnings.join(QStringLiteral("\n"))));
 
@@ -982,6 +995,7 @@ void LedDeviceManagerTest::testSerialDevicesOpenDtrBehavior()
 		dev.setColors({ qRgb(10, 20, 30) });
 		QCOMPARE(ackSpy.count(), 1);
 		QCOMPARE(ackSpy.at(0).at(0).toBool(), true);
+		QCOMPARE(getSerialPort()->error(), QSerialPort::NoError);
 
 		QByteArray received;
 		QTRY_VERIFY_WITH_TIMEOUT([&]() {
@@ -1004,14 +1018,14 @@ void LedDeviceManagerTest::testSerialDevicesOpenDtrBehavior()
 		if (!pty.create())
 			QSKIP("POSIX PTY creation unavailable in this environment");
 		LedDeviceAdalight ada(pty.slavePath, 115200);
-		verifyVirtualPortDtrWarningNonFatal(ada, pty.slavePath, pty.masterFd, QByteArrayLiteral("Ada"), 9);
+		verifyVirtualPortDtrWarningNonFatal(ada, [&ada]() { return ada.m_AdalightDevice; }, pty.slavePath, pty.masterFd, QByteArrayLiteral("Ada"), 9);
 	}
 	{
 		ScopedPty pty;
 		if (!pty.create())
 			QSKIP("POSIX PTY creation unavailable in this environment");
 		LedDeviceArdulight ardu(pty.slavePath, 115200);
-		verifyVirtualPortDtrWarningNonFatal(ardu, pty.slavePath, pty.masterFd, QByteArray(1, static_cast<char>(0xff)), 4);
+		verifyVirtualPortDtrWarningNonFatal(ardu, [&ardu]() { return ardu.m_ArdulightDevice; }, pty.slavePath, pty.masterFd, QByteArray(1, static_cast<char>(0xff)), 4);
 	}
 #endif
 }

@@ -68,4 +68,6 @@ private:
 	QString m_portName;
 	int m_baudRate;
 	QTimer* m_lastWillTimer{ nullptr };
+
+	friend class LedDeviceManagerTest;
 };

@@ -240,6 +240,7 @@ void LedDeviceAdalight::open()
 				if (!m_AdalightDevice->setDataTerminalReady(true))
 				{
 					qWarning() << Q_FUNC_INFO << "Serial device" << m_AdalightDevice->portName() << "set DTR fail. Error" << (int)m_AdalightDevice->error() << m_AdalightDevice->errorString();
+					m_AdalightDevice->clearError();
 				}
 
 				DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Baud rate	:" << m_AdalightDevice->baudRate();
