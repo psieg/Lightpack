@@ -5,10 +5,9 @@
         <pkgUrl>https://github.com/psieg/Lightpack/releases/download/5.11.2.33/Prismatik.unofficial.64bit.Setup.5.11.2.33.exe</pkgUrl>
         <sigUrl>https://github.com/psieg/Lightpack/releases/download/5.11.2.33/Prismatik.unofficial.64bit.Setup.5.11.2.33.exe.updater_signature</sigUrl>
         <title>Version 5.11.2.33 is available</title>
-        <text>* Fix Windows installer startup task on update
-* Fix unreadable setup wizard in Windows dark mode
-* Improve sound visualizer device selection &amp; switching
-* Fix macOS screen scaling grabbers</text>
+        <text>* Fix updater startup task
+* Fix wizard dark mode
+* Sound device &amp; macOS fixes</text>
         <softwareVersion>eq5.11.2.32</softwareVersion>
 </update>
 <update>
@@ -17,10 +16,9 @@
         <pkgUrl>https://github.com/psieg/Lightpack/releases/download/5.11.2.33/Prismatik.unofficial.64bit.Setup.5.11.2.33.exe</pkgUrl>
         <sigUrl>https://github.com/psieg/Lightpack/releases/download/5.11.2.33/Prismatik.unofficial.64bit.Setup.5.11.2.33.exe.updater_signature</sigUrl>
         <title>Version 5.11.2.33 is available</title>
-        <text>* Security hardening &amp; native Windows TLS/updater
-* Qt 6 upgrade, multi-monitor &amp; dark mode wizard fixes
-* Device sleep/wake recovery &amp; sound visualizer improvements
-* AVX-512 grabber acceleration &amp; new translations</text>
+        <text>* Security fixes &amp; hardening
+* Device sleep/wake recovery
+* Qt 6 &amp; multi-monitor fixes</text>
         <softwareVersion>lt5.11.2.32</softwareVersion>
 </update>
 </updates>
