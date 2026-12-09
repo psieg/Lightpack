@@ -59,6 +59,7 @@ public:
 		OpenLogsFail_ErrorCode					= 3,
 		QFatalMessageHandler_ErrorCode			= 4,
 		LogsDirecroryCreationFail_ErrorCode		= 5,
+		WizardQuitTimeout_ErrorCode				= 6,
 		// Append new ErrorCodes here
 		JustEpicFail_ErrorCode					= 93
 	};

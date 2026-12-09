@@ -1,6 +1,8 @@
 #include "LightpackCommandLineParserTest.hpp"
 #include "LightpackCommandLineParser.hpp"
+#include "WizardWaitHelper.hpp"
 #include <QtTest>
+#include <cstdint>
 
 LightpackCommandLineParserTest::LightpackCommandLineParserTest(QObject *parent)
 	: QObject(parent)
@@ -101,4 +103,92 @@ void LightpackCommandLineParserTest::testCase_parseDebuglevel()
 		QVERIFY(parser.isSetDebuglevel());
 		QCOMPARE(parser.debugLevel(), levelValues[i]);
 	}
+}
+
+namespace {
+
+struct MockWaitResult {
+	bool exited = false;
+	int pollCount = 0;
+	int sleepCount = 0;
+	std::int64_t elapsedMs = 0;
+	bool allSleepIntervalsMatched = true;
+};
+
+MockWaitResult runMockWait(
+	int pollsBeforeExit,
+	std::int64_t timeoutMs = WizardWaitHelper::kDefaultQuitTimeoutMs,
+	std::int64_t pollIntervalMs = WizardWaitHelper::kDefaultPollIntervalMs)
+{
+	MockWaitResult result;
+	result.exited = WizardWaitHelper::waitForInstanceQuit(
+		[&result, pollsBeforeExit]() {
+			++result.pollCount;
+			return pollsBeforeExit < 0 || result.pollCount <= pollsBeforeExit;
+		},
+		[&result]() {
+			return result.elapsedMs;
+		},
+		[&result, pollIntervalMs](std::int64_t ms) {
+			if (ms != pollIntervalMs)
+				result.allSleepIntervalsMatched = false;
+			++result.sleepCount;
+			result.elapsedMs += ms;
+		},
+		timeoutMs,
+		pollIntervalMs);
+	return result;
+}
+
+} // namespace
+
+void LightpackCommandLineParserTest::testCase_wizardWaitImmediateExit()
+{
+	const MockWaitResult result = runMockWait(0);
+
+	QVERIFY(result.exited);
+	QCOMPARE(result.pollCount, 1);
+	QCOMPARE(result.sleepCount, 0);
+	QCOMPARE(result.elapsedMs, static_cast<std::int64_t>(0));
+}
+
+void LightpackCommandLineParserTest::testCase_wizardWaitExitAfterPolls()
+{
+	const MockWaitResult result = runMockWait(3);
+
+	QVERIFY(result.exited);
+	QVERIFY(result.allSleepIntervalsMatched);
+	QCOMPARE(result.pollCount, 4);
+	QCOMPARE(result.sleepCount, 3);
+	QCOMPARE(result.elapsedMs, 3 * WizardWaitHelper::kDefaultPollIntervalMs);
+
+	// Exiting during the final sleep interval at exact timeout boundary must still succeed
+	const MockWaitResult boundaryResult = runMockWait(3, 600, 200);
+
+	QVERIFY(boundaryResult.exited);
+	QVERIFY(boundaryResult.allSleepIntervalsMatched);
+	QCOMPARE(boundaryResult.pollCount, 4);
+	QCOMPARE(boundaryResult.sleepCount, 3);
+	QCOMPARE(boundaryResult.elapsedMs, static_cast<std::int64_t>(600));
+}
+
+void LightpackCommandLineParserTest::testCase_wizardWaitTimeout()
+{
+	constexpr int kExpectedSleeps = static_cast<int>(
+		WizardWaitHelper::kDefaultQuitTimeoutMs / WizardWaitHelper::kDefaultPollIntervalMs);
+	const MockWaitResult result = runMockWait(-1);
+
+	QVERIFY(!result.exited);
+	QVERIFY(result.allSleepIntervalsMatched);
+	QCOMPARE(result.sleepCount, kExpectedSleeps);
+	QCOMPARE(result.pollCount, kExpectedSleeps + 1);
+	QCOMPARE(result.elapsedMs, WizardWaitHelper::kDefaultQuitTimeoutMs);
+
+	// Zero timeout expires immediately without sleeping
+	const MockWaitResult zeroTimeoutResult = runMockWait(-1, 0, WizardWaitHelper::kDefaultPollIntervalMs);
+
+	QVERIFY(!zeroTimeoutResult.exited);
+	QCOMPARE(zeroTimeoutResult.pollCount, 1);
+	QCOMPARE(zeroTimeoutResult.sleepCount, 0);
+	QCOMPARE(zeroTimeoutResult.elapsedMs, static_cast<std::int64_t>(0));
 }

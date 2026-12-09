@@ -87,6 +87,8 @@ public slots:
 	virtual void setMinimumLuminosityThresholdEnabled(bool value, bool updateColors = true);
 	virtual void updateWBAdjustments(); // Reads from settings
 	virtual void updateWBAdjustments(const QList<WBAdjustment> &coefs, bool updateColors = true);
+	virtual void updateLedEnabled(); // Reads from settings
+	virtual void updateLedEnabled(const QList<bool> &enabled, bool updateColors = true);
 	virtual void requestFirmwareVersion() = 0;
 	virtual void updateDeviceSettings();
 
@@ -138,6 +140,7 @@ protected:
 	bool m_isDitheringEnabled{ SettingsScope::Profile::Device::IsDitheringEnabledDefault };
 
 	QList<WBAdjustment> m_wbAdjustments;
+	QList<bool> m_ledEnabled;
 
 	QList<QRgb> m_colorsSaved;
 	QList<StructRgb> m_colorsBuffer;
