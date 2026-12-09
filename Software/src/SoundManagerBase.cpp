@@ -252,10 +252,10 @@ void SoundManagerBase::setVisualizer(int value)
 		m_visualizer->setMaxColor(Settings::getSoundVisualizerMaxColor());
 		m_visualizer->setLiquidMode(Settings::isSoundVisualizerLiquidMode());
 		m_visualizer->setSpeed(Settings::getSoundVisualizerLiquidSpeed());
-		m_visualizer->clear(m_colors.size());
-		if (running || m_isEnabled)
-			m_visualizer->start();
 	}
+	initColors(m_colors.size());
+	if (m_visualizer && (running || m_isEnabled))
+		m_visualizer->start();
 }
 
 void SoundManagerBase::requestVisualizerList()

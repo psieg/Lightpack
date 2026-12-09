@@ -85,12 +85,15 @@ HEADERS += \
     ../src/SystemSession.hpp \
     ../src/TimeEvaluations.hpp \
     ../src/WindowsPowerThrottling.hpp \
+    ../src/SoundVisualizer.hpp \
+    ../src/LiquidColorGenerator.hpp \
     LightpackCommandLineParserTest.hpp \
     SettingsMigrationTest.hpp \
     LedDeviceManagerTest.hpp \
     LedDeviceSerialTest.hpp \
     PluginHardeningTest.hpp \
-    WindowsPowerThrottlingTest.hpp
+    WindowsPowerThrottlingTest.hpp \
+    SoundVisualizerTest.hpp
 
 SOURCES += \
     ../src/ApiServerSetColorTask.cpp \
@@ -111,6 +114,8 @@ SOURCES += \
     ../src/LedDeviceVirtual.cpp \
     ../src/LedDeviceManager.cpp \
     ../src/TimeEvaluations.cpp \
+    ../src/SoundVisualizer.cpp \
+    ../src/LiquidColorGenerator.cpp \
     LightpackApiTest.cpp \
     SettingsWindowMockup.cpp \
     GrabCalculationTest.cpp \
@@ -122,7 +127,8 @@ SOURCES += \
     SettingsMigrationTest.cpp \
     LedDeviceManagerTest.cpp \
     LedDeviceSerialTest.cpp \
-    WindowsPowerThrottlingTest.cpp
+    WindowsPowerThrottlingTest.cpp \
+    SoundVisualizerTest.cpp
 
 win32{
     HEADERS += \
@@ -172,14 +178,10 @@ unix:!macx:contains(DEFINES, PULSEAUDIO_SUPPORT) {
     }
     HEADERS += \
         ../src/SoundManagerBase.hpp \
-        ../src/SoundVisualizer.hpp \
-        ../src/LiquidColorGenerator.hpp \
         ../src/PulseAudioSoundManager.hpp \
         PulseAudioSoundManagerTest.hpp
     SOURCES += \
         ../src/SoundManagerBase.cpp \
-        ../src/SoundVisualizer.cpp \
-        ../src/LiquidColorGenerator.cpp \
         ../src/PulseAudioSoundManager.cpp \
         PulseAudioSoundManagerTest.cpp
 }

@@ -158,7 +158,7 @@ bool TwinPeaksSoundVisualizer::visualize(const float* const fftData, const size_
 		return false;
 
 	bool changed = false;
-	const unsigned int middleLed = std::floor(colors.size() / 2);
+	const unsigned int halfLeds = static_cast<unsigned int>((colors.size() + 1) / 2);
 
 	// most sensitive Hz range for humans
 	// this assumes 44100Hz sample rate
@@ -179,32 +179,36 @@ bool TwinPeaksSoundVisualizer::visualize(const float* const fftData, const size_
 	else
 		m_previousPeak = std::max(0.0f, m_previousPeak - (fftSize * 0.000005f)); // lower the stale peak so it doesn't persist forever
 
-	const unsigned int thresholdLed = m_previousPeak != 0.0f ? middleLed * (currentPeak / m_previousPeak) : 0;
+	const unsigned int thresholdLed = m_previousPeak != 0.0f ? static_cast<unsigned int>(halfLeds * (currentPeak / m_previousPeak)) : 0;
 
 	// if leds move a lot with x% amplitude, increase fade speed
-	if (std::abs((int)(thresholdLed - m_prevThresholdLed)) > middleLed * 0.2)
+	if (std::abs(static_cast<int>(thresholdLed) - static_cast<int>(m_prevThresholdLed)) > halfLeds * 0.2)
 		m_speedCoef = std::min(10.0, m_speedCoef + 2.0);
 	else // reset on slow down
 		m_speedCoef = 1.0;// std::max(1.0, speedCoef - 2.0);
 
-	for (unsigned int idxA = 0; idxA < middleLed; ++idxA) {
-		const unsigned int idxB = colors.size() - 1 - idxA;
+	for (unsigned int idxA = 0; idxA < halfLeds; ++idxA) {
+		const unsigned int idxB = static_cast<unsigned int>(colors.size() - 1) - idxA;
 		QRgb color = 0;
 		if (idxA < thresholdLed) {
 			QColor from = m_isLiquidMode ? m_generator.current() : m_minColor;
 			QColor to = m_isLiquidMode ? from : m_maxColor;
 			if (m_isLiquidMode) {
-				from.setHsl(from.hue(), from.saturation(), 120);
-				to.setHsl(to.hue() + 180, to.saturation(), 120);
+				const int fromHue = from.hslHue();
+				const int toHue = (fromHue >= 0) ? (fromHue + 180) % 360 : -1;
+				from.setHsl(fromHue, from.hslSaturation(), 120);
+				to.setHsl(toHue, to.hslSaturation(), 120);
 			}
-			interpolateColor(color, from, to, idxA, middleLed);
+			interpolateColor(color, from, to, idxA, halfLeds);
 		}
 		else if (FadeOutSpeed > 0 && (colors[idxA] > 0 || colors[idxB] > 0)) { // fade out old peaks
 			QColor oldColor(std::max(colors[idxA], colors[idxB])); // both colors are either the same or one is 0, so max() is good enough here
 			const double denomIdx = (idxA > 0) ? static_cast<double>(idxA) : 1.0;
 			const int luminosity = static_cast<int>(std::min(std::max(oldColor.lightness() - FadeOutSpeed * ((thresholdLed > 0 ? thresholdLed : 1) / denomIdx)* m_speedCoef, 0.0), 255.0));
-			oldColor.setHsl(oldColor.hue(), oldColor.saturation(), luminosity);
-			color = oldColor.rgb();
+			if (luminosity > 0) {
+				oldColor.setHsl(oldColor.hslHue(), oldColor.hslSaturation(), luminosity);
+				color = oldColor.rgb();
+			}
 		}
 
 		// peak A
@@ -212,10 +216,12 @@ bool TwinPeaksSoundVisualizer::visualize(const float* const fftData, const size_
 		changed = changed || (colors[idxA] != colorA);
 		colors[idxA] = colorA;
 
-		// peak B
-		QRgb colorB = Settings::isLedEnabled(idxB) ? color : 0;
-		changed = changed || (colors[idxB] != colorB);
-		colors[idxB] = colorB;
+		// peak B (skip duplicate write on the center LED for odd LED counts)
+		if (idxB != idxA) {
+			QRgb colorB = Settings::isLedEnabled(idxB) ? color : 0;
+			changed = changed || (colors[idxB] != colorB);
+			colors[idxB] = colorB;
+		}
 	}
 	if (currentPeak == 0.0f) // reset peak on silence
 		m_previousPeak = currentPeak;

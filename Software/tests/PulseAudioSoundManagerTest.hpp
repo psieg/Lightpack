@@ -40,4 +40,5 @@ private Q_SLOTS:
 	void testStereoChannelDownmix();
 	void testMultiChannelDownmix();
 	void testVisualizerRespondsToLowAndMidFrequencies();
+	void testSetVisualizerClearsStaleColors();
 };

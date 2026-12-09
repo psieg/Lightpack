@@ -389,3 +389,65 @@ void PulseAudioSoundManagerTest::testVisualizerRespondsToLowAndMidFrequencies()
 		qPrintable(QStringLiteral("Expected mid-frequency LED[6] bright, got rgb(%1,%2,%3)")
 			.arg(qRed(colors[6])).arg(qGreen(colors[6])).arg(qBlue(colors[6]))));
 }
+
+void PulseAudioSoundManagerTest::testSetVisualizerClearsStaleColors()
+{
+	constexpr int kNumLeds = 13;
+	QList<bool> prevEnabled;
+	prevEnabled.reserve(kNumLeds);
+	for (int i = 0; i < kNumLeds; ++i) {
+		prevEnabled.append(Settings::isLedEnabled(i));
+		Settings::setLedEnabled(i, true);
+	}
+	const auto restoreLeds = qScopeGuard([&prevEnabled]() {
+		for (int i = 0; i < prevEnabled.size(); ++i) {
+			Settings::setLedEnabled(i, prevEnabled[i]);
+		}
+	});
+
+	PulseAudioSoundManager manager;
+	manager.init_buffers();
+	manager.setNumberOfLeds(kNumLeds);
+	manager.setVisualizer(0);
+
+	QCOMPARE(manager.m_colors.size(), kNumLeds);
+	manager.m_colors[6] = qRgb(0, 255, 0);
+	manager.m_colors[12] = qRgb(0, 128, 255);
+
+	// Switching to Twin Peaks must clear any colors left by the previous visualizer
+	manager.setVisualizer(1);
+	QCOMPARE(manager.m_colors.size(), kNumLeds);
+	for (int i = 0; i < kNumLeds; ++i) {
+		QCOMPARE(manager.m_colors[i], QRgb(0));
+	}
+
+	manager.setLiquidMode(false);
+	manager.setMinColor(Qt::red);
+	manager.setMaxColor(Qt::blue);
+
+	const std::vector<float> silence(manager.m_buffer_samples, 0.0f);
+	manager.consumeAudioData(silence.data(), silence.size() * sizeof(float));
+	manager.updateColors();
+	for (int i = 0; i < kNumLeds; ++i) {
+		QCOMPARE(manager.m_colors[i], QRgb(0));
+	}
+
+	const std::vector<float> loudSine = makeSineWave(manager.m_buffer_samples, 100.0, 1.0f, manager.m_buffer_samples);
+	manager.consumeAudioData(loudSine.data(), loudSine.size() * sizeof(float));
+	manager.updateColors();
+	QVERIFY(qBlue(manager.m_colors[6]) > 0 && qGreen(manager.m_colors[6]) == 0);
+	for (int i = 0; i < 6; ++i) {
+		QCOMPARE(manager.m_colors[i], manager.m_colors[kNumLeds - 1 - i]);
+	}
+
+	for (int frame = 0; frame < 120; ++frame) {
+		manager.consumeAudioData(silence.data(), silence.size() * sizeof(float));
+		manager.updateColors();
+		if (std::all_of(manager.m_colors.cbegin(), manager.m_colors.cend(), [](QRgb c) { return c == 0; })) {
+			break;
+		}
+	}
+	for (int i = 0; i < kNumLeds; ++i) {
+		QCOMPARE(manager.m_colors[i], QRgb(0));
+	}
+}
