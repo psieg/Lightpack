@@ -25,6 +25,8 @@
  */
 
 #include <qglobal.h>
+#include <QEventLoop>
+#include <QTimer>
 
 #include "LedDeviceManager.hpp"
 #include "LedDeviceLightpack.hpp"
@@ -138,6 +140,8 @@ void LedDeviceManager::switchOnLeds()
 
 	m_backlightStatus = Backlight::StatusOn;
 	m_cmdQueue.removeAll(LedDeviceCommands::OffLeds);
+	if (m_inFlightCmd != LedDeviceCommands::OffLeds)
+		emit offLedsWaitFinished();
 	if (m_isSleeping) {
 		m_isSleeping = false;
 		m_failedCreationAttempts = 0;
@@ -161,13 +165,44 @@ void LedDeviceManager::setColors(const QList<QRgb> & colors)
 	}
 }
 
+void LedDeviceManager::enqueueSwitchOffLeds()
+{
+	m_backlightStatus = Backlight::StatusOff;
+	m_cmdQueue.removeAll(LedDeviceCommands::SetColors);
+	if (m_inFlightCmd != LedDeviceCommands::OffLeds || !m_cmdQueue.isEmpty())
+		enqueueOrSendCommand(LedDeviceCommands::OffLeds);
+}
+
 void LedDeviceManager::switchOffLeds()
 {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Is last command completed:" << m_isLastCommandCompleted;
 
-	m_backlightStatus = Backlight::StatusOff;
-	m_cmdQueue.removeAll(LedDeviceCommands::SetColors);
-	enqueueOrSendCommand(LedDeviceCommands::OffLeds);
+	enqueueSwitchOffLeds();
+}
+
+void LedDeviceManager::switchOffLedsSync(int timeoutMs)
+{
+	DEBUG_LOW_LEVEL << Q_FUNC_INFO << "timeoutMs:" << timeoutMs
+					<< "linkState:" << static_cast<int>(m_linkState)
+					<< "isLastCommandCompleted:" << m_isLastCommandCompleted;
+
+	enqueueSwitchOffLeds();
+
+	if (m_linkState == LinkState::Ready
+		&& m_ledDevice != nullptr
+		&& m_ledDeviceThread != nullptr
+		&& m_ledDeviceThread->isRunning()
+		&& timeoutMs > 0
+		&& (m_inFlightCmd == LedDeviceCommands::OffLeds || m_cmdQueue.contains(LedDeviceCommands::OffLeds)))
+	{
+		QEventLoop loop;
+		QTimer timeoutTimer;
+		timeoutTimer.setSingleShot(true);
+		connect(&timeoutTimer, &QTimer::timeout, &loop, &QEventLoop::quit);
+		connect(this, &LedDeviceManager::offLedsWaitFinished, &loop, &QEventLoop::quit);
+		timeoutTimer.start(timeoutMs);
+		loop.exec();
+	}
 }
 
 void LedDeviceManager::setUsbPowerLedDisabled(bool isDisabled) {
@@ -376,6 +411,8 @@ void LedDeviceManager::handleDeviceFailure()
 
 void LedDeviceManager::onCommandSucceeded()
 {
+	const bool completedOffLeds = (m_inFlightCmd == LedDeviceCommands::OffLeds);
+
 	if (m_inFlightCmd == LedDeviceCommands::SetColors || m_inFlightCmd == LedDeviceCommands::OffLeds)
 		m_failedCreationAttempts = 0;
 	if (m_inFlightCmd == LedDeviceCommands::RequestFirmwareVersion)
@@ -386,6 +423,13 @@ void LedDeviceManager::onCommandSucceeded()
 	emit ioDeviceSuccess(true);
 
 	cmdQueueProcessNext();
+
+	if (completedOffLeds
+		&& m_inFlightCmd != LedDeviceCommands::OffLeds
+		&& !m_cmdQueue.contains(LedDeviceCommands::OffLeds))
+	{
+		emit offLedsWaitFinished();
+	}
 }
 
 void LedDeviceManager::replayDeviceState()
@@ -600,6 +644,7 @@ void LedDeviceManager::resetCommandState()
 		m_cmdTimeoutTimer->stop();
 	m_isLastCommandCompleted = true;
 	m_inFlightCmd.reset();
+	emit offLedsWaitFinished();
 }
 
 void LedDeviceManager::enqueueOrSendCommand(LedDeviceCommands::Cmd cmd)

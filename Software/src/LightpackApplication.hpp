@@ -52,6 +52,10 @@ public:
 #endif
 	SettingsWindow * settingsWnd() { return m_settingsWindow; }
 	const SettingsScope::Settings * settings() { return SettingsScope::Settings::settingsSingleton(); }
+	/*!
+		Stops frame generators and synchronously turns off LEDs before exit or OS shutdown.
+	*/
+	void prepareForShutdown();
 	enum ErrorCodes {
 		OK_ErrorCode							= 0,
 		WrongCommandLineArgument_ErrorCode		= 1,
@@ -85,6 +89,9 @@ private slots:
 	void onFocusChanged(QWidget *, QWidget *);
 	void quitFromWizard(int result);
 	void onSessionChange(SystemSession::Status change);
+#ifndef QT_NO_SESSIONMANAGER
+	void commitData(QSessionManager &sessionManager);
+#endif
 
 private:
 	void processCommandLineArguments();
@@ -98,8 +105,6 @@ private:
 	void startBacklight();
 
 	void runWizardLoop(bool isInitFromSettings);
-
-	virtual void commitData(QSessionManager &sessionManager);
 
 public:
 	QMutex m_mutex;
@@ -140,4 +145,5 @@ private:
 	bool m_isLightsWereOnBeforeLock = false;
 	bool m_isLightsWereOnBeforeDisplaySleep = false;
 	bool m_isLightsWereOnBeforeSuspend = false;
+	bool m_isPreparingForShutdown = false;
 };

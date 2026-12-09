@@ -25,6 +25,7 @@
 
 #include "AbstractLedDeviceSerial.hpp"
 #include "debug.h"
+#include <QElapsedTimer>
 #include <QtSerialPort/QSerialPortInfo>
 #include <chrono>
 
@@ -160,7 +161,16 @@ void AbstractLedDeviceSerial::switchOffLeds()
 						.append(static_cast<char>(0));
 	}
 
-	const bool ok = writeBuffer(m_writeBuffer);
+	const bool ok = writeBuffer(m_writeBuffer, true);
+	if (ok && m_serialDevice != nullptr && m_serialDevice->isOpen()) {
+		QElapsedTimer flushTimer;
+		flushTimer.start();
+		while (m_serialDevice != nullptr && m_serialDevice->isOpen() && m_serialDevice->bytesToWrite() > 0) {
+			const qint64 remaining = 250 - flushTimer.elapsed();
+			if (remaining <= 0 || !m_serialDevice->waitForBytesWritten(static_cast<int>(remaining)))
+				break;
+		}
+	}
 	ack(ok);
 }
 

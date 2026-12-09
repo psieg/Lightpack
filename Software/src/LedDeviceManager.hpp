@@ -48,6 +48,11 @@ public:
 	explicit LedDeviceManager(QObject *parent = 0);
 	virtual ~LedDeviceManager();
 
+	/*!
+		Turns off LEDs and waits up to \a timeoutMs for the OffLeds command to finish.
+	*/
+	Q_INVOKABLE void switchOffLedsSync(int timeoutMs = 1000);
+
 signals:
 	void openDeviceSuccess(bool isSuccess);
 	void ioDeviceSuccess(bool isSuccess);
@@ -75,6 +80,9 @@ signals:
 	void ledDeviceUpdateWBAdjustments();
 	void ledDeviceUpdateLedEnabled(bool updateColors);
 	void ledDeviceUpdateDeviceSettings();
+
+	// Internal signal used by switchOffLedsSync
+	void offLedsWaitFinished();
 
 public slots:
 	void init();
@@ -126,6 +134,7 @@ private:
 	void connectSignalSlotsLedDevice();
 	void disconnectSignalSlotsLedDevice();
 	void resetCommandState();
+	void enqueueSwitchOffLeds();
 	void enqueueOrSendCommand(LedDeviceCommands::Cmd cmd);
 	void sendCommand(LedDeviceCommands::Cmd cmd);
 	void cmdQueueAppend(LedDeviceCommands::Cmd cmd);
