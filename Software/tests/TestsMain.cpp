@@ -9,6 +9,7 @@
 #include "LightpackCommandLineParserTest.hpp"
 #include "SettingsMigrationTest.hpp"
 #include "LedDeviceManagerTest.hpp"
+#include "LedDeviceSerialTest.hpp"
 #include "PluginHardeningTest.hpp"
 #include "debug.h"
 
@@ -40,6 +41,7 @@ int main(int argc, char *argv[])
 	tests.append(new AppVersionTest());
 	tests.append(new LightpackCommandLineParserTest());
 	tests.append(new LedDeviceManagerTest());
+	tests.append(new LedDeviceSerialTest());
 	tests.append(new PluginHardeningTest());
 
 	int exitCode = 0;

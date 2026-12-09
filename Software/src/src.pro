@@ -266,6 +266,7 @@ SOURCES += \
     GrabWidget.cpp  GrabConfigWidget.cpp \
     LogWriter.cpp \
     LedDeviceLightpack.cpp \
+    AbstractLedDeviceSerial.cpp \
     LedDeviceAdalight.cpp \
     LedDeviceArdulight.cpp \
     LedDeviceVirtual.cpp \
@@ -319,6 +320,7 @@ HEADERS += \
     alienfx/LFXDecl.h \
     alienfx/LFX2.h \
     LedDeviceLightpack.hpp \
+    AbstractLedDeviceSerial.hpp \
     LedDeviceAdalight.hpp \
     LedDeviceArdulight.hpp \
     AbstractLedDeviceUdp.hpp \
