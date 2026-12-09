@@ -271,6 +271,13 @@ bool AbstractLedDeviceSerial::configureSerialPort(QSerialPort *port)
 		return false;
 	}
 
+	if (!port->setDataTerminalReady(true)) {
+		qWarning() << Q_FUNC_INFO << "Serial device" << port->portName()
+				   << "set DTR fail. Error" << static_cast<int>(port->error())
+				   << port->errorString();
+		port->clearError();
+	}
+
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Baud rate\t:" << port->baudRate();
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Data bits\t:" << port->dataBits();
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Parity\t\t:" << port->parity();

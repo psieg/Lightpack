@@ -117,6 +117,7 @@ private Q_SLOTS:
 	void testDisabledLedsExcludedFromColorModifications();
 	void testDisabledLedsSkippedInDithering();
 	void testLedEnabledSettingsAndManagerUpdate();
+	void testSerialDevicesOpenDtrBehavior();
 
 private:
 	SupportedDevices::DeviceType m_prevConnectedDevice{ SupportedDevices::DefaultDeviceType };

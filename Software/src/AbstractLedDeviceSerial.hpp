@@ -90,4 +90,6 @@ private:
 	QTimer *m_writeStallTimer{ nullptr };
 	int m_writeStallTimeoutMs{ kDefaultWriteStallTimeoutMs };
 	quint64 m_portGeneration{ 0 };
+
+	friend class LedDeviceManagerTest;
 };
