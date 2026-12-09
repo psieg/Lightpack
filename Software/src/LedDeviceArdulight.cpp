@@ -28,178 +28,24 @@
 #include "PrismatikMath.hpp"
 #include "Settings.hpp"
 #include "debug.h"
-#include "stdio.h"
-#include <QElapsedTimer>
-#include <QtSerialPort/QSerialPortInfo>
 
 using namespace SettingsScope;
 
-LedDeviceArdulight::LedDeviceArdulight(const QString &portName, const int baudRate, QObject *parent) : AbstractLedDevice(parent)
+LedDeviceArdulight::LedDeviceArdulight(const QString &portName, const int baudRate, QObject *parent)
+	: AbstractLedDeviceSerial(portName, baudRate, parent)
 {
-	DEBUG_LOW_LEVEL << Q_FUNC_INFO;
-
-	m_portName = portName;
-	m_baudRate = baudRate;
-
-//	m_gamma = Settings::getDeviceGamma();
-//	m_brightness = Settings::getDeviceBrightness();
-
-	m_writeBufferHeader.append((char)255);
-
-//	m_colorSequence = Settings::getColorSequence(SupportedDevices::DeviceTypeArdulight);
-	m_ArdulightDevice = NULL;
-
-	m_lastWillTimer = new QTimer(this);
-	m_lastWillTimer->setTimerType(Qt::PreciseTimer);
-	connect(m_lastWillTimer, &QTimer::timeout, this, qOverload<>(&LedDeviceArdulight::writeLastWill));
-
+	m_writeBufferHeader.append(static_cast<char>(255));
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << "initialized";
 }
 
 LedDeviceArdulight::~LedDeviceArdulight()
 {
 	close();
-	delete m_lastWillTimer;
 }
 
-void LedDeviceArdulight::close()
+int LedDeviceArdulight::maxLedsCount()
 {
-	if (m_lastWillTimer && m_lastWillTimer->isActive()) {
-		m_lastWillTimer->stop();
-		writeLastWill(true);
-	}
-
-	if (m_ArdulightDevice == NULL)
-		return;
-
-	m_ArdulightDevice->close();
-
-	delete m_ArdulightDevice;
-	m_ArdulightDevice = NULL;
-}
-
-void LedDeviceArdulight::setColors(const QList<QRgb> & colors)
-{
-	const bool ok = writeColors(colors);
-	ack(ok);
-}
-
-bool LedDeviceArdulight::writeColors(const QList<QRgb> & colors, bool force)
-{
-	DEBUG_MID_LEVEL << Q_FUNC_INFO << colors;
-
-	// Save colors for showing changes of the brightness
-	m_colorsSaved = colors;
-
-	resizeColorsBuffer(colors.count());
-
-	applyColorModifications(colors, m_colorsBuffer);
-	applyDithering(m_colorsBuffer, 8);
-
-	for(int i=0; i < m_colorsBuffer.count(); i++) {
-		PrismatikMath::maxCorrection(254, m_colorsBuffer[i]);
-	}
-
-	m_writeBuffer.clear();
-	m_writeBuffer.append(m_writeBufferHeader);
-
-	for (int i = 0; i < m_colorsBuffer.count(); i++)
-	{
-		StructRgb color = m_colorsBuffer[i];
-
-		if (m_colorSequence == QStringLiteral("RBG"))
-		{
-			m_writeBuffer.append(color.r);
-			m_writeBuffer.append(color.b);
-			m_writeBuffer.append(color.g);
-		}
-		else if (m_colorSequence == QStringLiteral("BRG"))
-		{
-			m_writeBuffer.append(color.b);
-			m_writeBuffer.append(color.r);
-			m_writeBuffer.append(color.g);
-		}
-		else if (m_colorSequence == QStringLiteral("BGR"))
-		{
-			m_writeBuffer.append(color.b);
-			m_writeBuffer.append(color.g);
-			m_writeBuffer.append(color.r);
-		}
-		else if (m_colorSequence == QStringLiteral("GRB"))
-		{
-			m_writeBuffer.append(color.g);
-			m_writeBuffer.append(color.r);
-			m_writeBuffer.append(color.b);
-		}
-		else if (m_colorSequence == QStringLiteral("GBR"))
-		{
-			m_writeBuffer.append(color.g);
-			m_writeBuffer.append(color.b);
-			m_writeBuffer.append(color.r);
-		}
-		else
-		{
-			m_writeBuffer.append(color.r);
-			m_writeBuffer.append(color.g);
-			m_writeBuffer.append(color.b);
-		}
-	}
-
-	return writeBuffer(m_writeBuffer, force);
-}
-
-void LedDeviceArdulight::switchOffLeds()
-{
-	int count = m_colorsSaved.count();
-	m_colorsSaved.clear();
-
-	for (int i = 0; i < count; i++)
-		m_colorsSaved << 0;
-
-	m_writeBuffer.clear();
-	m_writeBuffer.append(m_writeBufferHeader);
-
-	for (int i = 0; i < count; i++) {
-		m_writeBuffer.append((char)0)
-						.append((char)0)
-						.append((char)0);
-	}
-
-	bool ok = writeBuffer(m_writeBuffer, true);
-	if (ok && m_ArdulightDevice && m_ArdulightDevice->isOpen()) {
-		QElapsedTimer flushTimer;
-		flushTimer.start();
-		while (m_ArdulightDevice->bytesToWrite() > 0) {
-			const qint64 remaining = 250 - flushTimer.elapsed();
-			if (remaining <= 0 || !m_ArdulightDevice->waitForBytesWritten(static_cast<int>(remaining)))
-				break;
-		}
-	}
-
-	ack(ok);
-}
-
-void LedDeviceArdulight::setRefreshDelay(int /*value*/)
-{
-	ack(true);
-}
-
-void LedDeviceArdulight::setColorDepth(int /*value*/)
-{
-	ack(true);
-}
-
-void LedDeviceArdulight::setSmoothSlowdown(int /*value*/)
-{
-	ack(true);
-}
-
-void LedDeviceArdulight::setColorSequence(const QString& value)
-{
-	DEBUG_LOW_LEVEL << Q_FUNC_INFO << value;
-
-	m_colorSequence = value;
-	setColors(m_colorsSaved);
+	return MaximumNumberOfLeds::Ardulight;
 }
 
 void LedDeviceArdulight::requestFirmwareVersion()
@@ -217,132 +63,9 @@ void LedDeviceArdulight::updateDeviceSettings()
 	AbstractLedDevice::updateDeviceSettings();
 }
 
-void LedDeviceArdulight::open()
+void LedDeviceArdulight::applyProtocolColorAdjustments(QList<StructRgb> &colors)
 {
-	DEBUG_LOW_LEVEL << Q_FUNC_INFO;
-
-//	m_gamma = Settings::getDeviceGamma();
-//	m_brightness = Settings::getDeviceBrightness();
-
-	if (m_ArdulightDevice != NULL)
-		m_ArdulightDevice->close();
-	else
-		m_ArdulightDevice = new QSerialPort();
-
-	m_ArdulightDevice->setPortName(m_portName);
-
-	m_ArdulightDevice->open(QIODevice::WriteOnly);
-	bool ok = m_ArdulightDevice->isOpen();
-
-	// Ubuntu 10.04: on every second attempt to open the device leads to failure
-	if (ok == false)
-	{
-		qWarning() << Q_FUNC_INFO << "Serial device" << m_ArdulightDevice->portName() << "open fail, will retry. Error" << (int)m_ArdulightDevice->error() << m_ArdulightDevice->errorString();
-		// Try one more time
-		m_ArdulightDevice->open(QIODevice::WriteOnly);
-		ok = m_ArdulightDevice->isOpen();
+	for (int i = 0; i < colors.count(); i++) {
+		PrismatikMath::maxCorrection(254, colors[i]);
 	}
-
-	if (ok)
-	{
-		DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Serial device" << m_ArdulightDevice->portName() << "open";
-
-		ok = m_ArdulightDevice->setBaudRate(m_baudRate);
-		if (ok)
-		{
-			ok = m_ArdulightDevice->setDataBits(QSerialPort::Data8);
-			if (ok)
-			{
-				DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Baud rate	:" << m_ArdulightDevice->baudRate();
-				DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Data bits	:" << m_ArdulightDevice->dataBits();
-				DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Parity		:" << m_ArdulightDevice->parity();
-				DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Stop bits	:" << m_ArdulightDevice->stopBits();
-				DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Flow			:" << m_ArdulightDevice->flowControl();
-			} else {
-				qWarning() << Q_FUNC_INFO << "Set data bits 8 fail. Error" << (int)m_ArdulightDevice->error() << m_ArdulightDevice->errorString();
-			}
-		} else {
-			qWarning() << Q_FUNC_INFO << "Set baud rate" << m_baudRate << "fail. Error" << (int)m_ArdulightDevice->error() << m_ArdulightDevice->errorString();
-		}
-
-	} else {
-		qWarning() << Q_FUNC_INFO << "Serial device" << m_ArdulightDevice->portName() << "open fail. Error" << (int)m_ArdulightDevice->error() << m_ArdulightDevice->errorString();
-		DEBUG_OUT << Q_FUNC_INFO << "Available ports:";
-		QList<QSerialPortInfo> availPorts = QSerialPortInfo::availablePorts();
-		for(int i=0; i < availPorts.size(); i++) {
-			DEBUG_OUT << Q_FUNC_INFO << availPorts[i].portName();
-		}
-	}
-
-	emit openDeviceSuccess(ok);
-}
-
-void LedDeviceArdulight::writeLastWill()
-{
-	writeLastWill(false);
-}
-
-void LedDeviceArdulight::writeLastWill(const bool force)
-{
-	if (m_ArdulightDevice == NULL || !m_ArdulightDevice->isOpen())
-		return;
-
-	if (force || m_ArdulightDevice->bytesToWrite() == 0) {
-		DEBUG_MID_LEVEL << Q_FUNC_INFO << "Writing last will frame";
-		if (!writeColors(m_colorsSaved, force) && !force)
-			emit ioDeviceSuccess(false);
-	}
-}
-
-bool LedDeviceArdulight::writeBuffer(const QByteArray & buff, bool force)
-{
-	DEBUG_MID_LEVEL << Q_FUNC_INFO << "Hex:" << buff.toHex();
-
-	if (m_ArdulightDevice == NULL || m_ArdulightDevice->isOpen() == false)
-		return false;
-
-	if (!force && m_ArdulightDevice->bytesToWrite() > 0) {
-		DEBUG_MID_LEVEL << Q_FUNC_INFO << "Serial bytesToWrite:" << m_ArdulightDevice->bytesToWrite() << ", skipping current frame";
-		// If no more writes will be done ("Send data only of colors changed")
-		// re-schedule last skipped frame in case it's important (for ex a black frame to turn off)
-		using namespace std::chrono_literals;
-		m_lastWillTimer->start(100ms);
-		return true;
-	}
-	m_lastWillTimer->stop();
-
-	int bytesWritten = m_ArdulightDevice->write(buff);
-
-	if (bytesWritten != buff.count())
-	{
-		qWarning() << Q_FUNC_INFO << "bytesWritten != buff.count():" << bytesWritten << buff.count() << " " << m_ArdulightDevice->errorString();
-		return false;
-	}
-
-	return true;
-}
-
-void LedDeviceArdulight::resizeColorsBuffer(int buffSize)
-{
-	if (m_colorsBuffer.count() == buffSize)
-		return;
-
-	m_colorsBuffer.clear();
-
-	if (buffSize > MaximumNumberOfLeds::Ardulight)
-	{
-		qCritical() << Q_FUNC_INFO << "buffSize > MaximumNumberOfLeds::Ardulight" << buffSize << ">" << MaximumNumberOfLeds::Ardulight;
-
-		buffSize = MaximumNumberOfLeds::Ardulight;
-	}
-
-	for (int i = 0; i < buffSize; i++)
-	{
-		m_colorsBuffer << StructRgb();
-	}
-}
-
-int LedDeviceArdulight::maxLedsCount()
-{
-	return MaximumNumberOfLeds::Ardulight;
 }

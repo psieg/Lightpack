@@ -78,6 +78,7 @@ signals:
 	void ledDeviceSetColorSequence(QString value);
 	void ledDeviceRequestFirmwareVersion();
 	void ledDeviceUpdateWBAdjustments();
+	void ledDeviceUpdateLedEnabled(bool updateColors);
 	void ledDeviceUpdateDeviceSettings();
 
 	// Internal signal used by switchOffLedsSync
@@ -105,6 +106,7 @@ public slots:
 	void setColorSequence(const QString& value);
 	void requestFirmwareVersion();
 	void updateWBAdjustments();
+	void updateLedEnabled();
 	void updateDeviceSettings();
 	void onSessionChange(SystemSession::Status status);
 

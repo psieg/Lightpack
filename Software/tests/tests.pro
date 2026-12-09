@@ -62,6 +62,7 @@ HEADERS += \
     ../src/Plugin.hpp \
     ../src/LightpackPluginInterface.hpp \
     ../src/LightpackCommandLineParser.hpp \
+    ../src/WizardWaitHelper.hpp \
     ../grab/include/calculations.hpp \
     ../math/include/PrismatikMath.hpp \
     SettingsWindowMockup.hpp \
@@ -71,6 +72,7 @@ HEADERS += \
     AppVersionTest.hpp \
     ../src/UpdatesProcessor.hpp \
     ../src/AbstractLedDevice.hpp \
+    ../src/AbstractLedDeviceSerial.hpp \
     ../src/AbstractLedDeviceUdp.hpp \
     ../src/LedDeviceLightpack.hpp \
     ../src/LedDeviceAdalight.hpp \
@@ -85,6 +87,7 @@ HEADERS += \
     LightpackCommandLineParserTest.hpp \
     SettingsMigrationTest.hpp \
     LedDeviceManagerTest.hpp \
+    LedDeviceSerialTest.hpp \
     PluginHardeningTest.hpp
 
 SOURCES += \
@@ -95,6 +98,7 @@ SOURCES += \
     ../src/LightpackPluginInterface.cpp \
     ../src/LightpackCommandLineParser.cpp \
     ../src/AbstractLedDevice.cpp \
+    ../src/AbstractLedDeviceSerial.cpp \
     ../src/AbstractLedDeviceUdp.cpp \
     ../src/LedDeviceLightpack.cpp \
     ../src/LedDeviceAdalight.cpp \
@@ -114,7 +118,8 @@ SOURCES += \
     ../src/UpdatesProcessor.cpp \
     LightpackCommandLineParserTest.cpp \
     SettingsMigrationTest.cpp \
-    LedDeviceManagerTest.cpp
+    LedDeviceManagerTest.cpp \
+    LedDeviceSerialTest.cpp
 
 win32{
     HEADERS += \

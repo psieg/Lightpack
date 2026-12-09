@@ -119,6 +119,18 @@ void AbstractLedDevice::updateWBAdjustments(const QList<WBAdjustment> &coefs, bo
 		ack(true);
 }
 
+void AbstractLedDevice::updateLedEnabled() {
+	updateLedEnabled(SettingsScope::Settings::getLedEnabled());
+}
+
+void AbstractLedDevice::updateLedEnabled(const QList<bool> &enabled, bool updateColors) {
+	m_ledEnabled = enabled;
+	if (updateColors)
+		setColors(m_colorsSaved);
+	else
+		ack(true);
+}
+
 void AbstractLedDevice::updateDeviceSettings()
 {
 	AckBatch batch(this);
@@ -130,6 +142,7 @@ void AbstractLedDevice::updateDeviceSettings()
 	setMinimumLuminosityThresholdEnabled(Settings::isMinimumLuminosityEnabled(), false);
 	setDitheringEnabled(Settings::isDeviceDitheringEnabled(), false);
 	updateWBAdjustments(Settings::getLedCoefs(), false);
+	updateLedEnabled(Settings::getLedEnabled(), false);
 
 	setColors(m_colorsSaved);
 }
@@ -141,9 +154,17 @@ void AbstractLedDevice::updateDeviceSettings()
 */
 void AbstractLedDevice::applyColorModifications(const QList<QRgb> &inColors, QList<StructRgb> &outColors, const bool rawColors) {
 
+	const int count = qMin(inColors.count(), outColors.count());
 	const bool isApplyWBAdjustments = m_wbAdjustments.count() == inColors.count();
+	const bool hasLedEnabled = m_ledEnabled.count() == inColors.count();
 
-	for(int i = 0; i < inColors.count(); i++) {
+	for (int i = 0; i < count; i++) {
+		if (hasLedEnabled && !m_ledEnabled[i]) {
+			outColors[i].r = 0;
+			outColors[i].g = 0;
+			outColors[i].b = 0;
+			continue;
+		}
 
 		//renormalize to 12bit
 		const constexpr double k = 4095/255.0;
@@ -159,12 +180,34 @@ void AbstractLedDevice::applyColorModifications(const QList<QRgb> &inColors, QLi
 	if (rawColors)
 		return;
 
-	const StructLab avgColor = PrismatikMath::toLab(PrismatikMath::avgColor(outColors));
+	StructRgb avgRgb;
+	if (hasLedEnabled) {
+		int enabledCount = 0;
+		for (int i = 0; i < count; ++i) {
+			if (m_ledEnabled[i]) {
+				avgRgb.r += outColors[i].r;
+				avgRgb.g += outColors[i].g;
+				avgRgb.b += outColors[i].b;
+				++enabledCount;
+			}
+		}
+		if (enabledCount > 0) {
+			avgRgb.r /= enabledCount;
+			avgRgb.g /= enabledCount;
+			avgRgb.b /= enabledCount;
+		}
+	} else {
+		avgRgb = PrismatikMath::avgColor(outColors);
+	}
+	const StructLab avgColor = PrismatikMath::toLab(avgRgb);
 
 	const double ampCoef = m_ledMilliAmps / (4095.0 * 3.0) / 1000.0;
 	double estimatedTotalAmps = 0.0;
 
-	for (int i = 0; i < outColors.count(); ++i) {
+	for (int i = 0; i < count; ++i) {
+		if (hasLedEnabled && !m_ledEnabled[i])
+			continue;
+
 		StructLab lab = PrismatikMath::toLab(outColors[i]);
 		const int dl = m_luminosityThreshold - lab.l;
 		if (dl > 0) {
@@ -207,20 +250,22 @@ void AbstractLedDevice::applyColorModifications(const QList<QRgb> &inColors, QLi
 
 	if (m_powerSupplyAmps > 0.0 && m_powerSupplyAmps < estimatedTotalAmps) {
 		const double powerRatio = m_powerSupplyAmps / estimatedTotalAmps;
-		for (StructRgb& color : outColors) {
-			color.r *= powerRatio;
-			color.g *= powerRatio;
-			color.b *= powerRatio;
+		for (int i = 0; i < count; ++i) {
+			if (hasLedEnabled && !m_ledEnabled[i])
+				continue;
+			outColors[i].r *= powerRatio;
+			outColors[i].g *= powerRatio;
+			outColors[i].b *= powerRatio;
 		}
 	}
 }
 
 void AbstractLedDevice::applyDithering(QList<StructRgb>& colors, int colorDepth)
 {
-	unsigned int maxColorValueIn = 4095;
-	unsigned int maxColorValueOut = (1 << colorDepth) - 1;
+	const unsigned int maxColorValueIn = 4095;
+	const unsigned int maxColorValueOut = (1 << colorDepth) - 1;
 
-	double k = (double)maxColorValueIn / (double)maxColorValueOut;
+	const double k = (double)maxColorValueIn / (double)maxColorValueOut;
 
 	double carryR = 0;
 	double carryG = 0;
@@ -230,42 +275,52 @@ void AbstractLedDevice::applyDithering(QList<StructRgb>& colors, int colorDepth)
 	double meanIndG = 0;
 	double meanIndB = 0;
 
-	for (double i = 0; i < colors.count(); ++i) {
-		double tempR = colors[i].r;
-		double tempG = colors[i].g;
-		double tempB = colors[i].b;
+	const bool hasLedEnabled = m_ledEnabled.count() == colors.count();
+	QList<int> enabledIndices;
+	if (hasLedEnabled)
+		enabledIndices.reserve(colors.count());
+
+	for (int i = 0; i < colors.count(); ++i) {
+		if (hasLedEnabled && !m_ledEnabled[i]) {
+			colors[i].r = 0;
+			colors[i].g = 0;
+			colors[i].b = 0;
+			continue;
+		}
+
+		double ditherIdx = i;
+		if (hasLedEnabled) {
+			ditherIdx = enabledIndices.count();
+			enabledIndices.append(i);
+		}
+
+		const double tempR = colors[i].r;
+		const double tempG = colors[i].g;
+		const double tempB = colors[i].b;
 
 		colors[i].r = (double)colors[i].r / k;
 		colors[i].g = (double)colors[i].g / k;
 		colors[i].b = (double)colors[i].b / k;
 
 		if (m_isDitheringEnabled) {
-			carryR += tempR - (double)colors[i].r * k;
-			carryG += tempG - (double)colors[i].g * k;
-			carryB += tempB - (double)colors[i].b * k;
+			auto ditherChannel = [&](double temp, unsigned StructRgb::*channel, double &carry, double &meanInd) {
+				const double err = temp - (double)(colors[i].*channel) * k;
+				carry += err;
+				meanInd += err * ditherIdx;
+				if (carry >= k) {
+					const int rawInd = static_cast<int>((meanInd - (carry - k) * ditherIdx) / k);
+					const int target = hasLedEnabled
+						? enabledIndices[qBound(0, rawInd, static_cast<int>(enabledIndices.count()) - 1)]
+						: qBound(0, rawInd, i);
+					(colors[target].*channel)++;
+					carry -= k;
+					meanInd = carry * ditherIdx;
+				}
+			};
 
-			meanIndR += (tempR - (double)colors[i].r * k) * i;
-			meanIndG += (tempG - (double)colors[i].g * k) * i;
-			meanIndB += (tempB - (double)colors[i].b * k) * i;
-
-			if (carryR >= k) {
-				int ind = (meanIndR - (carryR - k) * i) / k;
-				colors[ind].r++;
-				carryR -= k;
-				meanIndR = carryR * i;
-			}
-			if (carryG >= k) {
-				int ind = (meanIndG - (carryG - k) * i) / k;
-				colors[ind].g++;
-				carryG -= k;
-				meanIndG = carryG * i;
-			}
-			if (carryB >= k) {
-				int ind = (meanIndB - (carryB - k) * i) / k;
-				colors[ind].b++;
-				carryB -= k;
-				meanIndB = carryB * i;
-			}
+			ditherChannel(tempR, &StructRgb::r, carryR, meanIndR);
+			ditherChannel(tempG, &StructRgb::g, carryG, meanIndG);
+			ditherChannel(tempB, &StructRgb::b, carryB, meanIndB);
 		}
 	}
 }

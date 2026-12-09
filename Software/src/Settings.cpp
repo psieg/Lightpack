@@ -2062,6 +2062,18 @@ bool Settings::isLedEnabled(int ledIndex)
 		return result.toBool();
 }
 
+QList<bool> Settings::getLedEnabled()
+{
+	QList<bool> result;
+	const int numOfLeds = getNumberOfLeds(getConnectedDevice());
+
+	result.reserve(numOfLeds);
+	for (int led = 0; led < numOfLeds; ++led)
+		result.append(isLedEnabled(led));
+
+	return result;
+}
+
 void Settings::setLedEnabled(int ledIndex, bool isEnabled)
 {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO;

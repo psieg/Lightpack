@@ -316,6 +316,13 @@ void LedDeviceManager::updateWBAdjustments()
 	enqueueOrSendCommand(LedDeviceCommands::UpdateWBAdjustments);
 }
 
+void LedDeviceManager::updateLedEnabled()
+{
+	DEBUG_MID_LEVEL << Q_FUNC_INFO << "Is last command completed:" << m_isLastCommandCompleted;
+
+	enqueueOrSendCommand(LedDeviceCommands::UpdateLedEnabled);
+}
+
 void LedDeviceManager::ledDeviceCommandCompleted(bool ok)
 {
 	DEBUG_HIGH_LEVEL << Q_FUNC_INFO << ok;
@@ -608,6 +615,10 @@ void LedDeviceManager::connectSignalSlotsLedDevice()
 	connect(this, &LedDeviceManager::ledDeviceSetDitheringEnabled,			m_ledDevice, &AbstractLedDevice::setDitheringEnabled,					Qt::QueuedConnection);
 	connect(this, &LedDeviceManager::ledDeviceRequestFirmwareVersion,			m_ledDevice, &AbstractLedDevice::requestFirmwareVersion,					Qt::QueuedConnection);
 	connect(this, &LedDeviceManager::ledDeviceUpdateWBAdjustments,				m_ledDevice, qOverload<>(&AbstractLedDevice::updateWBAdjustments),						Qt::QueuedConnection);
+	connect(this, &LedDeviceManager::ledDeviceUpdateLedEnabled,
+			m_ledDevice, [device = m_ledDevice](bool updateColors) {
+				device->updateLedEnabled(Settings::getLedEnabled(), updateColors);
+			}, Qt::QueuedConnection);
 	connect(this, &LedDeviceManager::ledDeviceUpdateDeviceSettings,				m_ledDevice, &AbstractLedDevice::updateDeviceSettings,						Qt::QueuedConnection);
 }
 
@@ -744,6 +755,10 @@ void LedDeviceManager::sendCommand(LedDeviceCommands::Cmd cmd)
 
 	case LedDeviceCommands::UpdateWBAdjustments:
 		emit ledDeviceUpdateWBAdjustments();
+		break;
+
+	case LedDeviceCommands::UpdateLedEnabled:
+		emit ledDeviceUpdateLedEnabled(m_backlightStatus != Backlight::StatusOff);
 		break;
 
 	default:

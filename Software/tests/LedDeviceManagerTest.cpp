@@ -2,9 +2,22 @@
 
 #include <QtTest>
 #include <QElapsedTimer>
+#include <QFile>
+#include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QSignalSpy>
 #include <QTimer>
+
+#include <cstdio>
+
+#ifdef Q_OS_LINUX
+#include <QRegularExpression>
+#include <QtSerialPort/QSerialPort>
+#include <algorithm>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <unistd.h>
+#endif
 
 #include "../src/Settings.hpp"
 #include "../src/SystemSession.hpp"
@@ -231,9 +244,10 @@ void LedDeviceManagerTest::testAckBatchAndUpdateColorsFalse()
 	dev.setLuminosityThreshold(5, false);
 	dev.setMinimumLuminosityThresholdEnabled(true, false);
 	dev.updateWBAdjustments(QList<WBAdjustment>(), false);
+	dev.updateLedEnabled(QList<bool>(), false);
 
-	QCOMPARE(ackSpy.count(), 9);
-	for (int i = 0; i < 9; ++i)
+	QCOMPARE(ackSpy.count(), 10);
+	for (int i = 0; i < 10; ++i)
 		QCOMPARE(ackSpy.at(i).at(0).toBool(), true);
 	ackSpy.clear();
 
@@ -1045,4 +1059,664 @@ void LedDeviceManagerTest::testRealDevicesSingleAckAndCleanDestructor()
 		// Destructor finished without hanging or warning
 		QVERIFY(deviceThread != nullptr);
 	}
+}
+
+namespace {
+
+class ScopedWarningCapture
+{
+public:
+	ScopedWarningCapture()
+	{
+		QMutexLocker locker(&s_mutex);
+		s_captured = &m_warnings;
+		s_prevHandler = qInstallMessageHandler(&ScopedWarningCapture::handler);
+	}
+
+	~ScopedWarningCapture()
+	{
+		QMutexLocker locker(&s_mutex);
+		qInstallMessageHandler(s_prevHandler);
+		s_captured = nullptr;
+		s_prevHandler = nullptr;
+	}
+
+	ScopedWarningCapture(const ScopedWarningCapture &) = delete;
+	ScopedWarningCapture &operator=(const ScopedWarningCapture &) = delete;
+
+	QStringList takeWarnings()
+	{
+		QMutexLocker locker(&s_mutex);
+		QStringList out = m_warnings;
+		m_warnings.clear();
+		return out;
+	}
+
+private:
+	static void handler(QtMsgType type, const QMessageLogContext &ctx, const QString &msg)
+	{
+		QtMessageHandler prev = nullptr;
+		{
+			QMutexLocker locker(&s_mutex);
+			if (type == QtWarningMsg && s_captured) {
+				s_captured->append(msg);
+				return;
+			}
+			prev = s_prevHandler;
+		}
+		if (prev) {
+			prev(type, ctx, msg);
+		} else if (type >= QtCriticalMsg) {
+			const QByteArray formatted = qFormatLogMessage(type, ctx, msg).toLocal8Bit();
+			std::fwrite(formatted.constData(), 1, static_cast<std::size_t>(formatted.size()), stderr);
+			std::fputc('\n', stderr);
+		}
+	}
+
+	QStringList m_warnings;
+	static inline QMutex s_mutex;
+	static inline QStringList *s_captured = nullptr;
+	static inline QtMessageHandler s_prevHandler = nullptr;
+};
+
+#ifdef Q_OS_LINUX
+struct ScopedPty
+{
+	ScopedPty() = default;
+	~ScopedPty()
+	{
+		if (masterFd >= 0)
+			::close(masterFd);
+	}
+
+	ScopedPty(const ScopedPty &) = delete;
+	ScopedPty &operator=(const ScopedPty &) = delete;
+	ScopedPty(ScopedPty &&) = delete;
+	ScopedPty &operator=(ScopedPty &&) = delete;
+
+	bool create()
+	{
+		masterFd = ::posix_openpt(O_RDWR | O_NOCTTY);
+		if (masterFd < 0)
+			return false;
+		if (::grantpt(masterFd) != 0 || ::unlockpt(masterFd) != 0)
+			return false;
+		const char *name = ::ptsname(masterFd);
+		if (!name)
+			return false;
+		const int flags = ::fcntl(masterFd, F_GETFL, 0);
+		if (flags < 0 || ::fcntl(masterFd, F_SETFL, flags | O_NONBLOCK) != 0)
+			return false;
+		slavePath = QString::fromLocal8Bit(name);
+		return !slavePath.isEmpty();
+	}
+
+	int masterFd = -1;
+	QString slavePath;
+};
+#endif
+
+class TestableColorModDevice : public LedDeviceVirtual
+{
+public:
+	explicit TestableColorModDevice(QObject *parent = nullptr) : LedDeviceVirtual(parent) {}
+
+	void runApplyColorModifications(const QList<QRgb> &inColors, QList<StructRgb> &outColors, bool rawColors = false)
+	{
+		applyColorModifications(inColors, outColors, rawColors);
+	}
+
+	void runApplyDithering(QList<StructRgb> &colors, int colorDepth)
+	{
+		applyDithering(colors, colorDepth);
+	}
+
+	using LedDeviceVirtual::updateLedEnabled;
+
+	void updateLedEnabled(const QList<bool> &enabled, bool updateColors = true) override
+	{
+		QMutexLocker locker(&m_ledEnabledMutex);
+		LedDeviceVirtual::updateLedEnabled(enabled, updateColors);
+	}
+
+	QList<bool> ledEnabled() const
+	{
+		QMutexLocker locker(&m_ledEnabledMutex);
+		return m_ledEnabled;
+	}
+
+private:
+	mutable QMutex m_ledEnabledMutex;
+};
+} // namespace
+
+void LedDeviceManagerTest::testDisabledLedsExcludedFromColorModifications()
+{
+	// 1. Minimum luminosity + dithering: disabled LEDs stay (0,0,0), enabled dark LED is lifted
+	{
+		TestableColorModDevice dev;
+		dev.setLuminosityThreshold(20, false);
+		dev.setMinimumLuminosityThresholdEnabled(true, false);
+		dev.setDitheringEnabled(true, false);
+		dev.setBrightness(100, false);
+		dev.setGamma(2.0, false);
+		dev.updateLedEnabled({ true, false, true, false }, false);
+
+		QSignalSpy colorsSpy(&dev, &AbstractLedDevice::colorsUpdated);
+		const QList<QRgb> input = {
+			qRgb(0, 0, 255),
+			qRgb(0, 0, 0),
+			qRgb(0, 0, 0),
+			qRgb(100, 150, 200) // non-black input on disabled LED must still be forced to 0
+		};
+		dev.setColors(input);
+		QCOMPARE(colorsSpy.count(), 1);
+
+		const QList<QRgb> out = colorsSpy.takeFirst().at(0).value<QList<QRgb>>();
+		QCOMPARE(out.count(), 4);
+		QCOMPARE(out[1], qRgb(0, 0, 0));
+		QCOMPARE(out[3], qRgb(0, 0, 0));
+		QVERIFY(out[2] != qRgb(0, 0, 0));
+		QVERIFY(qBlue(out[2]) > qRed(out[2]));
+	}
+
+	// 2. Disabled LEDs do not dilute avgColor
+	{
+		TestableColorModDevice twoLedDev;
+		twoLedDev.setLuminosityThreshold(20, false);
+		twoLedDev.setMinimumLuminosityThresholdEnabled(true, false);
+		twoLedDev.setDitheringEnabled(false, false);
+		twoLedDev.setBrightness(100, false);
+		twoLedDev.setGamma(2.0, false);
+		twoLedDev.updateLedEnabled({ true, true }, false);
+
+		QSignalSpy twoSpy(&twoLedDev, &AbstractLedDevice::colorsUpdated);
+		twoLedDev.setColors({ qRgb(0, 0, 255), qRgb(0, 0, 0) });
+		QCOMPARE(twoSpy.count(), 1);
+		const QList<QRgb> twoOut = twoSpy.takeFirst().at(0).value<QList<QRgb>>();
+
+		TestableColorModDevice sixLedDev;
+		sixLedDev.setLuminosityThreshold(20, false);
+		sixLedDev.setMinimumLuminosityThresholdEnabled(true, false);
+		sixLedDev.setDitheringEnabled(false, false);
+		sixLedDev.setBrightness(100, false);
+		sixLedDev.setGamma(2.0, false);
+		sixLedDev.updateLedEnabled({ true, true, false, false, false, false }, false);
+
+		QSignalSpy sixSpy(&sixLedDev, &AbstractLedDevice::colorsUpdated);
+		sixLedDev.setColors({
+			qRgb(0, 0, 255),
+			qRgb(0, 0, 0),
+			qRgb(0, 255, 0),
+			qRgb(0, 255, 0),
+			qRgb(0, 0, 0),
+			qRgb(0, 0, 0)
+		});
+		QCOMPARE(sixSpy.count(), 1);
+		const QList<QRgb> sixOut = sixSpy.takeFirst().at(0).value<QList<QRgb>>();
+
+		QCOMPARE(sixOut[0], twoOut[0]);
+		QCOMPARE(sixOut[1], twoOut[1]);
+		for (int i = 2; i < 6; ++i)
+			QCOMPARE(sixOut[i], qRgb(0, 0, 0));
+	}
+
+	// 3. rawColors == true still forces disabled LEDs to (0,0,0)
+	{
+		TestableColorModDevice dev;
+		dev.updateLedEnabled({ true, false, true }, false);
+		const QList<QRgb> in = { qRgb(10, 20, 30), qRgb(200, 150, 100), qRgb(40, 50, 60) };
+		QList<StructRgb> out(3);
+		dev.runApplyColorModifications(in, out, true);
+
+		QVERIFY(out[0].r > 0 && out[0].g > 0 && out[0].b > 0);
+		QCOMPARE(out[1].r, 0u);
+		QCOMPARE(out[1].g, 0u);
+		QCOMPARE(out[1].b, 0u);
+		QVERIFY(out[2].r > 0 && out[2].g > 0 && out[2].b > 0);
+	}
+
+	// 3b. WB adjustments, brightness cap, and power supply limiting skip disabled LEDs
+	{
+		TestableColorModDevice twoDev;
+		twoDev.setLuminosityThreshold(0, false);
+		twoDev.setMinimumLuminosityThresholdEnabled(false, false);
+		twoDev.setDitheringEnabled(false, false);
+		twoDev.setBrightness(100, false);
+		twoDev.setBrightnessCap(50, false);
+		twoDev.setGamma(1.0, false);
+		twoDev.setLedMilliAmps(60, false);
+		twoDev.setPowerSupplyAmps(0.05, false);
+		const WBAdjustment wb{ 1.5, 1.5, 1.5 };
+		twoDev.updateWBAdjustments({ wb, wb }, false);
+		twoDev.updateLedEnabled({ true, true }, false);
+		QList<StructRgb> twoOut(2);
+		twoDev.runApplyColorModifications({ qRgb(200, 100, 50), qRgb(50, 100, 200) }, twoOut, false);
+
+		TestableColorModDevice dev;
+		dev.setLuminosityThreshold(0, false);
+		dev.setMinimumLuminosityThresholdEnabled(false, false);
+		dev.setDitheringEnabled(false, false);
+		dev.setBrightness(100, false);
+		dev.setBrightnessCap(50, false);
+		dev.setGamma(1.0, false);
+		dev.setLedMilliAmps(60, false);
+		dev.setPowerSupplyAmps(0.05, false);
+		dev.updateWBAdjustments({ wb, wb, wb }, false);
+		dev.updateLedEnabled({ true, false, true }, false);
+
+		const QList<QRgb> in = { qRgb(200, 100, 50), qRgb(255, 255, 255), qRgb(50, 100, 200) };
+		QList<StructRgb> out(3);
+		dev.runApplyColorModifications(in, out, false);
+
+		QVERIFY(out[0].r > 0);
+		QCOMPARE(out[0].r, twoOut[0].r);
+		QCOMPARE(out[0].g, twoOut[0].g);
+		QCOMPARE(out[0].b, twoOut[0].b);
+		QCOMPARE(out[1].r, 0u);
+		QCOMPARE(out[1].g, 0u);
+		QCOMPARE(out[1].b, 0u);
+		QCOMPARE(out[2].r, twoOut[1].r);
+		QCOMPARE(out[2].g, twoOut[1].g);
+		QCOMPARE(out[2].b, twoOut[1].b);
+	}
+
+	// 4. All LEDs disabled falls back to black safely with minimum luminosity enabled
+	{
+		TestableColorModDevice dev;
+		dev.setLuminosityThreshold(25, false);
+		dev.setMinimumLuminosityThresholdEnabled(true, false);
+		dev.setDitheringEnabled(true, false);
+		dev.updateLedEnabled({ false, false, false }, false);
+
+		QSignalSpy spy(&dev, &AbstractLedDevice::colorsUpdated);
+		dev.setColors({ qRgb(0, 0, 0), qRgb(50, 60, 70), qRgb(0, 0, 0) });
+		QCOMPARE(spy.count(), 1);
+		const QList<QRgb> out = spy.takeFirst().at(0).value<QList<QRgb>>();
+		QCOMPARE(out, QList<QRgb>({ qRgb(0, 0, 0), qRgb(0, 0, 0), qRgb(0, 0, 0) }));
+	}
+
+	// 5. Empty, cleared, or mismatched m_ledEnabled preserves existing behavior
+	{
+		TestableColorModDevice dev;
+		dev.setLuminosityThreshold(20, false);
+		dev.setMinimumLuminosityThresholdEnabled(true, false);
+		dev.setDitheringEnabled(false, false);
+
+		QSignalSpy spy(&dev, &AbstractLedDevice::colorsUpdated);
+		dev.setColors({ qRgb(0, 0, 0), qRgb(0, 0, 255) });
+		QCOMPARE(spy.count(), 1);
+		QList<QRgb> out = spy.takeFirst().at(0).value<QList<QRgb>>();
+		QVERIFY(out[0] != qRgb(0, 0, 0));
+
+		// Clearing cached disabled flags via updateLedEnabled({}, false) restores behavior (e.g. wizard reset)
+		dev.updateLedEnabled({ false, true }, false);
+		dev.updateLedEnabled(QList<bool>(), false);
+		dev.setColors({ qRgb(0, 0, 0), qRgb(0, 0, 255) });
+		QCOMPARE(spy.count(), 1);
+		out = spy.takeFirst().at(0).value<QList<QRgb>>();
+		QVERIFY(out[0] != qRgb(0, 0, 0));
+
+		// Mismatched count (3 flags for 2 LEDs) also preserves existing behavior
+		dev.updateLedEnabled({ false, false, false }, false);
+		dev.setColors({ qRgb(0, 0, 0), qRgb(0, 0, 255) });
+		QCOMPARE(spy.count(), 1);
+		out = spy.takeFirst().at(0).value<QList<QRgb>>();
+		QVERIFY(out[0] != qRgb(0, 0, 0));
+	}
+
+	// 6. Dead-zone (m_isMinimumLuminosityEnabled = false): disabled LEDs stay (0,0,0) even above threshold
+	{
+		TestableColorModDevice dev;
+		dev.setLuminosityThreshold(20, false);
+		dev.setMinimumLuminosityThresholdEnabled(false, false);
+		dev.setDitheringEnabled(true, false);
+		dev.setBrightness(100, false);
+		dev.setGamma(2.0, false);
+		dev.updateLedEnabled({ true, false, true, false }, false);
+
+		QSignalSpy colorsSpy(&dev, &AbstractLedDevice::colorsUpdated);
+		dev.setColors({
+			qRgb(0, 0, 255),     // enabled, above threshold -> stays lit
+			qRgb(200, 200, 200), // disabled, above threshold -> forced to (0,0,0)
+			qRgb(5, 5, 5),       // enabled, below threshold -> dead-zoned to (0,0,0)
+			qRgb(0, 0, 0)        // disabled, black -> stays (0,0,0)
+		});
+		QCOMPARE(colorsSpy.count(), 1);
+
+		const QList<QRgb> out = colorsSpy.takeFirst().at(0).value<QList<QRgb>>();
+		QCOMPARE(out.count(), 4);
+		QVERIFY(qBlue(out[0]) > 0);
+		QCOMPARE(out[1], qRgb(0, 0, 0));
+		QCOMPARE(out[2], qRgb(0, 0, 0));
+		QCOMPARE(out[3], qRgb(0, 0, 0));
+	}
+}
+
+void LedDeviceManagerTest::testDisabledLedsSkippedInDithering()
+{
+	// Reference: only the 2 enabled LEDs
+	TestableColorModDevice refDev;
+	refDev.setDitheringEnabled(true, false);
+	refDev.updateLedEnabled({ true, true }, false);
+	QList<StructRgb> refColors(2);
+	refColors[0].r = refColors[0].g = refColors[0].b = 100;
+	refColors[1].r = refColors[1].g = refColors[1].b = 128;
+	refDev.runApplyDithering(refColors, 8);
+
+	// Test: enabled LEDs interspersed with disabled LEDs (indices 0, 2, 4 disabled)
+	// With physical-index dithering, carry would have landed on disabled index 2.
+	TestableColorModDevice dev;
+	dev.setDitheringEnabled(true, false);
+	dev.updateLedEnabled({ false, true, false, true, false }, false);
+	QList<StructRgb> colors(5);
+	colors[0].r = colors[0].g = colors[0].b = 100;
+	colors[1].r = colors[1].g = colors[1].b = 100;
+	colors[2].r = colors[2].g = colors[2].b = 0;
+	colors[3].r = colors[3].g = colors[3].b = 128;
+	colors[4].r = colors[4].g = colors[4].b = 128;
+	dev.runApplyDithering(colors, 8);
+
+	for (int idx : { 0, 2, 4 }) {
+		QCOMPARE(colors[idx].r, 0u);
+		QCOMPARE(colors[idx].g, 0u);
+		QCOMPARE(colors[idx].b, 0u);
+	}
+	QCOMPARE(colors[1].r, refColors[0].r);
+	QCOMPARE(colors[1].g, refColors[0].g);
+	QCOMPARE(colors[1].b, refColors[0].b);
+	QCOMPARE(colors[3].r, refColors[1].r);
+	QCOMPARE(colors[3].g, refColors[1].g);
+	QCOMPARE(colors[3].b, refColors[1].b);
+	QCOMPARE(colors[1].r + colors[3].r, 14u);
+}
+
+void LedDeviceManagerTest::testLedEnabledSettingsAndManagerUpdate()
+{
+	const QString prevProfile = Settings::getCurrentProfileName();
+	const SupportedDevices::DeviceType prevConnectedDevice = Settings::getConnectedDevice();
+	const int prevNumLeds = Settings::getNumberOfLeds(SupportedDevices::DeviceTypeVirtual);
+	const int prevThreshold = Settings::getLuminosityThreshold();
+	const bool prevMinLum = Settings::isMinimumLuminosityEnabled();
+	const bool prevDithering = Settings::isDeviceDitheringEnabled();
+	const bool prevBacklightEnabled = Settings::isBacklightEnabled();
+	QList<bool> prevEnabled;
+	for (int i = 0; i < 4; ++i)
+		prevEnabled.append(Settings::isLedEnabled(i));
+
+	const QString profileB = QStringLiteral("LedEnabledTestProfileB");
+	const QString profileC = QStringLiteral("LedEnabledTestProfileC");
+
+	const auto restoreSettings = qScopeGuard([&]() {
+		Settings::loadOrCreateProfile(prevProfile);
+		QFile::remove(Settings::getProfilesPath() + profileB + QStringLiteral(".ini"));
+		QFile::remove(Settings::getProfilesPath() + profileC + QStringLiteral(".ini"));
+		for (int i = 0; i < prevEnabled.size(); ++i)
+			Settings::setLedEnabled(i, prevEnabled[i]);
+		Settings::setIsBacklightEnabled(prevBacklightEnabled);
+		Settings::setDeviceDitheringEnabled(prevDithering);
+		Settings::setMinimumLuminosityEnabled(prevMinLum);
+		Settings::setLuminosityThreshold(prevThreshold);
+		Settings::setNumberOfLeds(SupportedDevices::DeviceTypeVirtual, prevNumLeds);
+		Settings::setConnectedDevice(prevConnectedDevice);
+	});
+
+	Settings::setConnectedDevice(SupportedDevices::DeviceTypeVirtual);
+	Settings::setNumberOfLeds(SupportedDevices::DeviceTypeVirtual, 4);
+	Settings::setLuminosityThreshold(20);
+	Settings::setMinimumLuminosityEnabled(true);
+	Settings::setDeviceDitheringEnabled(true);
+	Settings::setLedEnabled(0, true);
+	Settings::setLedEnabled(1, false);
+	Settings::setLedEnabled(2, true);
+	Settings::setLedEnabled(3, false);
+
+	QCOMPARE(Settings::getLedEnabled(), QList<bool>({ true, false, true, false }));
+
+	TestableColorModDevice *virt = new TestableColorModDevice();
+	TestableLedDeviceManager mgr(QHash<SupportedDevices::DeviceType, AbstractLedDevice *>{
+		{ SupportedDevices::DeviceTypeVirtual, virt }
+	});
+
+	connect(Settings::settingsSingleton(), &Settings::ledEnabledChanged,
+			&mgr, &LedDeviceManager::updateLedEnabled, Qt::QueuedConnection);
+	connect(Settings::settingsSingleton(), &Settings::currentProfileInited,
+			&mgr, &LedDeviceManager::updateLedEnabled, Qt::QueuedConnection);
+
+	QSignalSpy openSpy(&mgr, &LedDeviceManager::openDeviceSuccess);
+	QSignalSpy ioSpy(&mgr, &LedDeviceManager::ioDeviceSuccess);
+	QSignalSpy colorsSpy(&mgr, &LedDeviceManager::setColors_VirtualDeviceCallback);
+
+	mgr.init();
+	QTRY_VERIFY_WITH_TIMEOUT(openSpy.count() == 1 && mgr.m_linkState == LedDeviceManager::LinkState::Ready, 1500);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
+	QCOMPARE(virt->ledEnabled(), QList<bool>({ true, false, true, false }));
+
+	colorsSpy.clear();
+	ioSpy.clear();
+	const QList<QRgb> frame = {
+		qRgb(0, 0, 255),
+		qRgb(0, 0, 0),
+		qRgb(0, 0, 0),
+		qRgb(0, 0, 0)
+	};
+	mgr.setColors(frame);
+	QTRY_COMPARE_WITH_TIMEOUT(colorsSpy.count(), 1, 1500);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
+
+	QList<QRgb> out = colorsSpy.takeFirst().at(0).value<QList<QRgb>>();
+	QCOMPARE(out[1], qRgb(0, 0, 0));
+	QVERIFY(out[2] != qRgb(0, 0, 0));
+	QCOMPARE(out[3], qRgb(0, 0, 0));
+
+	// Toggling LED 1 enabled via Settings triggers live update through LedDeviceManager
+	ioSpy.clear();
+	Settings::setLedEnabled(1, true);
+	QTRY_COMPARE_WITH_TIMEOUT(colorsSpy.count(), 1, 1500);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && ioSpy.last().at(0).toBool() == true
+							 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
+
+	out = colorsSpy.takeFirst().at(0).value<QList<QRgb>>();
+	QVERIFY(out[1] != qRgb(0, 0, 0));
+	QCOMPARE(out[3], qRgb(0, 0, 0));
+
+	// When backlight is OFF, updateLedEnabled must ack without turning LEDs back on
+	ioSpy.clear();
+	mgr.switchOffLeds();
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
+	QTRY_COMPARE_WITH_TIMEOUT(colorsSpy.count(), 1, 1500);
+	colorsSpy.clear();
+	ioSpy.clear();
+
+	Settings::setLedEnabled(1, false);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
+	QCOMPARE(ioSpy.last().at(0).toBool(), true);
+	QCOMPARE(virt->ledEnabled(), QList<bool>({ true, false, true, false }));
+	QTest::qWait(50);
+	QCOMPARE(colorsSpy.count(), 0);
+
+	// Prepare secondary profiles while backlight is OFF, then test loadOrCreateProfile & resetDefaults in StatusOff
+	ioSpy.clear();
+	Settings::loadOrCreateProfile(profileB);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
+	QCOMPARE(ioSpy.last().at(0).toBool(), true);
+
+	ioSpy.clear();
+	Settings::setLedEnabled(0, false);
+	Settings::setLedEnabled(1, true);
+	Settings::setLedEnabled(2, false);
+	Settings::setLedEnabled(3, true);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
+	QCOMPARE(ioSpy.last().at(0).toBool(), true);
+	QCOMPARE(virt->ledEnabled(), QList<bool>({ false, true, false, true }));
+	QTest::qWait(50);
+	QCOMPARE(colorsSpy.count(), 0);
+
+	ioSpy.clear();
+	Settings::loadOrCreateProfile(prevProfile);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
+	QCOMPARE(ioSpy.last().at(0).toBool(), true);
+	QCOMPARE(virt->ledEnabled(), QList<bool>({ true, false, true, false }));
+	QTest::qWait(50);
+	QCOMPARE(colorsSpy.count(), 0);
+
+	ioSpy.clear();
+	Settings::loadOrCreateProfile(profileC);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
+	QCOMPARE(ioSpy.last().at(0).toBool(), true);
+
+	ioSpy.clear();
+	Settings::setLedEnabled(0, false);
+	Settings::setLedEnabled(2, false);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
+	QCOMPARE(ioSpy.last().at(0).toBool(), true);
+	QCOMPARE(virt->ledEnabled(), QList<bool>({ false, false, false, false }));
+	QTest::qWait(50);
+	QCOMPARE(colorsSpy.count(), 0);
+
+	ioSpy.clear();
+	Settings::resetDefaults();
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
+	QCOMPARE(ioSpy.last().at(0).toBool(), true);
+	QCOMPARE(virt->ledEnabled(), QList<bool>({ true, true, true, true }));
+	QTest::qWait(50);
+	QCOMPARE(colorsSpy.count(), 0);
+
+	// Turn backlight ON and verify loadOrCreateProfile & resetDefaults refresh colors live
+	ioSpy.clear();
+	mgr.switchOnLeds();
+	QTRY_COMPARE_WITH_TIMEOUT(colorsSpy.count(), 1, 1500);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
+	colorsSpy.clear();
+	ioSpy.clear();
+
+	Settings::loadOrCreateProfile(profileB);
+	QTRY_COMPARE_WITH_TIMEOUT(colorsSpy.count(), 1, 1500);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && ioSpy.last().at(0).toBool() == true
+							 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
+	QCOMPARE(virt->ledEnabled(), QList<bool>({ false, true, false, true }));
+	out = colorsSpy.takeFirst().at(0).value<QList<QRgb>>();
+	QCOMPARE(out[0], qRgb(0, 0, 0));
+	QVERIFY(out[1] != qRgb(0, 0, 0));
+	QCOMPARE(out[2], qRgb(0, 0, 0));
+	QVERIFY(out[3] != qRgb(0, 0, 0));
+
+	ioSpy.clear();
+	Settings::resetDefaults();
+	QTRY_COMPARE_WITH_TIMEOUT(colorsSpy.count(), 1, 1500);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && ioSpy.last().at(0).toBool() == true
+							 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
+	QCOMPARE(virt->ledEnabled(), QList<bool>({ true, true, true, true }));
+	out = colorsSpy.takeFirst().at(0).value<QList<QRgb>>();
+	QVERIFY(qBlue(out[0]) > 0);
+}
+
+void LedDeviceManagerTest::testSerialDevicesOpenDtrBehavior()
+{
+	auto verifyNonexistentPort = [](AbstractLedDevice &dev) {
+		ScopedWarningCapture capture;
+		QSignalSpy openSpy(&dev, &AbstractLedDevice::openDeviceSuccess);
+		QSignalSpy ackSpy(&dev, &AbstractLedDevice::commandCompleted);
+
+		dev.open();
+
+		QCOMPARE(openSpy.count(), 1);
+		QCOMPARE(openSpy.at(0).at(0).toBool(), false);
+		QCOMPARE(ackSpy.count(), 0);
+
+		const QStringList warnings = capture.takeWarnings();
+		QVERIFY(!warnings.isEmpty());
+		for (const QString &w : warnings) {
+			QVERIFY(!w.contains(QStringLiteral("DTR")));
+		}
+	};
+
+	{
+		LedDeviceAdalight ada(QStringLiteral("COM_NONEXISTENT_TEST"), 115200);
+		verifyNonexistentPort(ada);
+	}
+	{
+		LedDeviceArdulight ardu(QStringLiteral("COM_NONEXISTENT_TEST"), 115200);
+		verifyNonexistentPort(ardu);
+	}
+
+#ifdef Q_OS_LINUX
+	auto verifyVirtualPortDtrWarningNonFatal = [](AbstractLedDevice &dev, const auto &getSerialPort, const QString &portName, int masterFd, const QByteArray &expectedHeader, int expectedPacketSize) {
+		ScopedWarningCapture capture;
+		QSignalSpy openSpy(&dev, &AbstractLedDevice::openDeviceSuccess);
+		QSignalSpy ackSpy(&dev, &AbstractLedDevice::commandCompleted);
+
+		// QSerialPort::portName() strips a leading "/dev/" prefix on Unix.
+		const QString expectedPortName = portName.startsWith(QStringLiteral("/dev/"))
+			? portName.mid(5)
+			: portName;
+
+		// First open: PTY does not support modem control lines, so setDataTerminalReady(true)
+		// returns false and logs a warning, but open() must still succeed and clear the error.
+		dev.open();
+		QCOMPARE(openSpy.count(), 1);
+		QCOMPARE(openSpy.at(0).at(0).toBool(), true);
+		QVERIFY(getSerialPort() != nullptr);
+		QVERIFY(getSerialPort()->isOpen());
+		QCOMPARE(getSerialPort()->error(), QSerialPort::NoError);
+
+		const QRegularExpression errorWithDetailsRe(QStringLiteral("Error -?\\d+ \\S+"));
+		const auto hasExpectedDtrWarning = [&expectedPortName, &errorWithDetailsRe](const QStringList &warnings) {
+			return std::any_of(warnings.cbegin(), warnings.cend(), [&expectedPortName, &errorWithDetailsRe](const QString &w) {
+				return w.contains(expectedPortName)
+					&& w.contains(QStringLiteral("DTR"))
+					&& errorWithDetailsRe.match(w).hasMatch();
+			});
+		};
+
+		const QStringList firstWarnings = capture.takeWarnings();
+		QVERIFY2(hasExpectedDtrWarning(firstWarnings), qPrintable(firstWarnings.join(QStringLiteral("\n"))));
+
+		// Second open (re-open path): must also succeed, attempt DTR setup cleanly, and clear the error.
+		dev.open();
+		QCOMPARE(openSpy.count(), 2);
+		QCOMPARE(openSpy.at(1).at(0).toBool(), true);
+		QVERIFY(getSerialPort() != nullptr);
+		QVERIFY(getSerialPort()->isOpen());
+		QCOMPARE(getSerialPort()->error(), QSerialPort::NoError);
+		const QStringList secondWarnings = capture.takeWarnings();
+		QVERIFY2(hasExpectedDtrWarning(secondWarnings), qPrintable(secondWarnings.join(QStringLiteral("\n"))));
+
+		// Writing LED colors must still succeed after non-fatal DTR failure.
+		dev.setColors({ qRgb(10, 20, 30) });
+		QCOMPARE(ackSpy.count(), 1);
+		QCOMPARE(ackSpy.at(0).at(0).toBool(), true);
+		QCOMPARE(getSerialPort()->error(), QSerialPort::NoError);
+
+		QByteArray received;
+		QTRY_VERIFY_WITH_TIMEOUT([&]() {
+			char buf[64];
+			const ssize_t n = ::read(masterFd, buf, sizeof(buf));
+			if (n > 0)
+				received.append(buf, static_cast<int>(n));
+			return received.size() >= expectedPacketSize;
+		}(), 2000);
+		QCOMPARE(received.size(), expectedPacketSize);
+		QVERIFY(received.startsWith(expectedHeader));
+
+		ackSpy.clear();
+		dev.close();
+		QCOMPARE(ackSpy.count(), 0);
+	};
+
+	{
+		ScopedPty pty;
+		if (!pty.create())
+			QSKIP("POSIX PTY creation unavailable in this environment");
+		LedDeviceAdalight ada(pty.slavePath, 115200);
+		verifyVirtualPortDtrWarningNonFatal(ada, [&ada]() { return ada.m_serialDevice; }, pty.slavePath, pty.masterFd, QByteArrayLiteral("Ada"), 9);
+	}
+	{
+		ScopedPty pty;
+		if (!pty.create())
+			QSKIP("POSIX PTY creation unavailable in this environment");
+		LedDeviceArdulight ardu(pty.slavePath, 115200);
+		verifyVirtualPortDtrWarningNonFatal(ardu, [&ardu]() { return ardu.m_serialDevice; }, pty.slavePath, pty.masterFd, QByteArray(1, static_cast<char>(0xff)), 4);
+	}
+#endif
 }

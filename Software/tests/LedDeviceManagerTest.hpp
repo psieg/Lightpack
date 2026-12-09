@@ -119,6 +119,10 @@ private Q_SLOTS:
 	void testSwitchOffLedsSyncFlushesWithInFlightSetColors();
 	void testSwitchOffLedsSyncBoundedTimeoutWhenStalled();
 	void testRealDevicesSingleAckAndCleanDestructor();
+	void testDisabledLedsExcludedFromColorModifications();
+	void testDisabledLedsSkippedInDithering();
+	void testLedEnabledSettingsAndManagerUpdate();
+	void testSerialDevicesOpenDtrBehavior();
 
 private:
 	SupportedDevices::DeviceType m_prevConnectedDevice{ SupportedDevices::DefaultDeviceType };
