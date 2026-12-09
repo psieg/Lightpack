@@ -178,6 +178,7 @@ enum Cmd {
 	SetColorSequence,
 	RequestFirmwareVersion,
 	UpdateWBAdjustments,
+	UpdateLedEnabled,
 	UpdateDeviceSettings
 };
 }
