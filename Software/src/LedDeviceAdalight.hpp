@@ -26,46 +26,24 @@
 
 #pragma once
 
-#include "AbstractLedDevice.hpp"
-#include "colorspace_types.h"
-#include <QtSerialPort/QSerialPort>
+#include "AbstractLedDeviceSerial.hpp"
 
-class LedDeviceAdalight : public AbstractLedDevice
+class LedDeviceAdalight : public AbstractLedDeviceSerial
 {
 	Q_OBJECT
 public:
-	LedDeviceAdalight(const QString &portName, const int baudRate, QObject * parent = 0);
-	virtual ~LedDeviceAdalight();
-	QString name() const { return QStringLiteral("adalight"); }
-	int maxLedsCount();
-	virtual int defaultLedsCount() { return 25; }
+	LedDeviceAdalight(const QString &portName, const int baudRate, QObject *parent = nullptr);
+	~LedDeviceAdalight() override;
+	QString name() const override { return QStringLiteral("adalight"); }
+	int maxLedsCount() override;
 
 public slots:
-	void open();
-	void close();
-	void setColors(const QList<QRgb> & /*colors*/);
-	void switchOffLeds();
-	void setRefreshDelay(int /*value*/);
-	void setColorDepth(int /*value*/);
-	void setSmoothSlowdown(int /*value*/);
-	void setColorSequence(const QString& value);
-	void requestFirmwareVersion();
-	void updateDeviceSettings();
-	void writeLastWill();
-	void writeLastWill(const bool force);
+	void requestFirmwareVersion() override;
+	void updateDeviceSettings() override;
+
+protected:
+	void resizeColorsBuffer(int buffSize) override;
 
 private:
-	bool writeColors(const QList<QRgb> & colors, bool force = false);
-	bool writeBuffer(const QByteArray & buff, bool force = false);
-	void resizeColorsBuffer(int buffSize);
 	void reinitBufferHeader(int ledsCount);
-
-private:
-	QSerialPort *m_AdalightDevice;
-
-	QByteArray m_writeBufferHeader;
-	QByteArray m_writeBuffer;
-	QString m_portName;
-	int m_baudRate;
-	QTimer* m_lastWillTimer{nullptr};
 };
