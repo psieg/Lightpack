@@ -160,7 +160,6 @@ void PulseAudioSoundManager::Uninit()
 
 bool PulseAudioSoundManager::init() {
 	int ret = 0;
-	m_buffer_samples = fftSize() * 2;
 	m_cont = 1;
 	m_ss.format = PA_SAMPLE_FLOAT32LE;
 	m_ss.rate = 44100;
@@ -282,6 +281,7 @@ void cleanupStream(pa_stream *&stream)
 
 bool PulseAudioSoundManager::connectRecordStream(const QByteArray &sourceName, const pa_buffer_attr &bufferAttr)
 {
+	m_pa_samples_read = 0;
 	m_stream = pa_stream_new(m_context, "Prismatik", &m_ss, nullptr);
 	if (!m_stream)
 		return false;
@@ -420,6 +420,7 @@ void PulseAudioSoundManager::start(bool isEnabled)
 			if (m_main_loop)
 				pa_threaded_mainloop_lock(m_main_loop);
 			cleanupStream(m_stream);
+			m_pa_samples_read = 0;
 			if (m_main_loop)
 				pa_threaded_mainloop_unlock(m_main_loop);
 		}
@@ -522,7 +523,7 @@ void PulseAudioSoundManager::process_fft()
 
 void PulseAudioSoundManager::consumeAudioData(const void *padata, size_t nbytes)
 {
-	constexpr size_t sizeof_sample = sizeof(decltype(m_pa_buf)::value_type); // int16_t or float or...
+	constexpr size_t sizeof_sample = sizeof(decltype(m_pa_buf)::value_type);
 	const size_t channels = std::max<size_t>(1, m_ss.channels);
 	const size_t frame_bytes = sizeof_sample * channels;
 

@@ -92,6 +92,24 @@ void verifyIntegerBinSineSpectrum(const float *fft, size_t fftSize, size_t targe
 	}
 }
 
+QList<bool> enableLedsForTest(int count)
+{
+	QList<bool> prevEnabled;
+	prevEnabled.reserve(count);
+	for (int i = 0; i < count; ++i) {
+		prevEnabled.append(Settings::isLedEnabled(i));
+		Settings::setLedEnabled(i, true);
+	}
+	return prevEnabled;
+}
+
+void restoreLedStates(const QList<bool> &prevEnabled)
+{
+	for (int i = 0; i < prevEnabled.size(); ++i) {
+		Settings::setLedEnabled(i, prevEnabled[i]);
+	}
+}
+
 } // namespace
 
 void PulseAudioSoundManagerTest::initTestCase()
@@ -183,7 +201,7 @@ void PulseAudioSoundManagerTest::testFractionalBinHannSidelobeSuppression()
 	QVERIFY2(fft[47] > 0.80f && fft[47] < 0.90f,
 		qPrintable(QStringLiteral("Expected fft[47] in (0.80, 0.90), got %1").arg(fft[47])));
 
-	// Sidelobes drop rapidly outside the 4-bin Hann main lobe (unwindowed rectangular DFT at bin 55 is ~0.075)
+	// Sidelobes drop rapidly outside the 4-bin Hann main lobe (unwindowed rectangular DFT at bin 55 is ~0.037)
 	for (size_t i = 0; i < nFft; ++i) {
 		if (i <= 42 || i >= 51) {
 			QVERIFY2(fft[i] < 0.02f,
@@ -348,17 +366,8 @@ void PulseAudioSoundManagerTest::testMultiChannelDownmix()
 void PulseAudioSoundManagerTest::testVisualizerRespondsToLowAndMidFrequencies()
 {
 	constexpr int kNumLeds = 10;
-	QList<bool> prevEnabled;
-	prevEnabled.reserve(kNumLeds);
-	for (int i = 0; i < kNumLeds; ++i) {
-		prevEnabled.append(Settings::isLedEnabled(i));
-		Settings::setLedEnabled(i, true);
-	}
-	const auto restoreLeds = qScopeGuard([&prevEnabled]() {
-		for (int i = 0; i < prevEnabled.size(); ++i) {
-			Settings::setLedEnabled(i, prevEnabled[i]);
-		}
-	});
+	const QList<bool> prevEnabled = enableLedsForTest(kNumLeds);
+	const auto restoreLeds = qScopeGuard([&prevEnabled]() { restoreLedStates(prevEnabled); });
 
 	std::unique_ptr<SoundVisualizerBase> visualizer(SoundVisualizerBase::createWithID(0));
 	QVERIFY(visualizer != nullptr);
@@ -393,17 +402,8 @@ void PulseAudioSoundManagerTest::testVisualizerRespondsToLowAndMidFrequencies()
 void PulseAudioSoundManagerTest::testSetVisualizerClearsStaleColors()
 {
 	constexpr int kNumLeds = 13;
-	QList<bool> prevEnabled;
-	prevEnabled.reserve(kNumLeds);
-	for (int i = 0; i < kNumLeds; ++i) {
-		prevEnabled.append(Settings::isLedEnabled(i));
-		Settings::setLedEnabled(i, true);
-	}
-	const auto restoreLeds = qScopeGuard([&prevEnabled]() {
-		for (int i = 0; i < prevEnabled.size(); ++i) {
-			Settings::setLedEnabled(i, prevEnabled[i]);
-		}
-	});
+	const QList<bool> prevEnabled = enableLedsForTest(kNumLeds);
+	const auto restoreLeds = qScopeGuard([&prevEnabled]() { restoreLedStates(prevEnabled); });
 
 	PulseAudioSoundManager manager;
 	manager.init_buffers();

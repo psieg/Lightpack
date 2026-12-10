@@ -21,9 +21,12 @@
 #include "SoundVisualizerTest.hpp"
 
 #include <QtTest>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QScopeGuard>
 #include <QTemporaryDir>
 #include <algorithm>
+#include <cstdio>
 #include <memory>
 #include <vector>
 
@@ -78,6 +81,62 @@ void fadeOutOnSilence(SoundVisualizerBase &visualizer, const std::vector<float> 
 		}
 	}
 }
+
+class ScopedWarningCapture
+{
+public:
+	ScopedWarningCapture()
+	{
+		QMutexLocker locker(&s_mutex);
+		s_captured = &m_warnings;
+		s_prevHandler = qInstallMessageHandler(&ScopedWarningCapture::handler);
+	}
+
+	~ScopedWarningCapture()
+	{
+		QMutexLocker locker(&s_mutex);
+		qInstallMessageHandler(s_prevHandler);
+		s_captured = nullptr;
+		s_prevHandler = nullptr;
+	}
+
+	ScopedWarningCapture(const ScopedWarningCapture &) = delete;
+	ScopedWarningCapture &operator=(const ScopedWarningCapture &) = delete;
+
+	QStringList takeWarnings()
+	{
+		QMutexLocker locker(&s_mutex);
+		QStringList out = m_warnings;
+		m_warnings.clear();
+		return out;
+	}
+
+private:
+	static void handler(QtMsgType type, const QMessageLogContext &ctx, const QString &msg)
+	{
+		QtMessageHandler prev = nullptr;
+		{
+			QMutexLocker locker(&s_mutex);
+			if (type == QtWarningMsg && s_captured) {
+				s_captured->append(msg);
+				return;
+			}
+			prev = s_prevHandler;
+		}
+		if (prev) {
+			prev(type, ctx, msg);
+		} else if (type == QtCriticalMsg || type == QtFatalMsg) {
+			const QByteArray formatted = qFormatLogMessage(type, ctx, msg).toLocal8Bit();
+			std::fwrite(formatted.constData(), 1, static_cast<std::size_t>(formatted.size()), stderr);
+			std::fputc('\n', stderr);
+		}
+	}
+
+	QStringList m_warnings;
+	static inline QMutex s_mutex;
+	static inline QStringList *s_captured = nullptr;
+	static inline QtMessageHandler s_prevHandler = nullptr;
+};
 
 } // namespace
 
@@ -220,6 +279,9 @@ void SoundVisualizerTest::testTwinPeaksLiquidModeDoesNotFailOnHighHue()
 	auto visualizer = createTwinPeaksVisualizer(true);
 	QVERIFY(visualizer != nullptr);
 	visualizer->clear(kNumLeds);
+
+	ScopedWarningCapture warningCapture;
+	visualizer->setSpeed(50);
 	visualizer->start();
 
 	const QRgb staleGreen = qRgb(0, 255, 0);
@@ -232,10 +294,50 @@ void SoundVisualizerTest::testTwinPeaksLiquidModeDoesNotFailOnHighHue()
 	QVERIFY(visualizer->visualize(loudFft.data(), loudFft.size(), colors));
 	QVERIFY(colors[6] != staleGreen);
 	QVERIFY(colors[6] != QRgb(0));
-	QVERIFY(QColor(colors[6]).isValid());
+	QVERIFY2(warningCapture.takeWarnings().isEmpty(), "Unexpected Qt warnings during liquid-mode startup");
+
+	// Stop background timer so deterministic RGB test states are not mutated mid-check
+	visualizer->m_generator.stop();
+
+	// 1. High-hue blue (hslHue == 240 >= 180): complementary hue wraps to 60 (yellow)
+	visualizer->m_generator.m_red = 0;
+	visualizer->m_generator.m_green = 0;
+	visualizer->m_generator.m_blue = 255;
+	std::fill(colors.begin(), colors.end(), 0);
+	colors[6] = staleGreen;
+	QVERIFY(visualizer->visualize(loudFft.data(), loudFft.size(), colors));
+	QVERIFY2(warningCapture.takeWarnings().isEmpty(), "Unexpected Qt warnings for hue 240");
+	QCOMPARE(qRed(colors[0]), 0);
+	QCOMPARE(qGreen(colors[0]), 0);
+	QVERIFY(qBlue(colors[0]) > 200);
+	QVERIFY(colors[6] != staleGreen);
+	QVERIFY2(qRed(colors[6]) > 180 && qGreen(colors[6]) > 180 && qBlue(colors[6]) < 50,
+		qPrintable(QStringLiteral("Expected center LED[6] yellow complement for hue 240, got rgb(%1,%2,%3)")
+			.arg(qRed(colors[6])).arg(qGreen(colors[6])).arg(qBlue(colors[6]))));
+
+	// 2. High-hue purple (hslHue == 270 >= 180): complementary hue wraps to 90 (chartreuse)
+	visualizer->m_generator.m_red = 128;
+	visualizer->m_generator.m_green = 0;
+	visualizer->m_generator.m_blue = 255;
+	std::fill(colors.begin(), colors.end(), 0);
+	QVERIFY(visualizer->visualize(loudFft.data(), loudFft.size(), colors));
+	QVERIFY2(warningCapture.takeWarnings().isEmpty(), "Unexpected Qt warnings for hue 270");
+	QVERIFY2(qGreen(colors[6]) > 180 && qBlue(colors[6]) < 50,
+		qPrintable(QStringLiteral("Expected center LED[6] chartreuse complement for hue 270, got rgb(%1,%2,%3)")
+			.arg(qRed(colors[6])).arg(qGreen(colors[6])).arg(qBlue(colors[6]))));
+
+	// 3. Achromatic gray (hslHue == -1): preserves neutral lightness without warnings
+	visualizer->m_generator.m_red = 128;
+	visualizer->m_generator.m_green = 128;
+	visualizer->m_generator.m_blue = 128;
+	std::fill(colors.begin(), colors.end(), 0);
+	QVERIFY(visualizer->visualize(loudFft.data(), loudFft.size(), colors));
+	QVERIFY2(warningCapture.takeWarnings().isEmpty(), "Unexpected Qt warnings for achromatic gray");
+	QCOMPARE(colors[6], qRgb(120, 120, 120));
 
 	const std::vector<float> silence(kFftSize, 0.0f);
 	fadeOutOnSilence(*visualizer, silence, colors);
+	QVERIFY2(warningCapture.takeWarnings().isEmpty(), "Unexpected Qt warnings during liquid-mode fade-out");
 	for (int i = 0; i < kNumLeds; ++i) {
 		QCOMPARE(colors[i], QRgb(0));
 	}
