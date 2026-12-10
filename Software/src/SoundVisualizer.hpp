@@ -115,4 +115,6 @@ protected:
 	bool	m_isLiquidMode{ false };
 	bool	m_isRunning{ false };
 	size_t  m_frames{ 0 };
+
+	friend class SoundVisualizerTest;
 };

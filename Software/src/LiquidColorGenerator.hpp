@@ -58,11 +58,11 @@ private slots:
 	void doColorUpdate();
 
 private:
-	bool m_isEnabled;
+	bool m_isEnabled{ false };
 
 	QTimer m_timer;
-	int m_delay;
-	int m_speed;
+	int m_delay{ 0 };
+	int m_speed{ 0 };
 
 	int m_red = 0;
 	int m_green = 0;
@@ -79,4 +79,6 @@ private:
 #if (QT_VERSION >= QT_VERSION_CHECK(5, 10, 0))
 	QRandomGenerator m_rnd;
 #endif
+
+	friend class SoundVisualizerTest;
 };

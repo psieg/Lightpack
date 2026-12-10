@@ -72,8 +72,11 @@ private:
 	void Uninit();
 	void init_buffers();
 	void process_fft();
+	void consumeAudioData(const void *padata, size_t nbytes);
 	void populatePulseaudioDeviceList();
 	bool connectRecordStream(const QByteArray &sourceName, const pa_buffer_attr &bufferAttr);
+
+	friend class PulseAudioSoundManagerTest;
 
 	static void *pa_fft_thread(void *arg);
 	static void context_state_cb(pa_context *c, void *userdata);
@@ -98,13 +101,14 @@ private:
 	pa_stream *m_stream = nullptr;
 	char *m_server = nullptr; // TODO: add server selector?
 	int m_error;
-	pa_sample_spec m_ss;
+	pa_sample_spec m_ss{ PA_SAMPLE_FLOAT32LE, 44100, 1 };
 	int m_buffering = 50;
 	QList<PulseDevice> m_devices; // buffer devices for index-to-name mapping purposes
 
 	/* Buffer */
 	std::vector<float> m_pa_buf;
-	size_t m_pa_samples_read, m_buffer_samples;
+	size_t m_pa_samples_read = 0;
+	size_t m_buffer_samples = 0;
 
 	/* FFT */
 	fftwf_complex *m_output = nullptr; //special buffer with proper SIMD alignments

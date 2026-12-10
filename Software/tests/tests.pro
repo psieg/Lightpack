@@ -85,12 +85,15 @@ HEADERS += \
     ../src/SystemSession.hpp \
     ../src/TimeEvaluations.hpp \
     ../src/WindowsPowerThrottling.hpp \
+    ../src/SoundVisualizer.hpp \
+    ../src/LiquidColorGenerator.hpp \
     LightpackCommandLineParserTest.hpp \
     SettingsMigrationTest.hpp \
     LedDeviceManagerTest.hpp \
     LedDeviceSerialTest.hpp \
     PluginHardeningTest.hpp \
-    WindowsPowerThrottlingTest.hpp
+    WindowsPowerThrottlingTest.hpp \
+    SoundVisualizerTest.hpp
 
 SOURCES += \
     ../src/ApiServerSetColorTask.cpp \
@@ -111,6 +114,8 @@ SOURCES += \
     ../src/LedDeviceVirtual.cpp \
     ../src/LedDeviceManager.cpp \
     ../src/TimeEvaluations.cpp \
+    ../src/SoundVisualizer.cpp \
+    ../src/LiquidColorGenerator.cpp \
     LightpackApiTest.cpp \
     SettingsWindowMockup.cpp \
     GrabCalculationTest.cpp \
@@ -122,7 +127,8 @@ SOURCES += \
     SettingsMigrationTest.cpp \
     LedDeviceManagerTest.cpp \
     LedDeviceSerialTest.cpp \
-    WindowsPowerThrottlingTest.cpp
+    WindowsPowerThrottlingTest.cpp \
+    SoundVisualizerTest.cpp
 
 win32{
     HEADERS += \
@@ -152,6 +158,32 @@ unix:!macx {
     CONFIG    += link_pkgconfig
     PKGCONFIG += libusb-1.0
     SOURCES   += ../src/hidapi/linux/hid-libusb.c
+}
+
+unix:!macx:contains(DEFINES, PULSEAUDIO_SUPPORT) {
+    DEFINES   += SOUNDVIZ_SUPPORT
+    INCLUDEPATH += $${PULSEAUDIO_INC_DIR} \
+                   $${FFTW3_INC_DIR}
+    defined(PULSEAUDIO_LIB_DIR, var):!isEmpty(PULSEAUDIO_LIB_DIR) {
+        LIBS += -L$${PULSEAUDIO_LIB_DIR}
+    }
+    defined(FFTW3_LIB_DIR, var):!isEmpty(FFTW3_LIB_DIR) {
+        LIBS += -L$${FFTW3_LIB_DIR}
+    }
+    packagesExist(libpulse fftw3f) {
+        CONFIG    += link_pkgconfig
+        PKGCONFIG += libpulse fftw3f
+    } else {
+        LIBS += -lpulse -lfftw3f
+    }
+    HEADERS += \
+        ../src/SoundManagerBase.hpp \
+        ../src/PulseAudioSoundManager.hpp \
+        PulseAudioSoundManagerTest.hpp
+    SOURCES += \
+        ../src/SoundManagerBase.cpp \
+        ../src/PulseAudioSoundManager.cpp \
+        PulseAudioSoundManagerTest.cpp
 }
 
 macx {
