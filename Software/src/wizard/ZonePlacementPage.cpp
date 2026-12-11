@@ -32,6 +32,7 @@
 #include "GrabWidget.hpp"
 #include "LedDeviceLightpack.hpp"
 #include "MonitorIdForm.hpp"
+#include <type_traits>
 
 
 ZonePlacementPage::ZonePlacementPage(bool isInitFromSettings, TransientSettings *ts, QWidget *parent):
@@ -62,6 +63,8 @@ void ZonePlacementPage::initializePage()
 		MonitorSettings settings;
 		settings.screen = screen;
 		saveMonitorSettings(settings);
+		if (_isInitFromSettings)
+			loadStoredMonitorSettings(settings, i);
 		_screens.insert(i, settings);
 		++i;
 	}
@@ -113,6 +116,8 @@ void ZonePlacementPage::initializePage()
 	}
 	_ui->sbNumberOfLeds->setValue(monitorLedCount);
 	_ui->sbNumberOfLeds->blockSignals(false);
+	if (_isInitFromSettings) // show the values the current zones were made with
+		onMonitor_currentIndexChanged(_ui->cbMonitorSelect->currentIndex());
 	resetDeviceSettings();
 	turnLightsOff();
 	checkZoneIssues();
@@ -221,6 +226,9 @@ bool ZonePlacementPage::validatePage()
 	_transSettings->zoneSizes.clear();
 	_transSettings->zoneEnabled.clear();
 	_transSettings->ledCount = 0;
+	_transSettings->zonePlacementValues.clear();
+	for (QMap<int, MonitorSettings>::const_iterator it = _screens.constBegin(); it != _screens.constEnd(); ++it)
+		storeMonitorSettings(it.value(), it.key());
 	for (const MonitorSettings& settings : _screens) {
 		for (const GrabWidget* const grabArea : settings.grabAreas) {
 			_transSettings->zonePositions.insert(grabArea->getId(), grabArea->geometry().topLeft());
@@ -504,4 +512,44 @@ void ZonePlacementPage::saveMonitorSettings(MonitorSettings& settings)
 	settings.bottomMargin = _ui->doubleSpinBox_bottomMargin->value();
 	settings.invertOrder = _ui->cbInvertOrder->isChecked();
 	settings.skipCorners = _ui->checkBox_skipCorners->isChecked();
+}
+
+static QString zonePlacementKey(const int screenIdx, const QString& name)
+{
+	return QStringLiteral("ZonePlacement/Display%1/%2").arg(QString::number(screenIdx + 1), name);
+}
+
+void ZonePlacementPage::loadStoredMonitorSettings(MonitorSettings& settings, const int screenIdx) const
+{
+	using namespace SettingsScope;
+	auto load = [screenIdx](const QString& name, auto& field) {
+		const QVariant value = Settings::value(zonePlacementKey(screenIdx, name));
+		if (value.isValid())
+			field = value.value<std::remove_reference_t<decltype(field)>>();
+	};
+	load(QStringLiteral("TopLeds"), settings.topLeds);
+	load(QStringLiteral("SideLeds"), settings.sideLeds);
+	load(QStringLiteral("Offset"), settings.offset);
+	load(QStringLiteral("Thickness"), settings.thickness);
+	load(QStringLiteral("StandWidth"), settings.standWidth);
+	load(QStringLiteral("TopMargin"), settings.topMargin);
+	load(QStringLiteral("SideMargin"), settings.sideMargin);
+	load(QStringLiteral("BottomMargin"), settings.bottomMargin);
+	load(QStringLiteral("InvertOrder"), settings.invertOrder);
+	load(QStringLiteral("SkipCorners"), settings.skipCorners);
+}
+
+void ZonePlacementPage::storeMonitorSettings(const MonitorSettings& settings, const int screenIdx) const
+{
+	QVariantMap& values = _transSettings->zonePlacementValues;
+	values.insert(zonePlacementKey(screenIdx, QStringLiteral("TopLeds")), settings.topLeds);
+	values.insert(zonePlacementKey(screenIdx, QStringLiteral("SideLeds")), settings.sideLeds);
+	values.insert(zonePlacementKey(screenIdx, QStringLiteral("Offset")), settings.offset);
+	values.insert(zonePlacementKey(screenIdx, QStringLiteral("Thickness")), settings.thickness);
+	values.insert(zonePlacementKey(screenIdx, QStringLiteral("StandWidth")), settings.standWidth);
+	values.insert(zonePlacementKey(screenIdx, QStringLiteral("TopMargin")), settings.topMargin);
+	values.insert(zonePlacementKey(screenIdx, QStringLiteral("SideMargin")), settings.sideMargin);
+	values.insert(zonePlacementKey(screenIdx, QStringLiteral("BottomMargin")), settings.bottomMargin);
+	values.insert(zonePlacementKey(screenIdx, QStringLiteral("InvertOrder")), settings.invertOrder);
+	values.insert(zonePlacementKey(screenIdx, QStringLiteral("SkipCorners")), settings.skipCorners);
 }
