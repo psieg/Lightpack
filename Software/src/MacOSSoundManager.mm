@@ -12,6 +12,7 @@
 #include <Foundation/Foundation.h>
 #include <AVFoundation/AVFoundation.h>
 #include <CoreMedia/CoreMedia.h>
+#include <cmath>
 
 namespace {
 	template <typename T>
@@ -582,7 +583,11 @@ namespace {
 			// windows+wasapi = 0.289404094
 #endif // QT_NO_DEBUG
 			
+			const unsigned int capturedSampleRate = (desc->mSampleRate > 0.0)
+				? static_cast<unsigned int>(std::lround(desc->mSampleRate))
+				: SoundVisualizerBase::kDefaultSampleRateHz;
 			dispatch_sync(_delegateQueue, ^{
+				_delegate->setSampleRate(capturedSampleRate);
 				_delegate->updateColors();
 			});
 			_samplePosition = 0;

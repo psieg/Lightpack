@@ -44,6 +44,7 @@ Q_DECLARE_METATYPE(SoundManagerVisualizerInfo);
 class SoundVisualizerBase
 {
 public:
+	static constexpr unsigned int kDefaultSampleRateHz = 44100;
 	static const char* name() { return "NO_NAME"; };
 	static SoundVisualizerBase* create() { Q_ASSERT_X(false, "SoundVisualizerBase::create()", "not implemented"); return nullptr; };
 	static void populateNameList(QList<SoundManagerVisualizerInfo>&, int& recommended);
@@ -99,7 +100,10 @@ public:
 
 	virtual void clear(const int /*numberOfLeds*/) {};
 
-	virtual bool visualize(const float* const fftData, const size_t fftSize, QList<QRgb>& colors) = 0;
+	virtual bool visualize(const float* const fftData, const size_t fftSize, QList<QRgb>& colors, unsigned int sampleRate) = 0;
+	bool visualize(const float* const fftData, const size_t fftSize, QList<QRgb>& colors) {
+		return visualize(fftData, fftSize, colors, kDefaultSampleRateHz);
+	}
 	void interpolateColor(QRgb& outColor, const QColor& from, const QColor& to, const double value, const double maxValue) {
 		QColor rgb;
 		rgb.setRed(from.red() + (to.red() - from.red()) * (value / maxValue));

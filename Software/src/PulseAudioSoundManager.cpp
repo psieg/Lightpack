@@ -164,6 +164,7 @@ bool PulseAudioSoundManager::init() {
 	m_ss.format = PA_SAMPLE_FLOAT32LE;
 	m_ss.rate = 44100;
 	m_ss.channels = 1;
+	setSampleRate(m_ss.rate);
 
 	init_buffers();
 
@@ -296,8 +297,10 @@ bool PulseAudioSoundManager::connectRecordStream(const QByteArray &sourceName, c
 	} else {
 		for (;;) {
 			const pa_stream_state_t stream_state = pa_stream_get_state(m_stream);
-			if (stream_state == PA_STREAM_READY)
+			if (stream_state == PA_STREAM_READY) {
+				setSampleRate(m_ss.rate);
 				return true;
+			}
 			if (!PA_STREAM_IS_GOOD(stream_state)) {
 				qWarning() << Q_FUNC_INFO << "Pulseaudio stream failed to connect to device" << sourceName << "state:" << stream_state;
 				break;

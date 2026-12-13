@@ -146,6 +146,14 @@ void WindowsSoundManager::start(bool isEnabled)
 			return;
 		}
 
+		BASS_WASAPI_INFO wasapiInfo{};
+		if (BASS_WASAPI_GetInfo(&wasapiInfo) && wasapiInfo.freq > 0) {
+			DEBUG_LOW_LEVEL << Q_FUNC_INFO << "WASAPI sample rate:" << wasapiInfo.freq << "chans:" << wasapiInfo.chans;
+			setSampleRate(static_cast<unsigned int>(wasapiInfo.freq));
+		} else {
+			setSampleRate(SoundVisualizerBase::kDefaultSampleRateHz);
+		}
+
 		BASS_WASAPI_Start();
 		// setup update timer (40hz)
 		//m_timer = timeSetEvent(25, 25, (LPTIMECALLBACK)&UpdateSpectrum, 0, TIME_PERIODIC);
@@ -155,6 +163,7 @@ void WindowsSoundManager::start(bool isEnabled)
 	{
 		m_timer.stop();
 		BASS_WASAPI_Free();
+		setSampleRate(SoundVisualizerBase::kDefaultSampleRateHz);
 	}
 
 	if (m_visualizer == nullptr)

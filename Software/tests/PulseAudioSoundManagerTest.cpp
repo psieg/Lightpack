@@ -451,3 +451,15 @@ void PulseAudioSoundManagerTest::testSetVisualizerClearsStaleColors()
 		QCOMPARE(manager.m_colors[i], QRgb(0));
 	}
 }
+
+void PulseAudioSoundManagerTest::testSampleRateUpdateAndReset()
+{
+	PulseAudioSoundManager manager;
+	QCOMPARE(manager.sampleRate(), SoundVisualizerBase::kDefaultSampleRateHz);
+
+	manager.setSampleRate(192000u);
+	QCOMPARE(manager.sampleRate(), 192000u);
+
+	manager.setSampleRate(0u);
+	QCOMPARE(manager.sampleRate(), SoundVisualizerBase::kDefaultSampleRateHz);
+}

@@ -35,4 +35,8 @@ private Q_SLOTS:
 	void testTwinPeaksEvenLedCountPreservesSymmetry();
 	void testTwinPeaksDisabledMiddleLedStaysOff();
 	void testTwinPeaksLiquidModeDoesNotFailOnHighHue();
+	void testPrismatikFillsFullArrayAtHighSampleRates();
+	void testPrismatikSingleLedAndLowSampleRate();
+	void testPrismatikZeroSampleRateFallsBackToDefault();
+	void testTwinPeaksScalesSensitiveRangeBySampleRate();
 };
