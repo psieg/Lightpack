@@ -18,6 +18,17 @@ jobs:
       - name: Build
         working-directory: Software/dist_linux
         run: ./build-in-docker.sh pacman archlinux latest
+      - name: Run Tests
+        run: |
+          set -xe
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/Lightpack" \
+            --user="$(id -u):$(id -g)" \
+            -e QT_QPA_PLATFORM=offscreen \
+            -e HOME=/tmp \
+            --entrypoint /bin/sh \
+            prismatik/archlinux:latest \
+            -c 'TEST_WORKDIR=$(mktemp -d) && cd "$TEST_WORKDIR" && /Lightpack/Software/tests/bin/LightpackTests'
       - name: Check Package
         run: |
           set -xe
@@ -69,6 +80,18 @@ jobs:
       - name: Build
         working-directory: Software/dist_linux
         run: ./build-in-docker.sh dpkg ${{ matrix.os }}
+      - name: Run Tests
+        run: |
+          set -xe
+          set -- ${{ matrix.os }}
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/Lightpack" \
+            --user="$(id -u):$(id -g)" \
+            -e QT_QPA_PLATFORM=offscreen \
+            -e HOME=/tmp \
+            --entrypoint /bin/sh \
+            "prismatik/$1:$2" \
+            -c 'TEST_WORKDIR=$(mktemp -d) && cd "$TEST_WORKDIR" && /Lightpack/Software/tests/bin/LightpackTests'
       - name: Check Package
         run: |
           set -xe
@@ -158,6 +181,26 @@ jobs:
           set QTDIR=%QT_ROOT_DIR%
           call scripts\win32\generate_sln.bat
           MSBuild.exe Lightpack.sln /p:Configuration=Release
+      - name: Run Tests
+        shell: cmd
+        run: |
+          set PATH=%QT_ROOT_DIR%\bin;C:\NightLight\Release;%PATH%
+          set QT_QPA_PLATFORM=offscreen
+          set QT_PLUGIN_PATH=%QT_ROOT_DIR%\plugins
+          set TEST_EXE=%CD%\tests\bin\LightpackTests.exe
+          if not exist "%TEST_EXE%" (
+            echo LightpackTests.exe not found at %TEST_EXE%
+            exit /b 1
+          )
+          set TEST_WORKDIR=%RUNNER_TEMP%\lightpack-tests
+          if exist "%TEST_WORKDIR%" rmdir /s /q "%TEST_WORKDIR%"
+          mkdir "%TEST_WORKDIR%"
+          pushd "%TEST_WORKDIR%"
+          "%TEST_EXE%"
+          set TEST_RC=%ERRORLEVEL%
+          popd
+          rmdir /s /q "%TEST_WORKDIR%"
+          exit /b %TEST_RC%
       - name: Prepare Installer
         shell: bash
         env:
@@ -213,6 +256,17 @@ jobs:
           make -j$(sysctl -n hw.ncpu)
           sudo mdutil -a -i off || true
           macdeployqt bin/Prismatik.app -dmg
+      - name: Run Tests
+        run: |
+          set -xe
+          TEST_EXE="$PWD/tests/bin/LightpackTests"
+          TEST_WORKDIR=$(mktemp -d)
+          trap 'rm -rf "$TEST_WORKDIR"' EXIT
+          cd "$TEST_WORKDIR"
+          DYLD_FRAMEWORK_PATH="$QT_ROOT_DIR/lib" \
+          QT_PLUGIN_PATH="$QT_ROOT_DIR/plugins" \
+          QT_QPA_PLATFORM=offscreen \
+          "$TEST_EXE"
       - name: Check Package
         run: |
           set -xe
