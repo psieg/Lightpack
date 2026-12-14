@@ -83,6 +83,22 @@ float* SoundManagerBase::fft() const
 	return m_fft;
 }
 
+unsigned int SoundManagerBase::sampleRate() const
+{
+	return m_sampleRate;
+}
+
+void SoundManagerBase::setSampleRate(unsigned int sampleRate)
+{
+	const unsigned int effectiveRate = (sampleRate > 0) ? sampleRate : SoundVisualizerBase::kDefaultSampleRateHz;
+	if (m_sampleRate == effectiveRate)
+		return;
+
+	m_sampleRate = effectiveRate;
+	if (m_visualizer)
+		m_visualizer->clear(m_colors.size());
+}
+
 QString SoundManagerBase::defaultOutputDeviceName()
 {
 	return tr("Default output (loopback)");
@@ -215,7 +231,7 @@ void SoundManagerBase::updateColors()
 	DEBUG_HIGH_LEVEL << Q_FUNC_INFO;
 
 	updateFft();
-	bool colorsChanged = (m_visualizer ? m_visualizer->visualize(m_fft, fftSize(), m_colors) : false);
+	bool colorsChanged = (m_visualizer ? m_visualizer->visualize(m_fft, fftSize(), m_colors, sampleRate()) : false);
 	if (colorsChanged || !m_isSendDataOnlyIfColorsChanged) {
 		emit updateLedsColors(m_colors);
 		if (m_elapsedTimer.hasExpired(1000)) { // 1s

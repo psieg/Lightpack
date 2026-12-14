@@ -26,6 +26,7 @@
 #include <QTime>
 #include "Settings.hpp"
 #include "SoundVisualizer.hpp"
+#include <algorithm>
 #include <cmath>
 
 /*
@@ -43,7 +44,8 @@ _OBJ_NAME_ ## SoundVisualizer() = default;\
 static const char* name() { return _LABEL_; };\
 static SoundVisualizerBase* create() { return new _OBJ_NAME_ ## SoundVisualizer(); };\
 \
-bool visualize(const float* const fftData, const size_t fftSize, QList<QRgb>& colors);\
+using SoundVisualizerBase::visualize;\
+bool visualize(const float* const fftData, const size_t fftSize, QList<QRgb>& colors, unsigned int sampleRate) override;\
 _BODY_\
 };\
 struct _OBJ_NAME_ ## Register {\
@@ -87,7 +89,7 @@ private:
 	const int SpecHeight = 1000;
 );
 
-bool PrismatikSoundVisualizer::visualize(const float* const fftData, const size_t fftSize, QList<QRgb>& colors)
+bool PrismatikSoundVisualizer::visualize(const float* const fftData, const size_t fftSize, QList<QRgb>& colors, unsigned int sampleRate)
 {
 	if (!fftData || fftSize < 2 || colors.isEmpty())
 		return false;
@@ -95,20 +97,34 @@ bool PrismatikSoundVisualizer::visualize(const float* const fftData, const size_
 	while (m_peaks.size() < colors.size())
 		m_peaks << 0;
 
-	const size_t maxBin = fftSize - 1; // fftData is indexed at [1 + b0], so b0 must stay < maxBin
-	const double ledDenom = (colors.size() > 1) ? static_cast<double>(colors.size() - 1) : 1.0;
+	const unsigned int effectiveRate = (sampleRate > 0) ? sampleRate : kDefaultSampleRateHz;
+	const size_t maxBin = fftSize - 1; // valid non-DC bins are [1 .. maxBin]
+	const double binHz = static_cast<double>(effectiveRate) / (2.0 * static_cast<double>(fftSize));
+	// Preserve the original 44.1 kHz / 2048-point FFT upper bound (bin 512 = 11025 Hz),
+	// clamped to [1, maxBin] so high sample rates (96/192/384 kHz) stay in the audible
+	// band instead of mapping upper LEDs to ultrasonic silence, while low sample rates
+	// span up to Nyquist.
+	constexpr double kTargetMaxFreqHz = 11025.0;
+	const double rawMaxTargetBin = std::round(kTargetMaxFreqHz / binHz);
+	const size_t maxTargetBin = static_cast<size_t>(
+		std::clamp(rawMaxTargetBin, 1.0, static_cast<double>(maxBin)));
+	const double binSpan = static_cast<double>(maxTargetBin) + 1.0; // continuous range [1.0, maxTargetBin + 1.0)
+	const double ledCount = static_cast<double>(colors.size());
 
-	size_t b0 = 0;
 	bool changed = false;
 	for (int i = 0; i < colors.size(); i++)
 	{
+		const double lo = std::pow(binSpan, static_cast<double>(i) / ledCount);
+		const double hi = (i + 1 < colors.size())
+			? std::pow(binSpan, static_cast<double>(i + 1) / ledCount)
+			: binSpan;
+		const size_t b0 = std::clamp(static_cast<size_t>(std::floor(lo)), size_t{1}, maxTargetBin);
+		const size_t b1Raw = static_cast<size_t>(std::ceil(hi));
+		const size_t b1 = std::clamp(b1Raw > 1 ? b1Raw - 1 : size_t{1}, b0, maxTargetBin);
+
 		float peak = 0;
-		size_t b1 = static_cast<size_t>(pow(2, i * 9.0 / ledDenom)); // 9 was 10, but the last bucket rarely saw any action
-		if (b0 >= maxBin) b0 = maxBin - 1;
-		if (b1 <= b0) b1 = b0 + 1; // make sure it uses at least 1 FFT bin
-		if (b1 > maxBin) b1 = maxBin;
-		for (; b0 < b1; b0++)
-			if (peak < fftData[1 + b0]) peak = fftData[1 + b0];
+		for (size_t bin = b0; bin <= b1; ++bin)
+			if (peak < fftData[bin]) peak = fftData[bin];
 		int val = sqrt(peak) * /* 3 * */ SpecHeight - 4; // scale it (sqrt to make low values more visible)
 		if (val > SpecHeight) val = SpecHeight; // cap it
 		if (val < 0) val = 0; // cap it
@@ -152,7 +168,7 @@ private:
 	const uint8_t FadeOutSpeed = 12;
 );
 
-bool TwinPeaksSoundVisualizer::visualize(const float* const fftData, const size_t fftSize, QList<QRgb>& colors)
+bool TwinPeaksSoundVisualizer::visualize(const float* const fftData, const size_t fftSize, QList<QRgb>& colors, unsigned int sampleRate)
 {
 	if (!fftData || fftSize == 0 || colors.isEmpty())
 		return false;
@@ -160,11 +176,11 @@ bool TwinPeaksSoundVisualizer::visualize(const float* const fftData, const size_
 	bool changed = false;
 	const unsigned int halfLeds = static_cast<unsigned int>((colors.size() + 1) / 2);
 
-	// most sensitive Hz range for humans
-	// this assumes 44100Hz sample rate
-	const unsigned int binHz = std::max(1u, static_cast<unsigned int>((44100 / 2) / fftSize));
-	const unsigned int optimalHzMin = 1950 / binHz; // 2kHz
-	const unsigned int optimalHzMax = 5050 / binHz; // 5kHz
+	// most sensitive Hz range for humans (2 kHz - 5 kHz)
+	const unsigned int effectiveRate = (sampleRate > 0) ? sampleRate : kDefaultSampleRateHz;
+	const double binHz = static_cast<double>(effectiveRate) / (2.0 * static_cast<double>(fftSize));
+	const size_t optimalHzMin = static_cast<size_t>(std::floor(1950.0 / binHz)); // ~2kHz
+	const size_t optimalHzMax = static_cast<size_t>(std::floor(5050.0 / binHz)); // ~5kHz
 
 	float currentPeak = 0.0f;
 	for (size_t i = 0; i < fftSize; ++i) {

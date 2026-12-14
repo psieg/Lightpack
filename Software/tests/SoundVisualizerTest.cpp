@@ -26,6 +26,7 @@
 #include <QScopeGuard>
 #include <QTemporaryDir>
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <memory>
 #include <vector>
@@ -59,17 +60,32 @@ void restoreLedStates(const QList<bool> &prevEnabled)
 	}
 }
 
-std::unique_ptr<SoundVisualizerBase> createTwinPeaksVisualizer(bool liquidMode,
+std::unique_ptr<SoundVisualizerBase> createVisualizer(int id,
+	bool liquidMode,
 	const QColor &minColor = Qt::red,
 	const QColor &maxColor = Qt::blue)
 {
-	std::unique_ptr<SoundVisualizerBase> visualizer(SoundVisualizerBase::createWithID(1));
+	std::unique_ptr<SoundVisualizerBase> visualizer(SoundVisualizerBase::createWithID(id));
 	if (visualizer) {
 		visualizer->setMinColor(minColor);
 		visualizer->setMaxColor(maxColor);
 		visualizer->setLiquidMode(liquidMode);
 	}
 	return visualizer;
+}
+
+std::unique_ptr<SoundVisualizerBase> createTwinPeaksVisualizer(bool liquidMode,
+	const QColor &minColor = Qt::red,
+	const QColor &maxColor = Qt::blue)
+{
+	return createVisualizer(1, liquidMode, minColor, maxColor);
+}
+
+std::unique_ptr<SoundVisualizerBase> createPrismatikVisualizer(
+	const QColor &minColor = Qt::black,
+	const QColor &maxColor = Qt::white)
+{
+	return createVisualizer(0, false, minColor, maxColor);
 }
 
 void fadeOutOnSilence(SoundVisualizerBase &visualizer, const std::vector<float> &silence, QList<QRgb> &colors)
@@ -341,4 +357,168 @@ void SoundVisualizerTest::testTwinPeaksLiquidModeDoesNotFailOnHighHue()
 	for (int i = 0; i < kNumLeds; ++i) {
 		QCOMPARE(colors[i], QRgb(0));
 	}
+}
+
+void SoundVisualizerTest::testPrismatikFillsFullArrayAtHighSampleRates()
+{
+	const QList<int> ledCounts = { 60, 120 };
+	const QList<unsigned int> sampleRates = { 48000u, 96000u, 192000u, 384000u };
+
+	for (const int numLeds : ledCounts) {
+		const QList<bool> prevEnabled = enableLedsForTest(numLeds);
+		const auto restore = qScopeGuard([&prevEnabled]() { restoreLedStates(prevEnabled); });
+
+		for (const unsigned int sr : sampleRates) {
+			const double binHz = static_cast<double>(sr) / (2.0 * static_cast<double>(kFftSize));
+			const size_t maxAudibleBin = std::min(kFftSize - 1, static_cast<size_t>(std::round(11025.0 / binHz)));
+
+			auto visualizer = createPrismatikVisualizer();
+			QVERIFY(visualizer != nullptr);
+			visualizer->clear(numLeds);
+
+			// Energy across all audible bins up to ~11 kHz (and zero above) must light the entire LED array
+			std::vector<float> audibleFft(kFftSize, 0.0f);
+			for (size_t bin = 1; bin <= maxAudibleBin; ++bin) {
+				audibleFft[bin] = 1.0f;
+			}
+
+			QList<QRgb> colors(numLeds, 0);
+			QVERIFY(visualizer->visualize(audibleFft.data(), audibleFft.size(), colors, sr));
+			for (int i = 0; i < numLeds; ++i) {
+				QVERIFY2(qRed(colors[i]) > 240 && qGreen(colors[i]) > 240 && qBlue(colors[i]) > 240,
+					qPrintable(QStringLiteral("Expected LED[%1/%2] bright at %3 Hz, got rgb(%4,%5,%6)")
+						.arg(i).arg(numLeds).arg(sr)
+						.arg(qRed(colors[i])).arg(qGreen(colors[i])).arg(qBlue(colors[i]))));
+			}
+
+			// Ultrasonic-only energy (>15 kHz) must not light upper LEDs
+			auto ultrasonicVisualizer = createPrismatikVisualizer();
+			QVERIFY(ultrasonicVisualizer != nullptr);
+			ultrasonicVisualizer->clear(numLeds);
+
+			std::vector<float> ultrasonicFft(kFftSize, 0.0f);
+			const size_t ultrasonicStart = static_cast<size_t>(std::ceil(15000.0 / binHz));
+			for (size_t bin = ultrasonicStart; bin < kFftSize; ++bin) {
+				ultrasonicFft[bin] = 1.0f;
+			}
+			QList<QRgb> ultrasonicColors(numLeds, 0);
+			ultrasonicVisualizer->visualize(ultrasonicFft.data(), ultrasonicFft.size(), ultrasonicColors, sr);
+			for (int i = 0; i < numLeds; ++i) {
+				QCOMPARE(ultrasonicColors[i], qRgb(0, 0, 0));
+			}
+		}
+	}
+}
+
+void SoundVisualizerTest::testPrismatikSingleLedAndLowSampleRate()
+{
+	// Single-LED strip at 44.1 kHz must respond across the whole audible spectrum (e.g. ~1 kHz bin 46)
+	{
+		constexpr int kNumLeds = 1;
+		const QList<bool> prevEnabled = enableLedsForTest(kNumLeds);
+		const auto restore = qScopeGuard([&prevEnabled]() { restoreLedStates(prevEnabled); });
+
+		auto visualizer = createPrismatikVisualizer();
+		QVERIFY(visualizer != nullptr);
+		visualizer->clear(kNumLeds);
+
+		std::vector<float> tone1kFft(kFftSize, 0.0f);
+		tone1kFft[46] = 1.0f;
+		QList<QRgb> colors(kNumLeds, 0);
+		QVERIFY(visualizer->visualize(tone1kFft.data(), tone1kFft.size(), colors, 44100u));
+		QVERIFY(qRed(colors[0]) > 240);
+	}
+
+	// Low sample rate (16 kHz -> Nyquist 8 kHz < 11.025 kHz) clamps to max valid bin without OOB reads
+	{
+		constexpr int kNumLeds = 30;
+		const QList<bool> prevEnabled = enableLedsForTest(kNumLeds);
+		const auto restore = qScopeGuard([&prevEnabled]() { restoreLedStates(prevEnabled); });
+
+		auto visualizer = createPrismatikVisualizer();
+		QVERIFY(visualizer != nullptr);
+		visualizer->clear(kNumLeds);
+
+		std::vector<float> nyquistFft(kFftSize, 0.0f);
+		nyquistFft[kFftSize - 1] = 1.0f;
+		QList<QRgb> colors(kNumLeds, 0);
+		QVERIFY(visualizer->visualize(nyquistFft.data(), nyquistFft.size(), colors, 16000u));
+		QVERIFY(qRed(colors[kNumLeds - 1]) > 240);
+	}
+}
+
+void SoundVisualizerTest::testPrismatikZeroSampleRateFallsBackToDefault()
+{
+	constexpr int kNumLeds = 60;
+	const QList<bool> prevEnabled = enableLedsForTest(kNumLeds);
+	const auto restore = qScopeGuard([&prevEnabled]() { restoreLedStates(prevEnabled); });
+
+	auto visZero = createPrismatikVisualizer();
+	auto visDefault = createPrismatikVisualizer();
+	QVERIFY(visZero != nullptr && visDefault != nullptr);
+	visZero->clear(kNumLeds);
+	visDefault->clear(kNumLeds);
+
+	std::vector<float> fft(kFftSize, 0.0f);
+	fft[5] = 0.8f;
+	fft[50] = 0.8f;
+	fft[250] = 0.8f;
+	fft[512] = 0.8f;
+
+	QList<QRgb> colorsZero(kNumLeds, 0);
+	QList<QRgb> colorsDefault(kNumLeds, 0);
+	QVERIFY(visZero->visualize(fft.data(), fft.size(), colorsZero, 0u));
+	QVERIFY(visDefault->visualize(fft.data(), fft.size(), colorsDefault, SoundVisualizerBase::kDefaultSampleRateHz));
+	QCOMPARE(colorsZero, colorsDefault);
+}
+
+void SoundVisualizerTest::testTwinPeaksScalesSensitiveRangeBySampleRate()
+{
+	constexpr int kNumLeds = 20;
+	constexpr int kHalfLeds = kNumLeds / 2;
+	constexpr unsigned int kHighSampleRate = 192000u;
+	const QList<bool> prevEnabled = enableLedsForTest(kNumLeds);
+	const auto restore = qScopeGuard([&prevEnabled]() { restoreLedStates(prevEnabled); });
+
+	// At 192 kHz / 2048-point FFT, binHz = 93.75 Hz:
+	// - bin 10 (~938 Hz) is outside the 1950..5050 Hz boost band
+	// - bin 32 (~3000 Hz) is inside the 1950..5050 Hz boost band (6x amplified)
+	// - bin 128 (~12000 Hz) is outside the boost band (previously fell inside hardcoded 44.1 kHz bins 92..240)
+	std::vector<float> baselineFft(kFftSize, 0.0f);
+	baselineFft[10] = 100.0f;
+
+	std::vector<float> inBandFft(kFftSize, 0.0f);
+	inBandFft[32] = 10.0f;
+
+	std::vector<float> outOfBandFft(kFftSize, 0.0f);
+	outOfBandFft[128] = 10.0f;
+
+	auto visInBand = createTwinPeaksVisualizer(false, Qt::red, Qt::blue);
+	auto visOutOfBand = createTwinPeaksVisualizer(false, Qt::red, Qt::blue);
+	QVERIFY(visInBand != nullptr && visOutOfBand != nullptr);
+
+	QList<QRgb> colorsIn(kNumLeds, 0);
+	QList<QRgb> colorsOut(kNumLeds, 0);
+
+	// Seed identical m_previousPeak = 100.0f in both visualizers, then clear colors before probing
+	visInBand->visualize(baselineFft.data(), baselineFft.size(), colorsIn, kHighSampleRate);
+	visOutOfBand->visualize(baselineFft.data(), baselineFft.size(), colorsOut, kHighSampleRate);
+	std::fill(colorsIn.begin(), colorsIn.end(), 0);
+	std::fill(colorsOut.begin(), colorsOut.end(), 0);
+
+	QVERIFY(visInBand->visualize(inBandFft.data(), inBandFft.size(), colorsIn, kHighSampleRate));
+	QVERIFY(visOutOfBand->visualize(outOfBandFft.data(), outOfBandFft.size(), colorsOut, kHighSampleRate));
+
+	int litInBand = 0;
+	int litOutOfBand = 0;
+	for (int i = 0; i < kHalfLeds; ++i) {
+		if (colorsIn[i] != 0)
+			++litInBand;
+		if (colorsOut[i] != 0)
+			++litOutOfBand;
+	}
+
+	QCOMPARE(litInBand, 6);
+	QCOMPARE(litOutOfBand, 1);
+	QVERIFY(litInBand > litOutOfBand);
 }

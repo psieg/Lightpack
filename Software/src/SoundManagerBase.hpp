@@ -74,6 +74,8 @@ public:
 	void reset();
 	virtual size_t fftSize() const;
 	float* fft() const;
+	unsigned int sampleRate() const;
+	void setSampleRate(unsigned int sampleRate);
 
 public slots:
 	void initFromSettings();
@@ -109,6 +111,7 @@ protected:
 	bool	m_isSendDataOnlyIfColorsChanged{false};
 
 	float*	m_fft{nullptr};
+	unsigned int m_sampleRate{ SoundVisualizerBase::kDefaultSampleRateHz };
 
 	QElapsedTimer m_elapsedTimer;
 	size_t m_frames{ 1 };
