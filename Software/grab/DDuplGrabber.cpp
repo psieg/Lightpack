@@ -284,10 +284,9 @@ bool DDuplGrabber::ensureInitialized()
 
 	if (!ensureAdaptersCurrent()) {
 		freeScreens();
-		if (m_state != AccessDeniedDesktop && m_state != AccessDeniedDuplication) {
+		if (m_state != AccessDeniedDesktop && m_state != AccessDeniedDuplication)
 			m_state = TransientError;
-			m_lastRetryCheck = nowMs;
-		}
+		m_lastRetryCheck = nowMs;
 		return false;
 	}
 
@@ -426,13 +425,13 @@ QList< ScreenInfo > * DDuplGrabber::__screensWithWidgets(QList< ScreenInfo > * r
 {
 	result->clear();
 
-	if (m_state == Unavailable)
-		return result;
-
 	if (pollPendingThreadCommand()) {
 		*result = m_cachedScreensWithWidgets;
 		return result;
 	}
+
+	if (m_state == Unavailable)
+		return result;
 
 	if (!ensureInitialized())
 		return result;
@@ -448,15 +447,22 @@ QList< ScreenInfo > * DDuplGrabber::__screensWithWidgets(QList< ScreenInfo > * r
 				continue;
 
 			if (outputDesc.Monitor == NULL) {
-				if (!noRecursion) {
+				if (!noRecursion
+					&& m_state != TransientError
+					&& m_state != AccessDeniedDesktop
+					&& m_state != AccessDeniedDuplication)
+				{
 					qWarning() << Q_FUNC_INFO << "Found a monitor with NULL handle. Recreating adapters";
 					if (recreateAdapters())
 						return __screensWithWidgets(result, grabWidgets, true);
-					continue;
-				} else {
-					qWarning() << Q_FUNC_INFO << "Found a monitor with NULL handle (after recreation)";
-					continue;
+					freeScreens();
+					m_state = TransientError;
+					m_lastRetryCheck = GetTickCount64();
+					result->clear();
+					return result;
 				}
+				qWarning() << Q_FUNC_INFO << "Found a monitor with NULL handle";
+				continue;
 			}
 
 			if (anyWidgetOnThisMonitor(outputDesc.Monitor, grabWidgets))
@@ -486,6 +492,10 @@ QList< ScreenInfo > * DDuplGrabber::__screensWithWidgets(QList< ScreenInfo > * r
 			qWarning() << Q_FUNC_INFO << "No matching DXGI outputs found for widgets; recreating adapters";
 			if (recreateAdapters())
 				return __screensWithWidgets(result, grabWidgets, true);
+			freeScreens();
+			m_state = TransientError;
+			m_lastRetryCheck = nowMs;
+			return result;
 		}
 	}
 
