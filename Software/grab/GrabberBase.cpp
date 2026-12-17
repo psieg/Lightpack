@@ -171,6 +171,11 @@ void GrabberBase::grab()
 				_context->grabResult->append(0);
 				continue;
 			}
+			if (!grabbedScreen->imgData) {
+				DEBUG_HIGH_LEVEL << Q_FUNC_INFO << " grabbedScreen has no image data yet";
+				_context->grabResult->append(qRgb(0,0,0));
+				continue;
+			}
 			DEBUG_HIGH_LEVEL << Q_FUNC_INFO << Debug::toString(widgetRect);
 			QRect monitorRect = grabbedScreen->screenInfo.rect;
 			QRect clippedRect = monitorRect.intersected(widgetRect);
