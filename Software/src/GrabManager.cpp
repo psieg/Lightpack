@@ -150,6 +150,53 @@ GrabManager::~GrabManager()
 	delete m_grabberContext;
 }
 
+bool GrabManager::shouldGrab() const
+{
+	return m_isGrabbingStarted
+		&& !m_isGrabbingSuspendedDueToDeviceError
+		&& !m_isGrabbingPausedBySession;
+}
+
+void GrabManager::updateGrabberRunningState()
+{
+	const bool shouldRun = shouldGrab();
+
+	if (shouldRun) {
+		if (m_grabber != NULL) {
+			if (!m_timerUpdateFPS->isActive())
+				m_timerUpdateFPS->start();
+#ifdef D3D10_GRAB_SUPPORT
+			if (m_d3d10Grabber != NULL && m_d3d10Grabber->isGrabbingStarted())
+				; // D3D10Grabber owns capture while a fullscreen DX10/11 app is active
+			else if (!m_grabber->isGrabbingStarted())
+				m_grabber->startGrabbing();
+#else
+			if (!m_grabber->isGrabbingStarted())
+				m_grabber->startGrabbing();
+#endif
+		}
+	} else {
+		bool wasRunning = m_timerUpdateFPS->isActive() || m_timerFakeGrab->isActive();
+		clearColorsCurrent();
+		m_timerUpdateFPS->stop();
+		m_timerFakeGrab->stop();
+		if (m_grabber != NULL && m_grabber->isGrabbingStarted()) {
+			wasRunning = true;
+			m_grabber->stopGrabbing();
+		}
+#ifdef D3D10_GRAB_SUPPORT
+		if (m_d3d10Grabber != NULL && m_d3d10Grabber->isGrabbingStarted()) {
+			wasRunning = true;
+			m_d3d10Grabber->stopGrabbing();
+		}
+#endif
+		if (wasRunning || !m_isGrabbingStarted) {
+			if (m_grabber != NULL)
+				emit ambilightTimeOfUpdatingColors(0);
+		}
+	}
+}
+
 void GrabManager::start(bool isGrabEnabled)
 {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << isGrabEnabled;
@@ -157,38 +204,35 @@ void GrabManager::start(bool isGrabEnabled)
 	clearColorsNew();
 
 	m_isGrabbingStarted = isGrabEnabled;
-	if (!isGrabEnabled && m_isGrabbingSuspendedDueToDeviceError) {
-		m_isGrabbingSuspendedDueToDeviceError = false; // Don't restart after device recovery if the user stopped
-	}
+	m_isGrabbingSuspendedDueToDeviceError = false; // Don't restart after device recovery if the user stopped
 
-	if (m_grabber != NULL) {
-		if (isGrabEnabled) {
-			m_timerUpdateFPS->start();
-			m_grabber->startGrabbing();
-			m_isGrabbingSuspendedDueToDeviceError = false;
-		} else {
-			clearColorsCurrent();
-			m_timerUpdateFPS->stop();
-			m_timerFakeGrab->stop();
-			m_grabber->stopGrabbing();
-			emit ambilightTimeOfUpdatingColors(0);
-		}
-	}
+	updateGrabberRunningState();
+}
+
+void GrabManager::setSessionPaused(bool isPaused)
+{
+	if (m_isGrabbingPausedBySession == isPaused)
+		return;
+
+	DEBUG_LOW_LEVEL << Q_FUNC_INFO << isPaused;
+	m_isGrabbingPausedBySession = isPaused;
+	clearColorsNew();
+	updateGrabberRunningState();
 }
 
 void GrabManager::ledDeviceCallSuccess(bool isSuccess) {
 	if (!isSuccess) {
-		if (!m_isGrabbingSuspendedDueToDeviceError) {
-			if (m_isGrabbingStarted) {
-				DEBUG_LOW_LEVEL << Q_FUNC_INFO << "stopping grabbing while device is not available";
-				start(false);
-				m_isGrabbingSuspendedDueToDeviceError = true; // Stop clears the bit (for user stop), so re-set it here
-			}
+		if (!m_isGrabbingSuspendedDueToDeviceError && m_isGrabbingStarted) {
+			DEBUG_LOW_LEVEL << Q_FUNC_INFO << "stopping grabbing while device is not available";
+			m_isGrabbingSuspendedDueToDeviceError = true;
+			clearColorsNew();
+			updateGrabberRunningState();
 		}
 	} else if (m_isGrabbingSuspendedDueToDeviceError) {
 		m_isGrabbingSuspendedDueToDeviceError = false;
+		clearColorsNew();
 		DEBUG_LOW_LEVEL << Q_FUNC_INFO << "device available again, resuming grabbing";
-		start(true);
+		updateGrabberRunningState();
 	}
 }
 
@@ -215,9 +259,9 @@ void GrabManager::onGrabberTypeChanged(const Grab::GrabberType grabberType)
 
 	m_grabber = queryGrabber(grabberType);
 
-	if (isStartNeeded) {
+	if (isStartNeeded && shouldGrab()) {
 #ifdef D3D10_GRAB_SUPPORT
-		if (Settings::isDx1011GrabberEnabled())
+		if (m_d3d10Grabber != NULL && Settings::isDx1011GrabberEnabled())
 			m_d3d10Grabber->startGrabbing();
 		else
 			m_grabber->startGrabbing();
@@ -234,14 +278,15 @@ void GrabManager::onGrabberStateChangeRequested(bool isStartRequested) {
 	D3D10Grabber *grabber = static_cast<D3D10Grabber *>(sender());
 	if (grabber != m_grabber) {
 		if (isStartRequested) {
-			if (m_isGrabbingStarted && Settings::isDx1011GrabberEnabled()) {
+			if (shouldGrab() && Settings::isDx1011GrabberEnabled()) {
 				m_grabber->stopGrabbing();
 				grabber->startGrabbing();
 				grabber->setGrabInterval(Settings::getGrabSlowdown());
 			}
 		} else {
-			m_grabber->startGrabbing();
 			grabber->stopGrabbing();
+			if (shouldGrab())
+				m_grabber->startGrabbing();
 		}
 	} else {
 		qCritical() << Q_FUNC_INFO << " there is no grabber to take control by some reason";
@@ -497,7 +542,7 @@ void GrabManager::handleGrabbedColors()
 
 void GrabManager::timeoutFakeGrab()
 {
-	if (m_isSendDataOnlyIfColorsChanged == false && m_isGrabbingStarted)
+	if (m_isSendDataOnlyIfColorsChanged == false && shouldGrab())
 	{
 		emit updateLedsColors(m_colorsCurrent);
 	}

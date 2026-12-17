@@ -345,6 +345,7 @@ HEADERS += \
     Plugin.hpp \
     LightpackPluginInterface.hpp \
     SystemSession.hpp \
+    SessionStateTracker.hpp \
     wizard/ZonePlacementPage.hpp \
     wizard/Wizard.hpp \
     wizard/WizardPageUsingDevice.hpp \

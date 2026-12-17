@@ -32,6 +32,7 @@ namespace SystemSession {
 - (void) dealloc
 {
     [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:self];
+    [[NSDistributedNotificationCenter defaultCenter] removeObserver:self];
     _delegate = nil;
     [super dealloc];
 }
@@ -43,7 +44,12 @@ namespace SystemSession {
 
 - (void) registerNotification:(NSNotificationName)notifName
 {
-    [[[NSWorkspace sharedWorkspace] notificationCenter] addObserver:self selector:@selector(receivedNotification:) name:notifName object:NULL];
+    [[[NSWorkspace sharedWorkspace] notificationCenter] addObserver:self selector:@selector(receivedNotification:) name:notifName object:nil];
+}
+
+- (void) registerDistributedNotification:(NSNotificationName)notifName
+{
+    [[NSDistributedNotificationCenter defaultCenter] addObserver:self selector:@selector(receivedNotification:) name:notifName object:nil];
 }
 @end
 
@@ -62,6 +68,9 @@ namespace SystemSession
         
         void registerNotification(NSNotificationName notifName)
         { [_client registerNotification:notifName]; }
+
+        void registerDistributedNotification(NSNotificationName notifName)
+        { [_client registerDistributedNotification:notifName]; }
         
     private:
         MacOSNativeEventListener* _client;
@@ -80,6 +89,9 @@ namespace SystemSession
 
         _wrapper->registerNotification(NSWorkspaceScreensDidSleepNotification);
         _wrapper->registerNotification(NSWorkspaceScreensDidWakeNotification);
+
+        _wrapper->registerDistributedNotification(@"com.apple.screenIsLocked");
+        _wrapper->registerDistributedNotification(@"com.apple.screenIsUnlocked");
     }
 
     MacOSEventFilter::~MacOSEventFilter()
@@ -100,37 +112,39 @@ namespace SystemSession
 
         NSNotification* notif = (NSNotification*)message;
 
-        if (notif.name == NSWorkspaceDidWakeNotification)
+        if ([notif.name isEqualToString:NSWorkspaceDidWakeNotification])
         {
             DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Session: machine wakes from sleep";
             emit sessionChangeDetected(Resuming);
         }
-        else if (notif.name == NSWorkspaceWillSleepNotification)
+        else if ([notif.name isEqualToString:NSWorkspaceWillSleepNotification])
         {
             DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Session: machine goes to sleep";
             emit sessionChangeDetected(Sleeping);
         }
-        else if (notif.name == NSWorkspaceWillPowerOffNotification)
+        else if ([notif.name isEqualToString:NSWorkspaceWillPowerOffNotification])
         {
             DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Session: user has requested a logout or that the machine be powered off";
             emit sessionChangeDetected(Ending);
         }
-        else if (notif.name == NSWorkspaceSessionDidBecomeActiveNotification)
+        else if ([notif.name isEqualToString:NSWorkspaceSessionDidBecomeActiveNotification]
+            || [notif.name isEqualToString:@"com.apple.screenIsUnlocked"])
         {
-            DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Session: user session is switched in";
+            DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Session: user session is unlocked or switched in";
             emit sessionChangeDetected(Unlocking);
         }
-        else if (notif.name == NSWorkspaceSessionDidResignActiveNotification)
+        else if ([notif.name isEqualToString:NSWorkspaceSessionDidResignActiveNotification]
+            || [notif.name isEqualToString:@"com.apple.screenIsLocked"])
         {
-            DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Session: user session is switched out";
+            DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Session: user session is locked or switched out";
             emit sessionChangeDetected(Locking);
         }
-        else if (notif.name == NSWorkspaceScreensDidSleepNotification)
+        else if ([notif.name isEqualToString:NSWorkspaceScreensDidSleepNotification])
         {
             DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Session: screen goes to sleep";
             emit sessionChangeDetected(DisplayOff);
         }
-        else if (notif.name == NSWorkspaceScreensDidWakeNotification)
+        else if ([notif.name isEqualToString:NSWorkspaceScreensDidWakeNotification])
         {
             DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Session: screens wake";
             emit sessionChangeDetected(DisplayOn);

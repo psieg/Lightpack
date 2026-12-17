@@ -1,0 +1,250 @@
+/*
+ * SessionStateTrackerTest.cpp
+ *
+ *	Project: Prismatik
+ *
+ *	Prismatik is a free, open-source software: you can redistribute it and/or
+ *	modify it under the terms of the GNU General Public License as published
+ *	by the Free Software Foundation, either version 2 of the License, or
+ *	(at your option) any later version.
+ *
+ *	Prismatik and Lightpack files is distributed in the hope that it will be
+ *	useful, but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *	MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.	See the GNU
+ *	General Public License for more details.
+ *
+ *	You should have received a copy of the GNU General Public License
+ *	along with this program.	If not, see <http://www.gnu.org/licenses/>.
+ *
+ */
+
+#include "SessionStateTrackerTest.hpp"
+#include "../src/SessionStateTracker.hpp"
+
+#include <QtTest>
+
+void SessionStateTrackerTest::testWindowsLockedScreensaverKeepsGrabbing()
+{
+	SessionStateTracker tracker;
+	SessionStateTracker::Policy policy;
+	policy.keepLightsOnAfterLock = true;
+	policy.keepLightsOnAfterSuspend = false;
+	policy.keepLightsOnAfterScreenOff = false;
+	policy.pauseGrabbingOnLock = false;
+
+	// Locking keeps LEDs on and keeps grabbing active for locked Windows screensavers
+	auto r = tracker.onSessionChange(SystemSession::Status::Locking, true, policy);
+	QCOMPARE(r.ledAction, SessionStateTracker::LedAction::None);
+	QCOMPARE(r.shouldPauseGrabbing, false);
+	QVERIFY(tracker.isSessionLocked());
+
+	// Monitor power-saving sleep while locked pauses grabbing & turns LEDs off
+	r = tracker.onSessionChange(SystemSession::Status::DisplayOff, true, policy);
+	QCOMPARE(r.ledAction, SessionStateTracker::LedAction::SwitchOff);
+	QCOMPARE(r.shouldPauseGrabbing, true);
+	QVERIFY(tracker.isDisplayOff());
+
+	// Waking display while still locked resumes locked screensaver grabbing & restores LEDs
+	r = tracker.onSessionChange(SystemSession::Status::DisplayOn, true, policy);
+	QCOMPARE(r.ledAction, SessionStateTracker::LedAction::SwitchOn);
+	QCOMPARE(r.shouldPauseGrabbing, false);
+	QVERIFY(!tracker.isDisplayOff());
+	QVERIFY(tracker.isSessionLocked());
+
+	// Unlocking keeps grabbing running with no spurious SwitchOn
+	r = tracker.onSessionChange(SystemSession::Status::Unlocking, true, policy);
+	QCOMPARE(r.ledAction, SessionStateTracker::LedAction::None);
+	QCOMPARE(r.shouldPauseGrabbing, false);
+	QVERIFY(!tracker.isSessionLocked());
+}
+
+void SessionStateTrackerTest::testWindowsLockOffPausesGrabbingAndHoldsOffOnWake()
+{
+	SessionStateTracker tracker;
+	SessionStateTracker::Policy policy;
+	policy.keepLightsOnAfterLock = false;
+	policy.keepLightsOnAfterSuspend = false;
+	policy.keepLightsOnAfterScreenOff = true;
+	policy.pauseGrabbingOnLock = false;
+
+	auto r = tracker.onSessionChange(SystemSession::Status::Locking, true, policy);
+	QCOMPARE(r.ledAction, SessionStateTracker::LedAction::SwitchOff);
+	QCOMPARE(r.shouldPauseGrabbing, true);
+
+	// Going to sleep then waking while locked must keep LEDs off and grabbing paused
+	r = tracker.onSessionChange(SystemSession::Status::Sleeping, true, policy);
+	QCOMPARE(r.ledAction, SessionStateTracker::LedAction::SwitchOff);
+	QCOMPARE(r.shouldPauseGrabbing, true);
+
+	r = tracker.onSessionChange(SystemSession::Status::Resuming, true, policy);
+	QCOMPARE(r.ledAction, SessionStateTracker::LedAction::None);
+	QCOMPARE(r.shouldPauseGrabbing, true);
+	QVERIFY(tracker.isSuspending());
+	QVERIFY(tracker.isSessionLocked());
+
+	r = tracker.onSessionChange(SystemSession::Status::DisplayOn, true, policy);
+	QCOMPARE(r.ledAction, SessionStateTracker::LedAction::None);
+	QCOMPARE(r.shouldPauseGrabbing, true);
+	QVERIFY(tracker.isSessionLocked());
+
+	// Interactive unlock restores LEDs and resumes grabbing
+	r = tracker.onSessionChange(SystemSession::Status::Unlocking, true, policy);
+	QCOMPARE(r.ledAction, SessionStateTracker::LedAction::SwitchOn);
+	QCOMPARE(r.shouldPauseGrabbing, false);
+	QVERIFY(!tracker.isSessionLocked());
+	QVERIFY(!tracker.isSuspending());
+}
+
+void SessionStateTrackerTest::testMacOSLockAlwaysPausesGrabbing()
+{
+	// Case 1: keepLightsOnAfterLock == true -> LEDs stay on, but grabbing pauses on lock
+	{
+		SessionStateTracker tracker;
+		SessionStateTracker::Policy policy;
+		policy.keepLightsOnAfterLock = true;
+		policy.keepLightsOnAfterSuspend = false;
+		policy.keepLightsOnAfterScreenOff = false;
+		policy.pauseGrabbingOnLock = true;
+
+		auto r = tracker.onSessionChange(SystemSession::Status::Locking, true, policy);
+		QCOMPARE(r.ledAction, SessionStateTracker::LedAction::None);
+		QCOMPARE(r.shouldPauseGrabbing, true);
+
+		// Display wakes (e.g. Apple Watch Auto Unlock wake) while still locked -> stay paused
+		r = tracker.onSessionChange(SystemSession::Status::DisplayOff, true, policy);
+		QCOMPARE(r.ledAction, SessionStateTracker::LedAction::SwitchOff);
+		QCOMPARE(r.shouldPauseGrabbing, true);
+
+		r = tracker.onSessionChange(SystemSession::Status::DisplayOn, true, policy);
+		QCOMPARE(r.ledAction, SessionStateTracker::LedAction::SwitchOn);
+		QCOMPARE(r.shouldPauseGrabbing, true);
+
+		// Resuming from sleep while still locked -> still paused until Unlocking
+		r = tracker.onSessionChange(SystemSession::Status::Sleeping, true, policy);
+		QCOMPARE(r.shouldPauseGrabbing, true);
+		r = tracker.onSessionChange(SystemSession::Status::Resuming, true, policy);
+		QCOMPARE(r.ledAction, SessionStateTracker::LedAction::SwitchOn);
+		QCOMPARE(r.shouldPauseGrabbing, true);
+
+		r = tracker.onSessionChange(SystemSession::Status::Unlocking, true, policy);
+		QCOMPARE(r.ledAction, SessionStateTracker::LedAction::None);
+		QCOMPARE(r.shouldPauseGrabbing, false);
+	}
+
+	// Case 2: keepLightsOnAfterLock == false -> LEDs turn off and grabbing pauses on lock
+	{
+		SessionStateTracker tracker;
+		SessionStateTracker::Policy policy;
+		policy.keepLightsOnAfterLock = false;
+		policy.pauseGrabbingOnLock = true;
+
+		auto r = tracker.onSessionChange(SystemSession::Status::Locking, true, policy);
+		QCOMPARE(r.ledAction, SessionStateTracker::LedAction::SwitchOff);
+		QCOMPARE(r.shouldPauseGrabbing, true);
+
+		r = tracker.onSessionChange(SystemSession::Status::Unlocking, true, policy);
+		QCOMPARE(r.ledAction, SessionStateTracker::LedAction::SwitchOn);
+		QCOMPARE(r.shouldPauseGrabbing, false);
+	}
+}
+
+void SessionStateTrackerTest::testSleepAndUnattendedAutomaticResume()
+{
+	SessionStateTracker tracker;
+	SessionStateTracker::Policy policy;
+	policy.keepLightsOnAfterLock = true;
+	policy.keepLightsOnAfterSuspend = false;
+	policy.keepLightsOnAfterScreenOff = true;
+	policy.pauseGrabbingOnLock = false;
+
+	auto r = tracker.onSessionChange(SystemSession::Status::Sleeping, true, policy);
+	QCOMPARE(r.ledAction, SessionStateTracker::LedAction::SwitchOff);
+	QCOMPARE(r.shouldPauseGrabbing, true);
+	QVERIFY(tracker.isSuspending());
+
+	// Unattended wake must NOT turn LEDs on or resume grabbing
+	r = tracker.onSessionChange(SystemSession::Status::ResumingAutomatic, true, policy);
+	QCOMPARE(r.ledAction, SessionStateTracker::LedAction::None);
+	QCOMPARE(r.shouldPauseGrabbing, true);
+	QVERIFY(tracker.isSuspending());
+
+	// Interactive resume restores LEDs and resumes grabbing
+	r = tracker.onSessionChange(SystemSession::Status::Resuming, true, policy);
+	QCOMPARE(r.ledAction, SessionStateTracker::LedAction::SwitchOn);
+	QCOMPARE(r.shouldPauseGrabbing, false);
+	QVERIFY(!tracker.isSuspending());
+}
+
+void SessionStateTrackerTest::testDisplayOffPauseAndUnlockClearsStuckDisplay()
+{
+	SessionStateTracker tracker;
+	SessionStateTracker::Policy policy;
+	policy.keepLightsOnAfterLock = true;
+	policy.keepLightsOnAfterSuspend = true;
+	policy.keepLightsOnAfterScreenOff = false;
+	policy.pauseGrabbingOnLock = false;
+
+	auto r = tracker.onSessionChange(SystemSession::Status::DisplayOff, true, policy);
+	QCOMPARE(r.ledAction, SessionStateTracker::LedAction::SwitchOff);
+	QCOMPARE(r.shouldPauseGrabbing, true);
+
+	// DisplayDimmed should leave state unchanged
+	r = tracker.onSessionChange(SystemSession::Status::DisplayDimmed, true, policy);
+	QCOMPARE(r.ledAction, SessionStateTracker::LedAction::None);
+	QCOMPARE(r.shouldPauseGrabbing, true);
+
+	// Unlocking clears a stale DisplayOff state and restores LEDs turned off by DisplayOff
+	r = tracker.onSessionChange(SystemSession::Status::Unlocking, true, policy);
+	QCOMPARE(r.ledAction, SessionStateTracker::LedAction::SwitchOn);
+	QCOMPARE(r.shouldPauseGrabbing, false);
+	QVERIFY(!tracker.isDisplayOff());
+}
+
+void SessionStateTrackerTest::testBacklightOriginallyOffAndDuplicateLock()
+{
+	// Backlight originally off -> Unlocking must not turn LEDs on
+	{
+		SessionStateTracker tracker;
+		SessionStateTracker::Policy policy;
+		policy.keepLightsOnAfterLock = false;
+
+		auto r = tracker.onSessionChange(SystemSession::Status::Locking, false, policy);
+		QCOMPARE(r.ledAction, SessionStateTracker::LedAction::SwitchOff);
+		QCOMPARE(r.shouldPauseGrabbing, true);
+
+		r = tracker.onSessionChange(SystemSession::Status::Unlocking, false, policy);
+		QCOMPARE(r.ledAction, SessionStateTracker::LedAction::None);
+		QCOMPARE(r.shouldPauseGrabbing, false);
+	}
+
+	// Duplicate Locking events must preserve original lights-were-on state
+	{
+		SessionStateTracker tracker;
+		SessionStateTracker::Policy policy;
+		policy.keepLightsOnAfterLock = false;
+
+		auto r = tracker.onSessionChange(SystemSession::Status::Locking, true, policy);
+		QCOMPARE(r.ledAction, SessionStateTracker::LedAction::SwitchOff);
+		QVERIFY(tracker.isLightsWereOnBeforeLock());
+
+		r = tracker.onSessionChange(SystemSession::Status::Locking, true, policy);
+		QCOMPARE(r.ledAction, SessionStateTracker::LedAction::SwitchOff);
+		QVERIFY(tracker.isLightsWereOnBeforeLock());
+
+		r = tracker.onSessionChange(SystemSession::Status::Unlocking, true, policy);
+		QCOMPARE(r.ledAction, SessionStateTracker::LedAction::SwitchOn);
+		QCOMPARE(r.shouldPauseGrabbing, false);
+	}
+}
+
+void SessionStateTrackerTest::testEndingPausesGrabbingWithoutLedChange()
+{
+	SessionStateTracker tracker;
+	SessionStateTracker::Policy policy;
+	policy.keepLightsOnAfterLock = true;
+	policy.pauseGrabbingOnLock = false;
+
+	const auto r = tracker.onSessionChange(SystemSession::Status::Ending, true, policy);
+	QCOMPARE(r.ledAction, SessionStateTracker::LedAction::None);
+	QCOMPARE(r.shouldPauseGrabbing, true);
+}

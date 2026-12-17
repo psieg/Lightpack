@@ -28,6 +28,7 @@
 
 #include "SettingsWindow.hpp"
 #include "LedDeviceManager.hpp"
+#include "SessionStateTracker.hpp"
 #include "qtsingleapplication.h"
 
 #include <memory>
@@ -138,12 +139,6 @@ private:
 	typedef std::vector<QSharedPointer<QAbstractNativeEventFilter> > EventFilters;
 	EventFilters m_EventFilters;
 
-	bool m_isLightsTurnedOffBySessionChange = false;
-	bool m_isSessionLocked = false;
-	bool m_isDisplayOff = false;
-	bool m_isSuspending = false;
-	bool m_isLightsWereOnBeforeLock = false;
-	bool m_isLightsWereOnBeforeDisplaySleep = false;
-	bool m_isLightsWereOnBeforeSuspend = false;
+	SessionStateTracker m_sessionState;
 	bool m_isPreparingForShutdown = false;
 };
