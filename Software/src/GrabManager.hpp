@@ -110,7 +110,7 @@ private:
 	void clearColorsCurrent();
 	void initLedWidgets(int numberOfLeds);
 	bool shouldGrab() const;
-	void updateGrabberRunningState();
+	bool updateGrabberRunningState();
 
 private:
 	QList<GrabberBase*> m_grabbers;

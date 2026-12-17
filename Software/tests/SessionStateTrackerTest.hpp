@@ -35,7 +35,11 @@ private Q_SLOTS:
 	void testMacOSLockAlwaysPausesGrabbing();
 	void testSleepAndUnattendedAutomaticResume();
 	void testDisplayOffPauseAndUnlockClearsStuckDisplay();
-	void testBacklightOriginallyOffAndDuplicateLock();
+	void testDisplayOffThenLockThenDisplayOnThenUnlock();
+	void testSleepThenDisplayOffHoldsLightsUntilDisplayOn();
+	void testBacklightOriginallyOffDoesNotPoisonNextCycle();
+	void testBacklightTurnedOffWhileLockedDoesNotTurnOnAfterUnlock();
+	void testDuplicateLockPreservesRestoreIntent();
 	void testEndingPausesGrabbingWithoutLedChange();
 };
 

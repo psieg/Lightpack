@@ -157,7 +157,7 @@ bool GrabManager::shouldGrab() const
 		&& !m_isGrabbingPausedBySession;
 }
 
-void GrabManager::updateGrabberRunningState()
+bool GrabManager::updateGrabberRunningState()
 {
 	const bool shouldRun = shouldGrab();
 
@@ -175,26 +175,28 @@ void GrabManager::updateGrabberRunningState()
 				m_grabber->startGrabbing();
 #endif
 		}
-	} else {
-		bool wasRunning = m_timerUpdateFPS->isActive() || m_timerFakeGrab->isActive();
-		clearColorsCurrent();
-		m_timerUpdateFPS->stop();
-		m_timerFakeGrab->stop();
-		if (m_grabber != NULL && m_grabber->isGrabbingStarted()) {
-			wasRunning = true;
-			m_grabber->stopGrabbing();
-		}
-#ifdef D3D10_GRAB_SUPPORT
-		if (m_d3d10Grabber != NULL && m_d3d10Grabber->isGrabbingStarted()) {
-			wasRunning = true;
-			m_d3d10Grabber->stopGrabbing();
-		}
-#endif
-		if (wasRunning || !m_isGrabbingStarted) {
-			if (m_grabber != NULL)
-				emit ambilightTimeOfUpdatingColors(0);
-		}
+		return false;
 	}
+
+	bool wasRunning = m_timerUpdateFPS->isActive() || m_timerFakeGrab->isActive();
+	clearColorsCurrent();
+	m_timerUpdateFPS->stop();
+	m_timerFakeGrab->stop();
+	m_grabCountThisInterval = 0;
+	m_grabCountLastInterval = 0;
+	if (m_grabber != NULL && m_grabber->isGrabbingStarted()) {
+		wasRunning = true;
+		m_grabber->stopGrabbing();
+	}
+#ifdef D3D10_GRAB_SUPPORT
+	if (m_d3d10Grabber != NULL && m_d3d10Grabber->isGrabbingStarted()) {
+		wasRunning = true;
+		m_d3d10Grabber->stopGrabbing();
+	}
+#endif
+	if (wasRunning && m_grabber != NULL)
+		emit ambilightTimeOfUpdatingColors(0);
+	return wasRunning;
 }
 
 void GrabManager::start(bool isGrabEnabled)
@@ -206,7 +208,9 @@ void GrabManager::start(bool isGrabEnabled)
 	m_isGrabbingStarted = isGrabEnabled;
 	m_isGrabbingSuspendedDueToDeviceError = false; // Don't restart after device recovery if the user stopped
 
-	updateGrabberRunningState();
+	const bool stoppedRunning = updateGrabberRunningState();
+	if (!isGrabEnabled && !stoppedRunning && m_grabber != NULL)
+		emit ambilightTimeOfUpdatingColors(0);
 }
 
 void GrabManager::setSessionPaused(bool isPaused)
@@ -451,6 +455,9 @@ void GrabManager::setWhiteLedWidgets(bool state)
 void GrabManager::handleGrabbedColors()
 {
 	DEBUG_HIGH_LEVEL << Q_FUNC_INFO;
+
+	if (!shouldGrab())
+		return;
 
 	if (m_grabber == NULL)
 	{
@@ -777,7 +784,7 @@ GrabberBase *GrabManager::queryGrabber(Grab::GrabberType grabberType)
 }
 
 void GrabManager::onFrameGrabAttempted(GrabResult grabResult) {
-	if (grabResult == GrabResultOk) {
+	if (grabResult == GrabResultOk && shouldGrab()) {
 		handleGrabbedColors();
 	}
 }

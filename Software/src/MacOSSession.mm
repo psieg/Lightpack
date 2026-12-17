@@ -29,17 +29,23 @@ namespace SystemSession {
     return self;
 }
 
-- (void) dealloc
+- (void) invalidate
 {
     [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:self];
     [[NSDistributedNotificationCenter defaultCenter] removeObserver:self];
-    _delegate = nil;
+    _delegate = nullptr;
+}
+
+- (void) dealloc
+{
+    [self invalidate];
     [super dealloc];
 }
 
 - (void) receivedNotification:(NSNotification*)notif
 {
-    _delegate->nativeEventFilter(QByteArray(SystemSession::NSNotificationEventType), notif, NULL);
+    if (_delegate)
+        _delegate->nativeEventFilter(QByteArray(SystemSession::NSNotificationEventType), notif, NULL);
 }
 
 - (void) registerNotification:(NSNotificationName)notifName
@@ -49,7 +55,11 @@ namespace SystemSession {
 
 - (void) registerDistributedNotification:(NSNotificationName)notifName
 {
-    [[NSDistributedNotificationCenter defaultCenter] addObserver:self selector:@selector(receivedNotification:) name:notifName object:nil];
+    [[NSDistributedNotificationCenter defaultCenter] addObserver:self
+                                                        selector:@selector(receivedNotification:)
+                                                            name:notifName
+                                                          object:nil
+                                              suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
 }
 @end
 
@@ -64,7 +74,10 @@ namespace SystemSession
         {}
 
         ~NativeWrapper()
-        { [_client release]; }
+        {
+            [_client invalidate];
+            [_client release];
+        }
         
         void registerNotification(NSNotificationName notifName)
         { [_client registerNotification:notifName]; }

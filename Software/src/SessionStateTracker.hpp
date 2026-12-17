@@ -54,73 +54,51 @@ public:
 
 	bool shouldPauseGrabbing(const Policy& policy) const
 	{
-		return m_isSuspending
+		return m_isEnding
+			|| m_isSuspending
 			|| m_isDisplayOff
 			|| (m_isSessionLocked && (policy.pauseGrabbingOnLock || !policy.keepLightsOnAfterLock));
+	}
+
+	bool shouldHoldLightsOff(const Policy& policy) const
+	{
+		return (m_isSessionLocked && !policy.keepLightsOnAfterLock)
+			|| (m_isSuspending && !policy.keepLightsOnAfterSuspend)
+			|| (m_isDisplayOff && !policy.keepLightsOnAfterScreenOff);
 	}
 
 	TransitionResult onSessionChange(SystemSession::Status change, bool isBacklightOn, const Policy& policy)
 	{
 		TransitionResult result;
+		bool eventRequestsOff = false;
 
 		switch (change)
 		{
 		case SystemSession::Status::Ending:
+			m_isEnding = true;
 			result.shouldPauseGrabbing = true;
 			return result;
 
 		case SystemSession::Status::Locking:
-			if (!m_isSessionLocked)
-				m_isLightsWereOnBeforeLock = isBacklightOn && !m_isLightsTurnedOffBySessionChange;
-
-			if (!policy.keepLightsOnAfterLock)
-			{
-				result.ledAction = LedAction::SwitchOff;
-				m_isLightsTurnedOffBySessionChange = true;
-			}
 			m_isSessionLocked = true;
+			eventRequestsOff = !policy.keepLightsOnAfterLock;
 			break;
 
 		case SystemSession::Status::Unlocking:
-			if ((m_isSessionLocked && !policy.keepLightsOnAfterLock && m_isLightsWereOnBeforeLock)
-				|| (m_isSuspending && !policy.keepLightsOnAfterSuspend && m_isLightsWereOnBeforeSuspend)
-				|| (m_isDisplayOff && !policy.keepLightsOnAfterScreenOff && m_isLightsWereOnBeforeDisplaySleep))
-			{
-				result.ledAction = LedAction::SwitchOn;
-				m_isLightsTurnedOffBySessionChange = false;
-			}
 			m_isSessionLocked = false;
 			m_isSuspending = false;
 			m_isDisplayOff = false;
 			break;
 
 		case SystemSession::Status::Sleeping:
-			if (!m_isSuspending)
-				m_isLightsWereOnBeforeSuspend = isBacklightOn && !m_isLightsTurnedOffBySessionChange;
-
-			if (!policy.keepLightsOnAfterSuspend)
-			{
-				result.ledAction = LedAction::SwitchOff;
-				m_isLightsTurnedOffBySessionChange = true;
-			}
 			m_isSuspending = true;
+			eventRequestsOff = !policy.keepLightsOnAfterSuspend;
 			break;
 
 		case SystemSession::Status::Resuming:
-		{
-			const bool keepOffWhileLocked = m_isSessionLocked && !policy.keepLightsOnAfterLock;
-			if (!keepOffWhileLocked
-				&& m_isSuspending
-				&& !policy.keepLightsOnAfterSuspend
-				&& m_isLightsWereOnBeforeSuspend)
-			{
-				result.ledAction = LedAction::SwitchOn;
-				m_isLightsTurnedOffBySessionChange = false;
-			}
-			if (!keepOffWhileLocked)
+			if (!(m_isSessionLocked && !policy.keepLightsOnAfterLock))
 				m_isSuspending = false;
 			break;
-		}
 
 		case SystemSession::Status::ResumingAutomatic:
 			// Unattended wake (e.g. wake timer / Modern Standby): keep LEDs off
@@ -128,35 +106,39 @@ public:
 			break;
 
 		case SystemSession::Status::DisplayOff:
-			if (!m_isDisplayOff)
-				m_isLightsWereOnBeforeDisplaySleep = isBacklightOn && !m_isLightsTurnedOffBySessionChange;
-
-			if (!policy.keepLightsOnAfterScreenOff)
-			{
-				result.ledAction = LedAction::SwitchOff;
-				m_isLightsTurnedOffBySessionChange = true;
-			}
 			m_isDisplayOff = true;
+			eventRequestsOff = !policy.keepLightsOnAfterScreenOff;
 			break;
 
 		case SystemSession::Status::DisplayOn:
-		{
-			const bool keepOffWhileLocked = m_isSessionLocked && !policy.keepLightsOnAfterLock;
-			if (!keepOffWhileLocked
-				&& ((m_isDisplayOff && !policy.keepLightsOnAfterScreenOff && m_isLightsWereOnBeforeDisplaySleep)
-					|| (m_isSuspending && !policy.keepLightsOnAfterSuspend && m_isLightsWereOnBeforeSuspend)))
-			{
-				result.ledAction = LedAction::SwitchOn;
-				m_isLightsTurnedOffBySessionChange = false;
-			}
 			m_isDisplayOff = false;
-			if (!keepOffWhileLocked)
+			if (!(m_isSessionLocked && !policy.keepLightsOnAfterLock))
 				m_isSuspending = false;
 			break;
-		}
 
 		case SystemSession::Status::DisplayDimmed:
 			break;
+		}
+
+		if (shouldHoldLightsOff(policy))
+		{
+			if (!m_isLightsTurnedOffBySessionChange)
+			{
+				m_shouldRestoreLightsWhenSessionResumes = isBacklightOn;
+				m_isLightsTurnedOffBySessionChange = true;
+				result.ledAction = LedAction::SwitchOff;
+			}
+			else if (eventRequestsOff)
+			{
+				result.ledAction = LedAction::SwitchOff;
+			}
+		}
+		else if (m_isLightsTurnedOffBySessionChange)
+		{
+			m_isLightsTurnedOffBySessionChange = false;
+			if (isBacklightOn && m_shouldRestoreLightsWhenSessionResumes)
+				result.ledAction = LedAction::SwitchOn;
+			m_shouldRestoreLightsWhenSessionResumes = false;
 		}
 
 		result.shouldPauseGrabbing = shouldPauseGrabbing(policy);
@@ -167,16 +149,13 @@ public:
 	bool isSuspending() const { return m_isSuspending; }
 	bool isDisplayOff() const { return m_isDisplayOff; }
 	bool isLightsTurnedOffBySessionChange() const { return m_isLightsTurnedOffBySessionChange; }
-	bool isLightsWereOnBeforeLock() const { return m_isLightsWereOnBeforeLock; }
-	bool isLightsWereOnBeforeDisplaySleep() const { return m_isLightsWereOnBeforeDisplaySleep; }
-	bool isLightsWereOnBeforeSuspend() const { return m_isLightsWereOnBeforeSuspend; }
+	bool shouldRestoreLightsWhenSessionResumes() const { return m_shouldRestoreLightsWhenSessionResumes; }
 
 private:
+	bool m_isEnding = false;
 	bool m_isLightsTurnedOffBySessionChange = false;
+	bool m_shouldRestoreLightsWhenSessionResumes = false;
 	bool m_isSessionLocked = false;
 	bool m_isDisplayOff = false;
 	bool m_isSuspending = false;
-	bool m_isLightsWereOnBeforeLock = false;
-	bool m_isLightsWereOnBeforeDisplaySleep = false;
-	bool m_isLightsWereOnBeforeSuspend = false;
 };
