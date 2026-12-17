@@ -83,6 +83,7 @@ HEADERS += \
     include/ColorProvider.hpp \
     include/GrabberContext.hpp \
     include/BlueLightReduction.hpp \
+    include/HdrToneMapping.hpp \
     $${GRABBERS_HEADERS}
 
 SOURCES += \
@@ -90,6 +91,7 @@ SOURCES += \
     GrabberBase.cpp \
     include/ColorProvider.cpp \
     BlueLightReduction.cpp \
+    HdrToneMapping.cpp \
     $${GRABBERS_SOURCES}
 
 win32 {

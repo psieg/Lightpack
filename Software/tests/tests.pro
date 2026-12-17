@@ -64,6 +64,7 @@ HEADERS += \
     ../src/LightpackCommandLineParser.hpp \
     ../src/WizardWaitHelper.hpp \
     ../grab/include/calculations.hpp \
+    ../grab/include/HdrToneMapping.hpp \
     ../math/include/PrismatikMath.hpp \
     SettingsWindowMockup.hpp \
     GrabCalculationTest.hpp \
@@ -93,7 +94,8 @@ HEADERS += \
     LedDeviceSerialTest.hpp \
     PluginHardeningTest.hpp \
     WindowsPowerThrottlingTest.hpp \
-    SoundVisualizerTest.hpp
+    SoundVisualizerTest.hpp \
+    HdrToneMappingTest.hpp
 
 SOURCES += \
     ../src/ApiServerSetColorTask.cpp \
@@ -128,7 +130,8 @@ SOURCES += \
     LedDeviceManagerTest.cpp \
     LedDeviceSerialTest.cpp \
     WindowsPowerThrottlingTest.cpp \
-    SoundVisualizerTest.cpp
+    SoundVisualizerTest.cpp \
+    HdrToneMappingTest.cpp
 
 win32{
     HEADERS += \

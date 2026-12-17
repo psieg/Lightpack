@@ -16,6 +16,7 @@
 #include "PluginHardeningTest.hpp"
 #include "WindowsPowerThrottlingTest.hpp"
 #include "SoundVisualizerTest.hpp"
+#include "HdrToneMappingTest.hpp"
 #include "debug.h"
 
 #include <iostream>
@@ -50,6 +51,7 @@ int main(int argc, char *argv[])
 	tests.append(new PluginHardeningTest());
 	tests.append(new WindowsPowerThrottlingTest());
 	tests.append(new SoundVisualizerTest());
+	tests.append(new HdrToneMappingTest());
 #if !defined(Q_OS_WIN) && !defined(Q_OS_MACOS) && defined(PULSEAUDIO_SUPPORT)
 	tests.append(new PulseAudioSoundManagerTest());
 #endif
