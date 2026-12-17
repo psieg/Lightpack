@@ -8,8 +8,8 @@
  *	by the Free Software Foundation, either version 2 of the License, or
  *	(at your option) any later version.
  *
- *	Prismatik and Lightpack files is distributed in the hope that it will be
- *	useful, but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *	Prismatik and Lightpack files is distributed in the hope that it will be useful,
+ *	but WITHOUT ANY WARRANTY; without even the implied warranty of
  *	MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.	See the GNU
  *	General Public License for more details.
  *
@@ -52,6 +52,37 @@ void DDuplRecoveryTest::testRetryBackoffPolicies()
 
 	// Guard against clock/counter ordering anomaly
 	QCOMPARE(DDuplRecovery::shouldRetryAllocation(TransientError, 500, 1000), false);
+}
+
+void DDuplRecoveryTest::testAdapterRefreshAndAllocatedInvalidation()
+{
+	// Refreshing adapters while Allocated must drop to LostAccess so _reallocate() rebuilds DXGI/D3D11
+	QCOMPARE(DDuplRecovery::stateAfterAdapterRefresh(Allocated), LostAccess);
+	QCOMPARE(DDuplRecovery::stateAfterAdapterRefresh(Ready), Ready);
+	QCOMPARE(DDuplRecovery::stateAfterAdapterRefresh(LostAccess), LostAccess);
+	QCOMPARE(DDuplRecovery::stateAfterAdapterRefresh(TransientError), TransientError);
+	QCOMPARE(DDuplRecovery::stateAfterAdapterRefresh(AccessDeniedDesktop), AccessDeniedDesktop);
+	QCOMPARE(DDuplRecovery::stateAfterAdapterRefresh(Unavailable), Unavailable);
+
+	// Unavailable never refreshes
+	QCOMPARE(DDuplRecovery::shouldRefreshAdapters(Unavailable, true, false, true, 100000, 0), false);
+
+	// Allocated refreshes immediately when dirty, factory stale, or adapters empty
+	QCOMPARE(DDuplRecovery::shouldRefreshAdapters(Allocated, false, true, false, 1000, 0), false);
+	QCOMPARE(DDuplRecovery::shouldRefreshAdapters(Allocated, true, true, false, 1000, 0), true);
+	QCOMPARE(DDuplRecovery::shouldRefreshAdapters(Allocated, false, false, false, 1000, 0), true);
+	QCOMPARE(DDuplRecovery::shouldRefreshAdapters(Allocated, false, true, true, 1000, 0), true);
+
+	// Backoff states must NOT thrash adapter refresh every 16ms frame while within backoff
+	QCOMPARE(DDuplRecovery::shouldRefreshAdapters(TransientError, true, false, true, 5999, 1000), false);
+	QCOMPARE(DDuplRecovery::shouldRefreshAdapters(TransientError, true, false, true, 6000, 1000), true);
+	QCOMPARE(DDuplRecovery::shouldRefreshAdapters(AccessDeniedDesktop, true, false, true, 1999, 1000), false);
+	QCOMPARE(DDuplRecovery::shouldRefreshAdapters(AccessDeniedDesktop, true, false, true, 2000, 1000), true);
+	QCOMPARE(DDuplRecovery::shouldRefreshAdapters(AccessDeniedDuplication, true, false, true, 5999, 1000), false);
+	QCOMPARE(DDuplRecovery::shouldRefreshAdapters(AccessDeniedDuplication, true, false, true, 6000, 1000), true);
+
+	// Wake/display-change clears state to LostAccess, which refreshes immediately
+	QCOMPARE(DDuplRecovery::shouldRefreshAdapters(LostAccess, true, true, false, 1016, 1000), true);
 }
 
 void DDuplRecoveryTest::testPermanentVsTransientDuplicateOutputErrors()
@@ -110,4 +141,39 @@ void DDuplRecoveryTest::testBlackBufferLayoutMatchesArgbPitch()
 	QCOMPARE(tiny.height, 1);
 	QCOMPARE(tiny.bytesPerRow, static_cast<std::size_t>(4));
 	QCOMPARE(tiny.totalBytes, static_cast<std::size_t>(4));
+}
+
+void DDuplRecoveryTest::testBlackBufferLayoutEdgeCasesAndRotation()
+{
+	// Non-multiple-of-8 resolution: 1366 >> 3 = 170, 768 >> 3 = 96
+	const auto laptop = DDuplRecovery::calculateBlackBufferLayout(1366, 768, 3);
+	QCOMPARE(laptop.width, 170);
+	QCOMPARE(laptop.height, 96);
+	QCOMPARE(laptop.bytesPerRow, static_cast<std::size_t>(680));
+	QCOMPARE(laptop.totalBytes, static_cast<std::size_t>(96 * 680));
+
+	// Zero/negative dimensions clamp cleanly to 1x1x4
+	const auto invalid = DDuplRecovery::calculateBlackBufferLayout(0, -100, 3);
+	QCOMPARE(invalid.width, 1);
+	QCOMPARE(invalid.height, 1);
+	QCOMPARE(invalid.bytesPerRow, static_cast<std::size_t>(4));
+	QCOMPARE(invalid.totalBytes, static_cast<std::size_t>(4));
+
+	// Oversized mip shift does not invoke undefined shift behavior
+	const auto highShift = DDuplRecovery::calculateBlackBufferLayout(1920, 1080, 31);
+	QCOMPARE(highShift.width, 1);
+	QCOMPARE(highShift.height, 1);
+	QCOMPARE(highShift.bytesPerRow, static_cast<std::size_t>(4));
+	QCOMPARE(highShift.totalBytes, static_cast<std::size_t>(4));
+
+	// Odd rotation (90 / 270 deg) swaps buffer dimensions
+	const auto portrait = DDuplRecovery::calculateBlackBufferLayout(1920, 1080, 3, 1);
+	QCOMPARE(portrait.width, 135);
+	QCOMPARE(portrait.height, 240);
+	QCOMPARE(portrait.bytesPerRow, static_cast<std::size_t>(540));
+	QCOMPARE(portrait.totalBytes, static_cast<std::size_t>(240 * 540));
+
+	const auto inverted = DDuplRecovery::calculateBlackBufferLayout(1920, 1080, 3, 2);
+	QCOMPARE(inverted.width, 240);
+	QCOMPARE(inverted.height, 135);
 }

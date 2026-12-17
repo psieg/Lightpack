@@ -69,6 +69,33 @@ inline bool shouldRetryAllocation(DDuplGrabberState state, std::uint64_t nowMs, 
 	return false;
 }
 
+inline DDuplGrabberState stateAfterAdapterRefresh(DDuplGrabberState current)
+{
+	// Recreating the DXGI factory/adapters invalidates active device/duplication objects.
+	return current == Allocated ? LostAccess : current;
+}
+
+inline bool shouldRefreshAdapters(
+	DDuplGrabberState state,
+	bool adaptersDirty,
+	bool factoryCurrent,
+	bool adaptersEmpty,
+	std::uint64_t nowMs,
+	std::uint64_t lastFailureMs)
+{
+	if (state == Unavailable)
+		return false;
+
+	const bool needsRefresh = adaptersDirty || !factoryCurrent || adaptersEmpty;
+	if (!needsRefresh)
+		return false;
+
+	if (state == TransientError || state == AccessDeniedDesktop || state == AccessDeniedDuplication)
+		return shouldRetryAllocation(state, nowMs, lastFailureMs);
+
+	return true;
+}
+
 inline bool isPermanentDuplicateOutputError(std::int32_t hr)
 {
 	// E_NOTIMPL indicates Desktop Duplication is fundamentally unsupported
@@ -99,11 +126,17 @@ struct BlackBufferLayout
 	std::size_t totalBytes = 4;
 };
 
-inline BlackBufferLayout calculateBlackBufferLayout(int screenWidth, int screenHeight, std::uint8_t downscaleMipLevel)
+inline BlackBufferLayout calculateBlackBufferLayout(
+	int screenWidth,
+	int screenHeight,
+	std::uint8_t downscaleMipLevel,
+	std::uint8_t rotation = 0)
 {
 	BlackBufferLayout layout;
-	const int safeWidth = (std::max)(1, screenWidth);
-	const int safeHeight = (std::max)(1, screenHeight);
+	const int orientedWidth = (rotation % 2 == 1) ? screenHeight : screenWidth;
+	const int orientedHeight = (rotation % 2 == 1) ? screenWidth : screenHeight;
+	const int safeWidth = (std::max)(1, orientedWidth);
+	const int safeHeight = (std::max)(1, orientedHeight);
 	const std::uint8_t clampedShift = downscaleMipLevel < 30 ? downscaleMipLevel : 30;
 	layout.width = (std::max)(1, safeWidth >> clampedShift);
 	layout.height = (std::max)(1, safeHeight >> clampedShift);

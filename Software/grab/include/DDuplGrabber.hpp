@@ -37,6 +37,7 @@
 #endif
 
 #include <windows.h>
+#include <atomic>
 
 // Forward declarations of DXGI interfaces to avoid including dxgi here
 #include <comdef.h>
@@ -84,6 +85,7 @@ protected:
 	bool ensureInitialized();
 	bool ensureAdaptersCurrent();
 	bool recreateAdapters();
+	bool pollPendingThreadCommand();
 	void freeScreens();
 	GrabResult returnBlackBuffer();
 	bool runThreadCommand(DWORD timeout);
@@ -91,11 +93,14 @@ protected:
 private:
 	IDXGIFactory1Ptr m_factory;
 	QList<IDXGIAdapter1Ptr> m_adapters;
+	QList<ScreenInfo> m_cachedScreensWithWidgets;
 	DDuplGrabberState m_state;
 	ULONGLONG m_lastRetryCheck;
+	ULONGLONG m_lastEmptyOutputCheck;
 	bool m_adaptersDirty;
 	bool m_dllsInitialized;
 	bool m_threadCommandPending;
+	std::atomic<bool> m_pendingDisplayReset;
 
 	FARPROC m_createDXGIFactory1Func;
 	FARPROC m_D3D11CreateDeviceFunc;

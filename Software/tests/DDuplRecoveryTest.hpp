@@ -8,8 +8,8 @@
  *	by the Free Software Foundation, either version 2 of the License, or
  *	(at your option) any later version.
  *
- *	Prismatik and Lightpack files is distributed in the hope that it will be
- *	useful, but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *	Prismatik and Lightpack files is distributed in the hope that it will be useful,
+ *	but WITHOUT ANY WARRANTY; without even the implied warranty of
  *	MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.	See the GNU
  *	General Public License for more details.
  *
@@ -31,9 +31,11 @@ public:
 
 private Q_SLOTS:
 	void testRetryBackoffPolicies();
+	void testAdapterRefreshAndAllocatedInvalidation();
 	void testPermanentVsTransientDuplicateOutputErrors();
 	void testSessionResetTriggers();
 	void testBlackBufferLayoutMatchesArgbPitch();
+	void testBlackBufferLayoutEdgeCasesAndRotation();
 };
 
 #endif // DDUPLRECOVERYTEST_HPP
