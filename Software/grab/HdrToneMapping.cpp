@@ -26,6 +26,9 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <limits>
+
+static_assert(std::numeric_limits<float>::is_iec559, "IEEE-754 float required for binary16 conversion");
 
 namespace Grab
 {
@@ -122,24 +125,26 @@ inline void mapScaledLinearRgbToSrgb8(
 	float lr,
 	float lg,
 	float lb,
+	float safeWhite,
 	float invWhite,
 	const std::array<std::uint8_t, kSrgbLutMaxIndex + 1> &srgbTable,
 	std::uint8_t &outR,
 	std::uint8_t &outG,
 	std::uint8_t &outB)
 {
-	lr *= invWhite;
-	lg *= invWhite;
-	lb *= invWhite;
-
-	// Hue-preserving peak normalization: keep SDR signals in [0, 1] exact and
-	// compress >1.0 HDR highlights proportionally so bright saturated areas retain hue.
-	const float peak = (std::max)(lr, (std::max)(lg, lb));
-	if (peak > 1.0f) {
-		const float invPeak = 1.0f / peak;
-		lr *= invPeak;
-		lg *= invPeak;
-		lb *= invPeak;
+	// Hue-preserving peak normalization: keep SDR signals in [0, safeWhite] exact and
+	// compress >safeWhite HDR highlights proportionally before white scaling so large finite
+	// floats (up to FLT_MAX) never overflow to +Inf.
+	const float rawPeak = (std::max)(lr, (std::max)(lg, lb));
+	if (rawPeak > safeWhite) {
+		const float invRawPeak = 1.0f / rawPeak;
+		lr *= invRawPeak;
+		lg *= invRawPeak;
+		lb *= invRawPeak;
+	} else {
+		lr *= invWhite;
+		lg *= invWhite;
+		lb *= invWhite;
 	}
 
 	outR = linearToSrgb8WithLut(srgbTable, lr);
@@ -175,11 +180,13 @@ void toneMapLinearScRgbToSrgb8(
 	std::uint8_t &outG,
 	std::uint8_t &outB)
 {
-	const float invWhite = 1.0f / normalizeWhiteScale(sdrWhiteScale);
+	const float safeWhite = normalizeWhiteScale(sdrWhiteScale);
+	const float invWhite = 1.0f / safeWhite;
 	mapScaledLinearRgbToSrgb8(
 		sanitizeNonNegativeLinear(r),
 		sanitizeNonNegativeLinear(g),
 		sanitizeNonNegativeLinear(b),
+		safeWhite,
 		invWhite,
 		srgbLut(),
 		outR,
@@ -209,7 +216,8 @@ bool convertRgba16fToArgb(
 
 	const auto &hLut = halfLut();
 	const auto &sLut = srgbLut();
-	const float invWhite = 1.0f / normalizeWhiteScale(sdrWhiteScale);
+	const float safeWhite = normalizeWhiteScale(sdrWhiteScale);
+	const float invWhite = 1.0f / safeWhite;
 
 	for (std::uint32_t y = 0; y < height; ++y) {
 		const unsigned char *srcPixel = srcData + static_cast<std::size_t>(y) * srcBytesPerRow;
@@ -230,6 +238,7 @@ bool convertRgba16fToArgb(
 				hLut[hR],
 				hLut[hG],
 				hLut[hB],
+				safeWhite,
 				invWhite,
 				sLut,
 				outR,

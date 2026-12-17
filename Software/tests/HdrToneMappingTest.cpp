@@ -8,8 +8,8 @@
  *	by the Free Software Foundation, either version 2 of the License, or
  *	(at your option) any later version.
  *
- *	Prismatik and Lightpack files is distributed in the hope that it will be useful,
- *	but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *	Prismatik and Lightpack files is distributed in the hope that it will be
+ *	useful, but WITHOUT ANY WARRANTY; without even the implied warranty of
  *	MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.	See the GNU
  *	General Public License for more details.
  *
@@ -23,7 +23,10 @@
 #include "../grab/include/calculations.hpp"
 
 #include <QtTest>
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <vector>
@@ -86,6 +89,12 @@ void writeFp16Pixel(unsigned char *dst, float r, float g, float b, float a = 1.0
 	std::memcpy(dst, vals, sizeof(vals));
 }
 
+void writeRawHalfPixel(unsigned char *dst, std::uint16_t r, std::uint16_t g, std::uint16_t b, std::uint16_t a)
+{
+	const std::uint16_t vals[4] = { r, g, b, a };
+	std::memcpy(dst, vals, sizeof(vals));
+}
+
 } // namespace
 
 void HdrToneMappingTest::testHalfToNonNegativeLinear()
@@ -105,6 +114,37 @@ void HdrToneMappingTest::testHalfToNonNegativeLinear()
 	QCOMPARE(halfToNonNegativeLinear(0xBC00u), 0.0f); // -1.0 -> 0
 	QCOMPARE(halfToNonNegativeLinear(0x7E00u), 0.0f); // +qNaN -> 0
 	QCOMPARE(halfToNonNegativeLinear(0xFE00u), 0.0f); // -qNaN -> 0
+}
+
+void HdrToneMappingTest::testAll65536HalfValuesAreFiniteAndNonNegative()
+{
+	using Grab::HdrToneMapping::halfToNonNegativeLinear;
+	using Grab::HdrToneMapping::kMaxHalfFloatFinite;
+
+	for (std::uint32_t i = 0; i <= 0xFFFFu; ++i) {
+		const float v = halfToNonNegativeLinear(static_cast<std::uint16_t>(i));
+		QVERIFY(std::isfinite(v));
+		QVERIFY(v >= 0.0f);
+		QVERIFY(v <= kMaxHalfFloatFinite);
+	}
+}
+
+void HdrToneMappingTest::testLinearToSrgb8EdgeCases()
+{
+	using Grab::HdrToneMapping::linearToSrgb8;
+
+	QCOMPARE(linearToSrgb8(0.0f), static_cast<std::uint8_t>(0));
+	QCOMPARE(linearToSrgb8(-0.0f), static_cast<std::uint8_t>(0));
+	QCOMPARE(linearToSrgb8(-1.0f), static_cast<std::uint8_t>(0));
+	QCOMPARE(linearToSrgb8(std::numeric_limits<float>::quiet_NaN()), static_cast<std::uint8_t>(0));
+	QCOMPARE(linearToSrgb8(-std::numeric_limits<float>::infinity()), static_cast<std::uint8_t>(0));
+	QCOMPARE(linearToSrgb8(1.0f), static_cast<std::uint8_t>(255));
+	QCOMPARE(linearToSrgb8(2.5f), static_cast<std::uint8_t>(255));
+	QCOMPARE(linearToSrgb8(std::numeric_limits<float>::infinity()), static_cast<std::uint8_t>(255));
+
+	// IEC 61966-2-1 piecewise threshold 0.0031308 -> 12.92 * 0.0031308 * 255 ≈ 10.31 -> 10
+	const std::uint8_t knee = linearToSrgb8(0.0031308f);
+	QVERIFY(knee >= 10 && knee <= 11);
 }
 
 void HdrToneMappingTest::testSdrWhiteLevelToScale()
@@ -182,6 +222,33 @@ void HdrToneMappingTest::testHdrHighlightPreservesHue()
 	QCOMPARE(outB, static_cast<std::uint8_t>(0));
 }
 
+void HdrToneMappingTest::testLargeFiniteAndWhiteScaleEdgeCases()
+{
+	std::uint8_t outR = 0, outG = 0, outB = 0;
+
+	// Large finite floats near FLT_MAX at minimum SDR white scale (0.25) must not overflow to Inf*0 = NaN -> black
+	const float huge = std::numeric_limits<float>::max();
+	Grab::HdrToneMapping::toneMapLinearScRgbToSrgb8(huge, huge * 0.25f, 0.0f, 0.25f, outR, outG, outB);
+	QCOMPARE(outR, static_cast<std::uint8_t>(255));
+	QVERIFY(outG >= 134 && outG <= 140); // linear 0.25 -> ~137 in sRGB
+	QCOMPARE(outB, static_cast<std::uint8_t>(0));
+
+	// Invalid SDR white scales (0, negative, NaN, +/-Inf) normalize safely without division-by-zero
+	const float badScales[] = {
+		0.0f,
+		-2.0f,
+		std::numeric_limits<float>::quiet_NaN(),
+		std::numeric_limits<float>::infinity(),
+		-std::numeric_limits<float>::infinity()
+	};
+	for (float scale : badScales) {
+		Grab::HdrToneMapping::toneMapLinearScRgbToSrgb8(1.0f, 0.0f, 0.0f, scale, outR, outG, outB);
+		QCOMPARE(outR, static_cast<std::uint8_t>(255));
+		QCOMPARE(outG, static_cast<std::uint8_t>(0));
+		QCOMPARE(outB, static_cast<std::uint8_t>(0));
+	}
+}
+
 void HdrToneMappingTest::testWideGamutNegativeChannelsClamped()
 {
 	std::uint8_t outR = 0, outG = 0, outB = 0;
@@ -217,6 +284,32 @@ void HdrToneMappingTest::testConvertRgba16fToArgbWithPaddingAndAvgColor()
 	QCOMPARE(qRed(avg), 255);
 	QVERIFY(qGreen(avg) >= 125 && qGreen(avg) <= 132);
 	QCOMPARE(qBlue(avg), 0);
+}
+
+void HdrToneMappingTest::testConvertRgba16fToArgbSdrAndSpecialFp16Values()
+{
+	// Verify SDR grey 127 through actual FP16 binary16 pixels & non-1.0 alpha preservation
+	std::vector<unsigned char> src(16, 0);
+	std::vector<unsigned char> dst(8, 0);
+
+	const float grey127Lin = static_cast<float>(srgb8ToLinear(127) * 3.0);
+	writeFp16Pixel(src.data() + 0, grey127Lin, grey127Lin, grey127Lin, 0.0f);
+	// +Inf R, qNaN G, negative B, non-1.0 alpha
+	writeRawHalfPixel(src.data() + 8, 0x7C00u, 0x7E00u, 0xBC00u, 0x3800u);
+
+	QVERIFY(Grab::HdrToneMapping::convertRgba16fToArgb(src.data(), 16, 2, 1, 3.0f, dst.data(), 8));
+
+	// Pixel 0: grey 127 in BGRA, alpha forced opaque 0xFF
+	QVERIFY(std::abs(static_cast<int>(dst[0]) - 127) <= 1);
+	QVERIFY(std::abs(static_cast<int>(dst[1]) - 127) <= 1);
+	QVERIFY(std::abs(static_cast<int>(dst[2]) - 127) <= 1);
+	QCOMPARE(dst[3], static_cast<std::uint8_t>(0xFF));
+
+	// Pixel 1: (+Inf, qNaN, -1.0) -> pure red (255, 0, 0) in BGRA
+	QCOMPARE(dst[4], static_cast<std::uint8_t>(0));
+	QCOMPARE(dst[5], static_cast<std::uint8_t>(0));
+	QCOMPARE(dst[6], static_cast<std::uint8_t>(255));
+	QCOMPARE(dst[7], static_cast<std::uint8_t>(0xFF));
 }
 
 void HdrToneMappingTest::testConvertRgba16fToArgbRejectsInvalidArgs()

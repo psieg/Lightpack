@@ -31,11 +31,15 @@ public:
 
 private Q_SLOTS:
 	void testHalfToNonNegativeLinear();
+	void testAll65536HalfValuesAreFiniteAndNonNegative();
+	void testLinearToSrgb8EdgeCases();
 	void testSdrWhiteLevelToScale();
 	void testSdrRoundTripWithoutClipping();
 	void testHdrHighlightPreservesHue();
+	void testLargeFiniteAndWhiteScaleEdgeCases();
 	void testWideGamutNegativeChannelsClamped();
 	void testConvertRgba16fToArgbWithPaddingAndAvgColor();
+	void testConvertRgba16fToArgbSdrAndSpecialFp16Values();
 	void testConvertRgba16fToArgbRejectsInvalidArgs();
 };
 

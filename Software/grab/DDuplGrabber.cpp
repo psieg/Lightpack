@@ -118,7 +118,7 @@ namespace {
 		for (int attempt = 0; attempt < 3 && status == ERROR_INSUFFICIENT_BUFFER; ++attempt) {
 			if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS)
 				return false;
-			if (pathCount == 0)
+			if (pathCount == 0 || modeCount == 0)
 				return false;
 			paths.resize(pathCount);
 			modes.resize(modeCount);
@@ -531,8 +531,9 @@ bool DDuplGrabber::_reallocate(const QList< ScreenInfo > &grabScreens, bool noRe
 				return false;
 			}
 
-			DXGI_OUTPUT_DESC outputDesc;
-			output->GetDesc(&outputDesc);
+			DXGI_OUTPUT_DESC outputDesc{};
+			if (FAILED(output->GetDesc(&outputDesc)))
+				continue;
 			for (const ScreenInfo& screenInfo : grabScreens)
 			{
 				if (screenInfo.handle == outputDesc.Monitor)
@@ -546,7 +547,7 @@ bool DDuplGrabber::_reallocate(const QList< ScreenInfo > &grabScreens, bool noRe
 					IDXGIOutput5Ptr output5;
 					if (SUCCEEDED(output->QueryInterface(__uuidof(IDXGIOutput5), (void**)&output5))) {
 						hr = output5->DuplicateOutput1(device, 0, ARRAYSIZE(kSupportedFormats), kSupportedFormats, &duplication);
-						if (hr == E_NOTIMPL || hr == E_INVALIDARG) {
+						if (hr == E_NOTIMPL || hr == E_INVALIDARG || hr == DXGI_ERROR_UNSUPPORTED) {
 							hr = output1->DuplicateOutput(device, &duplication);
 						}
 					} else {
@@ -798,10 +799,13 @@ GrabResult DDuplGrabber::grabScreens()
 
 			UINT fmtSupport = 0;
 			const bool canGenerateMips = DownscaleMipLevel > 0
+				&& desc.Width >= (1u << DownscaleMipLevel)
+				&& desc.Height >= (1u << DownscaleMipLevel)
 				&& SUCCEEDED(screenData->device->CheckFormatSupport(desc.Format, &fmtSupport))
 				&& (fmtSupport & D3D11_FORMAT_SUPPORT_MIP_AUTOGEN)
 				&& (fmtSupport & D3D11_FORMAT_SUPPORT_RENDER_TARGET)
-				&& (fmtSupport & D3D11_FORMAT_SUPPORT_SHADER_RESOURCE);
+				&& (fmtSupport & D3D11_FORMAT_SUPPORT_TEXTURE2D)
+				&& (fmtSupport & D3D11_FORMAT_SUPPORT_SHADER_SAMPLE);
 			const uint8_t effectiveMipLevel = canGenerateMips ? DownscaleMipLevel : 0;
 
 			D3D11_TEXTURE2D_DESC texDesc;
