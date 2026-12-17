@@ -56,7 +56,7 @@ std::uint16_t floatToHalfBits(float value)
 		return static_cast<std::uint16_t>(sign | 0x7BFFu);
 
 	int exp = 0;
-	const float mantNorm = std::frexpf(absVal, &exp); // absVal = mantNorm * 2^exp, mantNorm in [0.5, 1)
+	const float mantNorm = std::frexp(absVal, &exp); // absVal = mantNorm * 2^exp, mantNorm in [0.5, 1)
 	const int unbiasedExp = exp - 1;
 
 	if (unbiasedExp < -14) {
