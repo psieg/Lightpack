@@ -24,16 +24,22 @@
 */
 
 #include "DDuplGrabber.hpp"
+#include "HdrToneMapping.hpp"
 #include "SystemSession.hpp"
 #include "debug.h"
 
 #ifdef DDUPL_GRAB_SUPPORT
 #include <comdef.h>
 #include <dxgi1_2.h>
+#include <dxgi1_5.h>
 #include <d3d11.h>
+#include <algorithm>
+#include <cwchar>
+#include <vector>
 _COM_SMARTPTR_TYPEDEF(IDXGIFactory1, __uuidof(IDXGIFactory1));
 _COM_SMARTPTR_TYPEDEF(IDXGIOutput, __uuidof(IDXGIOutput));
 _COM_SMARTPTR_TYPEDEF(IDXGIOutput1, __uuidof(IDXGIOutput1));
+_COM_SMARTPTR_TYPEDEF(IDXGIOutput5, __uuidof(IDXGIOutput5));
 _COM_SMARTPTR_TYPEDEF(IDXGIOutputDuplication, __uuidof(IDXGIOutputDuplication));
 _COM_SMARTPTR_TYPEDEF(IDXGIResource, __uuidof(IDXGIResource));
 _COM_SMARTPTR_TYPEDEF(IDXGISurface1, __uuidof(IDXGISurface1));
@@ -60,6 +66,7 @@ typedef HRESULT(WINAPI *D3D11CreateDeviceFunc)(
 #define ACCESSDENIED_DESKTOP_RETRY_INTERVAL 1000
 #define ACCESSDENIED_DUPLICATION_RETRY_INTERVAL 5000
 #define THREAD_DESTRUCTION_WAIT_TIMEOUT 3000
+#define SDR_WHITE_REFRESH_INTERVAL_MS 2000
 
 namespace {
 	// 0 = /1 (no scaling)
@@ -68,6 +75,93 @@ namespace {
 	// 3 = /8 (best value for now)
 	// 4+ seems to be counter-productive
 	static const uint8_t DownscaleMipLevel = 3;
+
+	struct ScopedFrameRelease
+	{
+		explicit ScopedFrameRelease(IDXGIOutputDuplication* dup = nullptr)
+			: duplication(dup)
+		{}
+
+		~ScopedFrameRelease()
+		{
+			releaseNow();
+		}
+
+		void releaseNow()
+		{
+			if (duplication) {
+				duplication->ReleaseFrame();
+				duplication = nullptr;
+			}
+		}
+
+		IDXGIOutputDuplication* duplication{nullptr};
+	};
+
+	struct SdrWhiteLevelRequest
+	{
+		DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+		ULONG sdrWhiteLevel;
+	};
+
+	bool resolveDisplayConfigTarget(const WCHAR* gdiDeviceName, LUID& outAdapterId, UINT32& outTargetId)
+	{
+		if (!gdiDeviceName || gdiDeviceName[0] == L'\0')
+			return false;
+
+		UINT32 pathCount = 0;
+		UINT32 modeCount = 0;
+		std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+		std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+
+		LONG status = ERROR_INSUFFICIENT_BUFFER;
+		for (int attempt = 0; attempt < 3 && status == ERROR_INSUFFICIENT_BUFFER; ++attempt) {
+			if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS)
+				return false;
+			if (pathCount == 0)
+				return false;
+			paths.resize(pathCount);
+			modes.resize(modeCount);
+			status = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(), &modeCount, modes.data(), nullptr);
+		}
+		if (status != ERROR_SUCCESS)
+			return false;
+
+		paths.resize(pathCount);
+		for (const DISPLAYCONFIG_PATH_INFO& path : paths) {
+			DISPLAYCONFIG_SOURCE_DEVICE_NAME sourceName = {};
+			sourceName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+			sourceName.header.size = sizeof(sourceName);
+			sourceName.header.adapterId = path.sourceInfo.adapterId;
+			sourceName.header.id = path.sourceInfo.id;
+
+			if (DisplayConfigGetDeviceInfo(&sourceName.header) == ERROR_SUCCESS
+				&& std::wcscmp(sourceName.viewGdiDeviceName, gdiDeviceName) == 0)
+			{
+				outAdapterId = path.targetInfo.adapterId;
+				outTargetId = path.targetInfo.id;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	float querySdrWhiteScale(LUID adapterId, UINT32 targetId)
+	{
+		static constexpr DISPLAYCONFIG_DEVICE_INFO_TYPE kGetSdrWhiteLevel =
+			static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(11); // DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL
+
+		SdrWhiteLevelRequest request = {};
+		request.header.type = kGetSdrWhiteLevel;
+		request.header.size = sizeof(request);
+		request.header.adapterId = adapterId;
+		request.header.id = targetId;
+
+		if (DisplayConfigGetDeviceInfo(&request.header) == ERROR_SUCCESS) {
+			return Grab::HdrToneMapping::sdrWhiteLevelToScale(request.sdrWhiteLevel);
+		}
+		return Grab::HdrToneMapping::kDefaultSdrWhiteScale;
+	}
 }
 
 struct DDuplScreenData
@@ -82,8 +176,30 @@ struct DDuplScreenData
 	ID3D11DeviceContextPtr context{nullptr};
 
 	ID3D11Texture2DPtr textureCopy{nullptr};
-	DXGI_MAPPED_RECT surfaceMap;
+	DXGI_MAPPED_RECT surfaceMap{};
+	std::vector<unsigned char> hdrConvertedBuffer;
+	bool usesHdrBuffer{false};
+	bool hasDisplayConfigTarget{false};
+	LUID displayAdapterId{};
+	UINT32 displayTargetId{0};
+	float sdrWhiteScale{Grab::HdrToneMapping::kDefaultSdrWhiteScale};
+	ULONGLONG lastSdrWhiteCheckMs{0};
 };
+
+namespace {
+	void releaseScreenImageBuffer(GrabbedScreen& screen, DDuplScreenData* screenData)
+	{
+		if (screenData && screenData->usesHdrBuffer) {
+			screenData->usesHdrBuffer = false;
+		} else if (screenData && screenData->textureCopy) {
+			screenData->textureCopy = nullptr;
+		} else if (screen.imgData) {
+			free((void*)screen.imgData);
+		}
+		screen.imgData = NULL;
+		screen.imgDataSize = 0;
+	}
+}
 
 DWORD WINAPI DDuplGrabberThreadProc(LPVOID arg) {
 	DDuplGrabber* _this = (DDuplGrabber*)arg;
@@ -329,17 +445,12 @@ void DDuplGrabber::freeScreens()
 {
 	for (GrabbedScreen& screen : _screensWithWidgets)
 	{
-		if (screen.imgData != NULL)
-		{
-			if (((DDuplScreenData*)screen.associatedData)->textureCopy == nullptr)
-				free((void*)screen.imgData);// if we don't have a texture we have a manually allocated black frame
-			screen.imgData = NULL;
-			screen.imgDataSize = 0;
-		}
+		DDuplScreenData* screenData = (DDuplScreenData*)screen.associatedData;
+		releaseScreenImageBuffer(screen, screenData);
 
-		if (screen.associatedData != NULL)
+		if (screenData != NULL)
 		{
-			delete (DDuplScreenData*)screen.associatedData;
+			delete screenData;
 			screen.associatedData = NULL;
 		}
 
@@ -427,7 +538,20 @@ bool DDuplGrabber::_reallocate(const QList< ScreenInfo > &grabScreens, bool noRe
 				if (screenInfo.handle == outputDesc.Monitor)
 				{
 					IDXGIOutputDuplicationPtr duplication;
-					hr = output1->DuplicateOutput(device, &duplication);
+					static const DXGI_FORMAT kSupportedFormats[] = {
+						DXGI_FORMAT_R16G16B16A16_FLOAT,
+						DXGI_FORMAT_B8G8R8A8_UNORM,
+						DXGI_FORMAT_R8G8B8A8_UNORM
+					};
+					IDXGIOutput5Ptr output5;
+					if (SUCCEEDED(output->QueryInterface(__uuidof(IDXGIOutput5), (void**)&output5))) {
+						hr = output5->DuplicateOutput1(device, 0, ARRAYSIZE(kSupportedFormats), kSupportedFormats, &duplication);
+						if (hr == E_NOTIMPL || hr == E_INVALIDARG) {
+							hr = output1->DuplicateOutput(device, &duplication);
+						}
+					} else {
+						hr = output1->DuplicateOutput(device, &duplication);
+					}
 					if (hr == E_ACCESSDENIED)
 					{
 						// fake success, see grabScreens
@@ -479,7 +603,17 @@ bool DDuplGrabber::_reallocate(const QList< ScreenInfo > &grabScreens, bool noRe
 						grabScreen.rotation = 0;
 					}
 					grabScreen.bytesPerRow = 0;
-					grabScreen.associatedData = new DDuplScreenData(output, duplication, device, context);
+					DDuplScreenData* screenData = new DDuplScreenData(output, duplication, device, context);
+					LUID adapterId = {};
+					UINT32 targetId = 0;
+					if (resolveDisplayConfigTarget(outputDesc.DeviceName, adapterId, targetId)) {
+						screenData->hasDisplayConfigTarget = true;
+						screenData->displayAdapterId = adapterId;
+						screenData->displayTargetId = targetId;
+						screenData->sdrWhiteScale = querySdrWhiteScale(adapterId, targetId);
+						screenData->lastSdrWhiteCheckMs = GetTickCount64();
+					}
+					grabScreen.associatedData = screenData;
 
 					_screensWithWidgets.append(grabScreen);
 
@@ -531,12 +665,9 @@ GrabResult DDuplGrabber::returnBlackBuffer()
 	for (GrabbedScreen& screen : _screensWithWidgets)
 	{
 		DDuplScreenData* screenData = (DDuplScreenData*)screen.associatedData;
-		if (screenData->textureCopy) {
-			// if we have a texture, imgData points to surfaceMap.pBits
-			// so here we only need to free the texture and null everything
-			screenData->textureCopy = nullptr;
-			screen.imgData = NULL;
-			screen.imgDataSize = 0;
+		if (screenData && (screenData->usesHdrBuffer || screenData->textureCopy)) {
+			// if we have a texture or HDR staging buffer, release ownership before allocating black buffer
+			releaseScreenImageBuffer(screen, screenData);
 		}
 		screen.scale = 1.0 / (1 << DownscaleMipLevel);
 		screen.bytesPerRow = screen.screenInfo.rect.width() >> DownscaleMipLevel; // doesn't need to be perfectly padded
@@ -626,9 +757,11 @@ GrabResult DDuplGrabber::grabScreens()
 				qCritical(Q_FUNC_INFO " Failed to AcquireNextFrame: 0x%X", hr);
 				return GrabResultError;
 			}
+			ScopedFrameRelease frameGuard(screenData->duplication.GetInterfacePtr());
+
 			if (frameInfo.LastPresentTime.QuadPart == 0) {
 				// No update since last aquisition. Consider it done.
-				screenData->duplication->ReleaseFrame();
+				frameGuard.releaseNow();
 				continue;
 			}
 			ID3D11Texture2DPtr texture;
@@ -653,18 +786,28 @@ GrabResult DDuplGrabber::grabScreens()
 					desc.Height);
 				return GrabResultError;
 			}
-			BufferFormat bufferFormat = mapDXGIFormatToBufferFormat(desc.Format);
+			const bool isHdrFp16 = (desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT);
+			BufferFormat bufferFormat = isHdrFp16 ? BufferFormatArgb : mapDXGIFormatToBufferFormat(desc.Format);
 			if (bufferFormat == BufferFormat::BufferFormatUnknown) {
 				qWarning() << "Unsupported format " << desc.Format << " on frame " << grabScreensCount;
-				screenData->duplication->ReleaseFrame();
+				frameGuard.releaseNow();
 				// This is not a good format. Drop it.
 				continue;
 			}
 			anyUpdate = true;
+
+			UINT fmtSupport = 0;
+			const bool canGenerateMips = DownscaleMipLevel > 0
+				&& SUCCEEDED(screenData->device->CheckFormatSupport(desc.Format, &fmtSupport))
+				&& (fmtSupport & D3D11_FORMAT_SUPPORT_MIP_AUTOGEN)
+				&& (fmtSupport & D3D11_FORMAT_SUPPORT_RENDER_TARGET)
+				&& (fmtSupport & D3D11_FORMAT_SUPPORT_SHADER_RESOURCE);
+			const uint8_t effectiveMipLevel = canGenerateMips ? DownscaleMipLevel : 0;
+
 			D3D11_TEXTURE2D_DESC texDesc;
 			ZeroMemory(&texDesc, sizeof(texDesc));
-			texDesc.Width = desc.Width >> DownscaleMipLevel;
-			texDesc.Height = desc.Height >> DownscaleMipLevel;
+			texDesc.Width = (std::max)(1u, desc.Width >> effectiveMipLevel);
+			texDesc.Height = (std::max)(1u, desc.Height >> effectiveMipLevel);
 			texDesc.MipLevels = 1;
 			texDesc.ArraySize = 1;
 			texDesc.SampleDesc.Count = 1;
@@ -676,14 +819,7 @@ GrabResult DDuplGrabber::grabScreens()
 			texDesc.MiscFlags = 0;
 
 			// reset texture and data before getting new one
-			if (screenData->textureCopy) {
-				screenData->textureCopy = nullptr;
-			} else if (screen.imgData) {
-				free((void*)screen.imgData);
-			}
-
-			screen.imgData = NULL;
-			screen.imgDataSize = 0;
+			releaseScreenImageBuffer(screen, screenData);
 
 			hr = screenData->device->CreateTexture2D(&texDesc, NULL, &screenData->textureCopy);
 			if (FAILED(hr))
@@ -692,12 +828,12 @@ GrabResult DDuplGrabber::grabScreens()
 				return GrabResultError;
 			}
 
-			if (DownscaleMipLevel > 0) {
+			if (effectiveMipLevel > 0) {
 				D3D11_TEXTURE2D_DESC scaledTextureDesc;
 				ZeroMemory(&scaledTextureDesc, sizeof(scaledTextureDesc));
 				scaledTextureDesc.Width = desc.Width;
 				scaledTextureDesc.Height = desc.Height;
-				scaledTextureDesc.MipLevels = DownscaleMipLevel + 1;
+				scaledTextureDesc.MipLevels = effectiveMipLevel + 1;
 				scaledTextureDesc.ArraySize = 1;
 				scaledTextureDesc.SampleDesc.Count = 1;
 				scaledTextureDesc.SampleDesc.Quality = 0;
@@ -725,7 +861,7 @@ GrabResult DDuplGrabber::grabScreens()
 				screenData->context->CopySubresourceRegion(scaledTexture, 0, 0, 0, 0, texture, 0, NULL);
 				screenData->context->GenerateMips(scaledTextureView);
 
-				screenData->context->CopySubresourceRegion(screenData->textureCopy, 0, 0, 0, 0, scaledTexture, DownscaleMipLevel, NULL);
+				screenData->context->CopySubresourceRegion(screenData->textureCopy, 0, 0, 0, 0, scaledTexture, effectiveMipLevel, NULL);
 			}
 			else
 				screenData->context->CopyResource(screenData->textureCopy, texture);
@@ -745,13 +881,55 @@ GrabResult DDuplGrabber::grabScreens()
 				return GrabResultError;
 			}
 
-			screen.imgData = screenData->surfaceMap.pBits;
-			screen.imgDataSize = texDesc.Height * screenData->surfaceMap.Pitch;
-			screen.imgFormat = bufferFormat;
-			screen.scale = 1.0 / (1 << DownscaleMipLevel);
-			screen.bytesPerRow = screenData->surfaceMap.Pitch;
+			if (isHdrFp16) {
+				if (screenData->surfaceMap.Pitch <= 0) {
+					surface->Unmap();
+					screenData->textureCopy = nullptr;
+					qCritical(Q_FUNC_INFO " Invalid mapped surface pitch: %d", screenData->surfaceMap.Pitch);
+					return GrabResultError;
+				}
+				if (screenData->hasDisplayConfigTarget) {
+					const ULONGLONG nowMs = GetTickCount64();
+					if (nowMs - screenData->lastSdrWhiteCheckMs >= SDR_WHITE_REFRESH_INTERVAL_MS) {
+						screenData->sdrWhiteScale = querySdrWhiteScale(screenData->displayAdapterId, screenData->displayTargetId);
+						screenData->lastSdrWhiteCheckMs = nowMs;
+					}
+				}
 
-			screenData->duplication->ReleaseFrame();
+				const size_t dstPitch = static_cast<size_t>(texDesc.Width) * 4u;
+				screenData->hdrConvertedBuffer.resize(static_cast<size_t>(texDesc.Height) * dstPitch);
+				const bool converted = Grab::HdrToneMapping::convertRgba16fToArgb(
+					screenData->surfaceMap.pBits,
+					static_cast<size_t>(screenData->surfaceMap.Pitch),
+					texDesc.Width,
+					texDesc.Height,
+					screenData->sdrWhiteScale,
+					screenData->hdrConvertedBuffer.data(),
+					dstPitch);
+				surface->Unmap();
+				screenData->textureCopy = nullptr;
+
+				if (!converted) {
+					qCritical(Q_FUNC_INFO " Failed to tone-map HDR FP16 frame");
+					return GrabResultError;
+				}
+
+				screenData->usesHdrBuffer = true;
+				screen.imgData = screenData->hdrConvertedBuffer.data();
+				screen.imgDataSize = screenData->hdrConvertedBuffer.size();
+				screen.imgFormat = BufferFormatArgb;
+				screen.scale = 1.0 / (1 << effectiveMipLevel);
+				screen.bytesPerRow = dstPitch;
+			} else {
+				screenData->usesHdrBuffer = false;
+				screen.imgData = screenData->surfaceMap.pBits;
+				screen.imgDataSize = texDesc.Height * screenData->surfaceMap.Pitch;
+				screen.imgFormat = bufferFormat;
+				screen.scale = 1.0 / (1 << effectiveMipLevel);
+				screen.bytesPerRow = screenData->surfaceMap.Pitch;
+			}
+
+			frameGuard.releaseNow();
 		}
 
 		if (!anyUpdate)
