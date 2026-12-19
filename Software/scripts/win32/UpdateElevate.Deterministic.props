@@ -1,10 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup Condition="'$(Configuration)'=='Release'">
+    <_LightpackPathMapFlag Condition="'$(LightpackRepoRoot)'!=''">"/pathmap:$(LightpackRepoRoot)=C:\src"</_LightpackPathMapFlag>
+  </PropertyGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)'=='Release'">
     <ClCompile>
-      <AdditionalOptions>/experimental:deterministic "/pathmap:$(LightpackRepoRoot)=C:\src" %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions>/experimental:deterministic $(_LightpackPathMapFlag) %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <Link>
+      <LinkTimeCodeGeneration>UseLinkTimeCodeGeneration</LinkTimeCodeGeneration>
       <AdditionalOptions>/Brepro /PDBALTPATH:%_PDB% /INCREMENTAL:NO %(AdditionalOptions)</AdditionalOptions>
     </Link>
   </ItemDefinitionGroup>

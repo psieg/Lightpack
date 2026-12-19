@@ -234,14 +234,18 @@ jobs:
         shell: pwsh
         run: |
           $epoch = [DateTimeOffset]::FromUnixTimeSeconds([long]$env:SOURCE_DATE_EPOCH).UtcDateTime
-          Get-ChildItem -Path dist_windows -Recurse -File | ForEach-Object {
+          Get-ChildItem -Path dist_windows -Recurse -File -Force | ForEach-Object {
             $_.CreationTimeUtc = $epoch
             $_.LastWriteTimeUtc = $epoch
           }
       - name: Log toolchain versions
         shell: pwsh
         run: |
-          Write-Host "VCToolsVersion=$env:VCToolsVersion"
+          $v143File = Join-Path $env:VCINSTALLDIR 'Auxiliary\Build\Microsoft.VCToolsVersion.v143.default.txt'
+          $v143Ver = if (Test-Path $v143File) { (Get-Content $v143File -Raw).Trim() } else { 'unknown' }
+          Write-Host "VCToolsVersion(v143)=$v143Ver"
+          Write-Host "VCToolsVersion(default)=$env:VCToolsVersion"
+          Write-Host "VCToolsRedistDir=$env:VCToolsRedistDir"
           Write-Host "WindowsSDKVersion=$env:WindowsSDKVersion"
           Write-Host "Qt=$env:QT_ROOT_DIR"
       - name: Build Installer
@@ -298,7 +302,14 @@ jobs:
           find . -name "Makefile*" -exec sed -i '' 's/-framework AGL//g' {} +
           make -j$(sysctl -n hw.ncpu)
           sudo mdutil -a -i off || true
-          macdeployqt bin/Prismatik.app -dmg
+          macdeployqt bin/Prismatik.app
+          TOUCH_TS=$(TZ=UTC date -r "$SOURCE_DATE_EPOCH" +%Y%m%d%H%M.%S)
+          find bin/Prismatik.app -exec env TZ=UTC touch -h -t "$TOUCH_TS" {} +
+          DMG_STAGE=$(mktemp -d)
+          trap 'rm -rf "$DMG_STAGE"' EXIT
+          cp -a bin/Prismatik.app "$DMG_STAGE/Prismatik.app"
+          env TZ=UTC touch -h -t "$TOUCH_TS" "$DMG_STAGE"
+          hdiutil create -volname Prismatik -srcfolder "$DMG_STAGE" -ov -format UDZO bin/Prismatik.dmg
       - name: Run Tests
         run: |
           set -xe

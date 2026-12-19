@@ -53,6 +53,13 @@ win32:CONFIG(msvc) {
 
 unix {
     REPO_ROOT = $$clean_path($$PWD/..)
-    QMAKE_CFLAGS += "\"-ffile-prefix-map=$${REPO_ROOT}=.\""
-    QMAKE_CXXFLAGS += "\"-ffile-prefix-map=$${REPO_ROOT}=.\""
+    equals(MAKEFILE_GENERATOR, XCODE) {
+        QMAKE_CFLAGS += "-ffile-prefix-map=$${REPO_ROOT}=."
+        QMAKE_CXXFLAGS += "-ffile-prefix-map=$${REPO_ROOT}=."
+        macx:QMAKE_LFLAGS += "-Wl,-oso_prefix,$${REPO_ROOT}/"
+    } else {
+        QMAKE_CFLAGS += $$shell_quote("-ffile-prefix-map=$${REPO_ROOT}=.")
+        QMAKE_CXXFLAGS += $$shell_quote("-ffile-prefix-map=$${REPO_ROOT}=.")
+        macx:QMAKE_LFLAGS += $$shell_quote("-Wl,-oso_prefix,$${REPO_ROOT}/")
+    }
 }
