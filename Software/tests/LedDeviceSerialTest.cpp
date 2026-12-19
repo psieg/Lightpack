@@ -4,10 +4,12 @@
 #include <QMetaObject>
 #include <QSignalSpy>
 #include <QTemporaryDir>
+#include <QThread>
 #include <QTimer>
 #include <QtTest>
 
 #include "../src/Settings.hpp"
+#include "../src/SystemSession.hpp"
 
 using namespace SettingsScope;
 
@@ -36,6 +38,7 @@ bool FakeSerialPort::open(OpenMode mode)
 void FakeSerialPort::close()
 {
 	if (m_stats) {
+		m_stats->pendingBytesAtClose.store(m_stats->pendingBytes.load());
 		m_stats->closeCount.fetch_add(1);
 		m_stats->pendingBytes.store(0);
 	}
@@ -149,6 +152,23 @@ void TestableAdalightDevice::clearSerialOutput(QSerialPort *port)
 	clearOutputCount.fetch_add(1);
 }
 
+bool TestableAdalightDevice::waitForSerialBytesWritten(QSerialPort *port, int msecs)
+{
+	Q_UNUSED(msecs);
+	auto *fake = qobject_cast<FakeSerialPort *>(port);
+	if (fake == nullptr)
+		return false;
+	if (auto stats = fake->stats())
+		stats->waitForBytesWrittenCalls.fetch_add(1);
+	if (!drainOnWaitForBytesWritten.load()) {
+		if (emitTimeoutErrorOnWaitFailure.load())
+			fake->simulateError(QSerialPort::TimeoutError);
+		return false;
+	}
+	fake->simulateDrain(fake->bytesToWrite());
+	return true;
+}
+
 TestableArdulightDevice::TestableArdulightDevice(const QString &portName, int baudRate, QObject *parent)
 	: LedDeviceArdulight(portName, baudRate, parent)
 {
@@ -201,6 +221,7 @@ void TestableArdulightDevice::clearSerialOutput(QSerialPort *port)
 void LedDeviceSerialTest::initTestCase()
 {
 	qRegisterMetaType<QList<QRgb>>("QList<QRgb>");
+	qRegisterMetaType<SystemSession::Status>("SystemSession::Status");
 	static QTemporaryDir s_configDir;
 	QVERIFY(s_configDir.isValid());
 	Settings::Initialize(s_configDir.path(), false);
@@ -520,4 +541,191 @@ void LedDeviceSerialTest::testEndToEndManagerRecoveryAfterSerialStall()
 	QTest::qWait(300);
 	QVERIFY(dev->currentPort() == port2);
 	QCOMPARE(stats2->closeCount.load(), 0);
+}
+
+void LedDeviceSerialTest::testSwitchOffAndCloseFlushPendingSerialBytesBeforeClose()
+{
+	const QList<QRgb> frame1(44, qRgb(10, 20, 30));
+	const QList<QRgb> frame2(44, qRgb(40, 50, 60));
+	QByteArray expectedBlackPacket;
+	expectedBlackPacket.append('A');
+	expectedBlackPacket.append('d');
+	expectedBlackPacket.append('a');
+	expectedBlackPacket.append(static_cast<char>((43 >> 8) & 0xff));
+	expectedBlackPacket.append(static_cast<char>(43 & 0xff));
+	expectedBlackPacket.append(static_cast<char>(((43 >> 8) & 0xff) ^ (43 & 0xff) ^ 0x55));
+	expectedBlackPacket.append(QByteArray(44 * 3, '\0'));
+
+	// 1. switchOffLeds() forces black frame and flushes pending async bytes before close()
+	{
+		TestableAdalightDevice dev(QStringLiteral("COM50"), 115200);
+		dev.drainOnWaitForBytesWritten.store(true);
+		dev.open();
+		const std::shared_ptr<FakePortStats> stats = dev.portStatsAt(0);
+		QVERIFY(stats != nullptr);
+
+		dev.setColors(frame1);
+		QCOMPARE(stats->packetCount(), 1);
+		QCOMPARE(stats->pendingBytes.load(), qint64(138));
+		dev.setColors(frame2); // skipped while busy, arms m_lastWillTimer
+		QCOMPARE(stats->packetCount(), 1);
+
+		dev.switchOffLeds();
+		QCOMPARE(stats->packetCount(), 2);
+		QCOMPARE(stats->packetsSnapshot().at(1), expectedBlackPacket);
+		QVERIFY(stats->waitForBytesWrittenCalls.load() >= 1);
+		QCOMPARE(stats->pendingBytes.load(), qint64(0));
+
+		dev.close();
+		QCOMPARE(stats->closeCount.load(), 1);
+		QCOMPARE(stats->pendingBytesAtClose.load(), qint64(0));
+		QVERIFY(stats->destroyed.load());
+	}
+
+	// 2. Graceful close() directly writes last-will frame and flushes before closing
+	{
+		TestableAdalightDevice dev(QStringLiteral("COM50"), 115200);
+		dev.drainOnWaitForBytesWritten.store(true);
+		dev.open();
+		const std::shared_ptr<FakePortStats> stats = dev.portStatsAt(0);
+		QVERIFY(stats != nullptr);
+
+		dev.setColors(frame1);
+		QCOMPARE(stats->packetCount(), 1);
+		QCOMPARE(stats->pendingBytes.load(), qint64(138));
+		dev.setColors(frame2); // skipped while busy, arms m_lastWillTimer
+		QCOMPARE(stats->packetCount(), 1);
+
+		dev.close();
+		QCOMPARE(stats->packetCount(), 2);
+		QVERIFY(stats->waitForBytesWrittenCalls.load() >= 1);
+		QCOMPARE(stats->closeCount.load(), 1);
+		QCOMPARE(stats->pendingBytesAtClose.load(), qint64(0));
+		QVERIFY(stats->destroyed.load());
+	}
+
+	// 3. Error close does not wait/flush and purges output immediately
+	{
+		TestableAdalightDevice dev(QStringLiteral("COM50"), 115200);
+		dev.drainOnWaitForBytesWritten.store(true);
+		QSignalSpy ioSpy(&dev, &AbstractLedDevice::ioDeviceSuccess);
+		dev.open();
+		FakeSerialPort *port = dev.currentPort();
+		const std::shared_ptr<FakePortStats> stats = dev.portStatsAt(0);
+		QVERIFY(port != nullptr);
+		QVERIFY(stats != nullptr);
+
+		dev.setColors(frame1);
+		QCOMPARE(stats->pendingBytes.load(), qint64(138));
+
+		port->simulateError(QSerialPort::ResourceError);
+		QTRY_COMPARE_WITH_TIMEOUT(ioSpy.count(), 1, 1000);
+
+		QCOMPARE(stats->waitForBytesWrittenCalls.load(), 0);
+		QCOMPARE(dev.clearOutputCount.load(), 1);
+		QCOMPARE(stats->closeCount.load(), 1);
+		QCOMPARE(stats->pendingBytesAtClose.load(), qint64(138));
+		QVERIFY(stats->destroyed.load());
+	}
+}
+
+void LedDeviceSerialTest::testSwitchOffFlushTimeoutDoesNotPurgePort()
+{
+	const QList<QRgb> frame1(44, qRgb(10, 20, 30));
+	TestableAdalightDevice dev(QStringLiteral("COM50"), 115200);
+	dev.drainOnWaitForBytesWritten.store(false);
+	dev.emitTimeoutErrorOnWaitFailure.store(true);
+	QSignalSpy ioSpy(&dev, &AbstractLedDevice::ioDeviceSuccess);
+
+	dev.open();
+	FakeSerialPort *port = dev.currentPort();
+	const std::shared_ptr<FakePortStats> stats = dev.portStatsAt(0);
+	QVERIFY(port != nullptr);
+	QVERIFY(stats != nullptr);
+
+	dev.setColors(frame1);
+	QCOMPARE(stats->pendingBytes.load(), qint64(138));
+
+	dev.switchOffLeds();
+	QCOMPARE(stats->packetCount(), 2);
+	QCOMPARE(stats->pendingBytes.load(), qint64(276));
+	QVERIFY(stats->waitForBytesWrittenCalls.load() >= 1);
+
+	QCoreApplication::processEvents();
+	QCOMPARE(ioSpy.count(), 0);
+	QCOMPARE(dev.currentPort(), port);
+	QCOMPARE(dev.clearOutputCount.load(), 0);
+	QCOMPARE(stats->closeCount.load(), 0);
+	QCOMPARE(stats->pendingBytes.load(), qint64(276));
+
+	dev.drainOnWaitForBytesWritten.store(true);
+	dev.close();
+	QCOMPARE(stats->closeCount.load(), 1);
+	QCOMPARE(stats->pendingBytesAtClose.load(), qint64(0));
+	QVERIFY(stats->destroyed.load());
+}
+
+void LedDeviceSerialTest::testEndToEndSleepSyncFlushesSerialBeforeClose()
+{
+	auto *dev = new TestableAdalightDevice(QStringLiteral("COM50"), 115200);
+	dev->drainOnWaitForBytesWritten.store(true);
+	auto *mgr = new SerialTestLedDeviceManager(dev);
+	QThread mgrThread;
+	dev->moveToThread(&mgrThread);
+	mgr->moveToThread(&mgrThread);
+	mgrThread.start();
+
+	struct ThreadCleanup {
+		SerialTestLedDeviceManager *mgr;
+		QThread &mgrThread;
+		~ThreadCleanup() {
+			if (mgrThread.isRunning()) {
+				QMetaObject::invokeMethod(mgr, [m = mgr]() { delete m; }, Qt::BlockingQueuedConnection);
+				mgrThread.quit();
+				mgrThread.wait(2000);
+			}
+		}
+	} cleanup{ mgr, mgrThread };
+
+	QSignalSpy openSpy(mgr, &LedDeviceManager::openDeviceSuccess);
+	QSignalSpy ioSpy(mgr, &LedDeviceManager::ioDeviceSuccess);
+
+	QVERIFY(QMetaObject::invokeMethod(mgr, "init", Qt::BlockingQueuedConnection));
+	QTRY_VERIFY_WITH_TIMEOUT(openSpy.count() == 1 && ioSpy.count() >= 1, 2000);
+	QCOMPARE(dev->portCount(), 1);
+
+	const std::shared_ptr<FakePortStats> stats = dev->portStatsAt(0);
+	QVERIFY(stats != nullptr);
+
+	const QList<QRgb> frame(44, qRgb(10, 20, 30));
+	QVERIFY(QMetaObject::invokeMethod(mgr, "setColors", Qt::QueuedConnection, Q_ARG(QList<QRgb>, frame)));
+	QTRY_COMPARE_WITH_TIMEOUT(stats->packetCount(), 1, 1000);
+	QTRY_COMPARE_WITH_TIMEOUT(ioSpy.count(), 2, 1000);
+	QCOMPARE(stats->pendingBytes.load(), qint64(138));
+
+	QVERIFY(QMetaObject::invokeMethod(mgr, "prepareForSleepSync", Qt::BlockingQueuedConnection,
+		Q_ARG(bool, true), Q_ARG(int, 1000)));
+
+	// Immediately upon return (no waiting): off frame flushed once and port closed/destroyed
+	QCOMPARE(stats->closeCount.load(), 1);
+	QVERIFY(stats->destroyed.load());
+	QCOMPARE(stats->pendingBytesAtClose.load(), qint64(0));
+	QVERIFY(stats->waitForBytesWrittenCalls.load() >= 1);
+	QCOMPARE(stats->packetCount(), 2);
+
+	QByteArray expectedBlackPacket;
+	expectedBlackPacket.append('A');
+	expectedBlackPacket.append('d');
+	expectedBlackPacket.append('a');
+	expectedBlackPacket.append(static_cast<char>((43 >> 8) & 0xff));
+	expectedBlackPacket.append(static_cast<char>(43 & 0xff));
+	expectedBlackPacket.append(static_cast<char>(((43 >> 8) & 0xff) ^ (43 & 0xff) ^ 0x55));
+	expectedBlackPacket.append(QByteArray(44 * 3, '\0'));
+	QCOMPARE(stats->packetsSnapshot().at(1), expectedBlackPacket);
+
+	// Following queued onSessionChange(Sleeping) must be a no-op
+	QVERIFY(QMetaObject::invokeMethod(mgr, "onSessionChange", Qt::BlockingQueuedConnection,
+		Q_ARG(SystemSession::Status, SystemSession::Status::Sleeping)));
+	QCOMPARE(stats->closeCount.load(), 1);
+	QCOMPARE(stats->packetCount(), 2);
 }

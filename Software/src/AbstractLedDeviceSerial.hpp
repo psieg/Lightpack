@@ -41,6 +41,7 @@ class AbstractLedDeviceSerial : public AbstractLedDevice
 	Q_OBJECT
 public:
 	static constexpr int kDefaultWriteStallTimeoutMs = 2000;
+	static constexpr int kDefaultFlushTimeoutMs = 250;
 
 	AbstractLedDeviceSerial(const QString &portName, int baudRate, QObject *parent = nullptr);
 	virtual ~AbstractLedDeviceSerial();
@@ -64,6 +65,7 @@ protected:
 	virtual bool openSerialPort(QSerialPort *port);
 	virtual bool configureSerialPort(QSerialPort *port);
 	virtual void clearSerialOutput(QSerialPort *port);
+	virtual bool waitForSerialBytesWritten(QSerialPort *port, int msecs);
 	virtual void resizeColorsBuffer(int buffSize);
 	virtual void applyProtocolColorAdjustments(QList<StructRgb> &colors);
 
@@ -82,6 +84,7 @@ private slots:
 
 private:
 	void handleSerialFailure(const QString &reason);
+	void flushSerialOutput(QSerialPort *port, int timeoutMs);
 	bool writeColors(const QList<QRgb> &colors, bool force = false);
 	bool writeBuffer(const QByteArray &buff, bool force = false);
 

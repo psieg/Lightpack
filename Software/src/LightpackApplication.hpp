@@ -104,6 +104,7 @@ private:
 	void initGrabManager();
 	void startPluginManager();
 	void startBacklight();
+	void prepareForSleep(bool shouldSwitchOff);
 
 	void runWizardLoop(bool isInitFromSettings);
 
