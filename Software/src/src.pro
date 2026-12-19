@@ -23,7 +23,7 @@ UI_DIR      = stuff
 RCC_DIR     = stuff
 
 # Find currect git revision
-GIT_REVISION = $$system(git show -s --format="%h")
+GIT_REVISION = $$system(git show -s --abbrev=8 --format="%h")
 
 # For update GIT_REVISION use it:
 #   $ qmake Lightpack.pro && make clean && make
@@ -56,9 +56,12 @@ DEFINES += $${SUPPORTED_GRABBERS}
 
 LIBS    += -L../lib -lgrab -lprismatik-math
 
-QMAKE_CFLAGS = $$(CFLAGS)
-QMAKE_CXXFLAGS = $$(CXXFLAGS)
-QMAKE_LFLAGS = $$(LDFLAGS)
+ENV_CFLAGS = $$(CFLAGS)
+!isEmpty(ENV_CFLAGS): QMAKE_CFLAGS += $$ENV_CFLAGS
+ENV_CXXFLAGS = $$(CXXFLAGS)
+!isEmpty(ENV_CXXFLAGS): QMAKE_CXXFLAGS += $$ENV_CXXFLAGS
+ENV_LFLAGS = $$(LDFLAGS)
+!isEmpty(ENV_LFLAGS): QMAKE_LFLAGS += $$ENV_LFLAGS
 
 CONFIG(clang) {
     QMAKE_CXXFLAGS += -stdlib=libc++
@@ -103,7 +106,9 @@ win32 {
     #DX9 grab
     LIBS    += -lgdi32 -ld3d9
 
-    QMAKE_CFLAGS += -O2 -ggdb
+    !CONFIG(msvc) {
+        QMAKE_CFLAGS += -O2 -ggdb
+    }
     # Windows version using WinAPI + GDI + DirectX for grab colors
 
     LIBS    += -lwsock32 -lshlwapi -lole32
