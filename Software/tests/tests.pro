@@ -103,6 +103,7 @@ HEADERS += \
     ../src/WindowsPowerThrottling.hpp \
     ../src/SoundVisualizer.hpp \
     ../src/LiquidColorGenerator.hpp \
+    ../math/include/PrismatikFft.hpp \
     LightpackCommandLineParserTest.hpp \
     SettingsMigrationTest.hpp \
     LedDeviceManagerTest.hpp \
@@ -110,6 +111,7 @@ HEADERS += \
     PluginHardeningTest.hpp \
     WindowsPowerThrottlingTest.hpp \
     SoundVisualizerTest.hpp \
+    PrismatikFftTest.hpp \
     SessionStateTrackerTest.hpp \
     DDuplRecoveryTest.hpp \
     HdrToneMappingTest.hpp
@@ -148,6 +150,7 @@ SOURCES += \
     LedDeviceSerialTest.cpp \
     WindowsPowerThrottlingTest.cpp \
     SoundVisualizerTest.cpp \
+    PrismatikFftTest.cpp \
     SessionStateTrackerTest.cpp \
     DDuplRecoveryTest.cpp \
     HdrToneMappingTest.cpp \

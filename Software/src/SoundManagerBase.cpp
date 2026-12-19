@@ -34,7 +34,7 @@
 
 #if defined(Q_OS_MACOS)
 #include "MacOSSoundManager.h"
-#elif defined(Q_OS_WIN) && defined(BASS_SOUND_SUPPORT)
+#elif defined(Q_OS_WIN) && defined(WASAPI_SOUND_SUPPORT)
 #include "WindowsSoundManager.hpp"
 #elif defined(Q_OS_LINUX) && defined(PULSEAUDIO_SUPPORT)
 #include "PulseAudioSoundManager.hpp"
@@ -47,7 +47,7 @@ SoundManagerBase* SoundManagerBase::create(int hWnd, QObject* parent)
 #if defined(Q_OS_MACOS)
 	Q_UNUSED(hWnd);
 	return new MacOSSoundManager(parent);
-#elif defined(Q_OS_WIN) && defined(BASS_SOUND_SUPPORT)
+#elif defined(Q_OS_WIN) && defined(WASAPI_SOUND_SUPPORT)
 	return new WindowsSoundManager(hWnd, parent);
 #elif defined(Q_OS_LINUX) && defined(PULSEAUDIO_SUPPORT)
 	Q_UNUSED(hWnd);

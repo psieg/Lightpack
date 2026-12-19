@@ -70,9 +70,6 @@ Source: "content/platforms/*"; DestDir: "{app}\platforms"; Flags: ignoreversion
 Source: "content/styles/*"; DestDir: "{app}\styles"; Flags: ignoreversion
 Source: "content/tls/qschannelbackend.dll"; DestDir: "{app}\tls"; Flags: ignoreversion
 Source: "content/Plugins/*"; DestDir: "{#UserSettingsDirName}\Plugins"; Flags: onlyifdoesntexist createallsubdirs recursesubdirs
-; These are needed only when including the bass library for sound visualization
-Source: "content/bass.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "content/basswasapi.dll"; DestDir: "{app}"; Flags: ignoreversion
 ; These files are needed only when building with MSVC - otherwise just comment them
 Source: "content/msvcr*.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "content/msvcp*.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
@@ -99,6 +96,8 @@ Filename: "{app}\UpdateElevate"; Parameters: "uninstall"; Flags: runhidden
 Filename: "{sys}\schtasks.exe"; Parameters: "/delete /f /TN ""Prismatik with Admin Rights"""; Flags: runhidden
 
 [InstallDelete]
+Type: files; Name: "{app}\bass.dll"
+Type: files; Name: "{app}\basswasapi.dll"
 Type: files; Name: "{app}\Qt5*.dll"
 Type: files; Name: "{app}\libcrypto*.dll"
 Type: files; Name: "{app}\libssl*.dll"

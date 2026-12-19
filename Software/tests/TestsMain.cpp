@@ -16,6 +16,7 @@
 #include "PluginHardeningTest.hpp"
 #include "WindowsPowerThrottlingTest.hpp"
 #include "SoundVisualizerTest.hpp"
+#include "PrismatikFftTest.hpp"
 #include "SessionStateTrackerTest.hpp"
 #include "DDuplRecoveryTest.hpp"
 #include "HdrToneMappingTest.hpp"
@@ -53,6 +54,7 @@ int main(int argc, char *argv[])
 	tests.append(new PluginHardeningTest());
 	tests.append(new WindowsPowerThrottlingTest());
 	tests.append(new SoundVisualizerTest());
+	tests.append(new PrismatikFftTest());
 	tests.append(new SessionStateTrackerTest());
 	tests.append(new DDuplRecoveryTest());
 	tests.append(new HdrToneMappingTest());
