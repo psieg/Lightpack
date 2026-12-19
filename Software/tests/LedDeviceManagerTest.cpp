@@ -192,6 +192,7 @@ void MockLedDevice::updateDeviceSettings()
 void LedDeviceManagerTest::initTestCase()
 {
 	qRegisterMetaType<QList<QRgb>>("QList<QRgb>");
+	qRegisterMetaType<SystemSession::Status>("SystemSession::Status");
 	static QTemporaryDir s_configDir;
 	QVERIFY(s_configDir.isValid());
 	Settings::Initialize(s_configDir.path(), false);
@@ -1041,6 +1042,9 @@ void LedDeviceManagerTest::testPrepareForSleepSyncFlushesOffAndCloseBeforeReturn
 	QSignalSpy ioSpy(mgr, &LedDeviceManager::ioDeviceSuccess);
 	QVERIFY(QMetaObject::invokeMethod(mgr, "init", Qt::BlockingQueuedConnection));
 	QTRY_VERIFY_WITH_TIMEOUT(openSpy.count() == 1 && ioSpy.count() >= 1, 2000);
+	QVERIFY(QMetaObject::invokeMethod(mgr, [mgr]() {
+		mgr->m_cmdTimeoutMs = 5000;
+	}, Qt::BlockingQueuedConnection));
 
 	const QList<QRgb> white = { qRgb(255, 255, 255) };
 	const QList<QRgb> red = { qRgb(255, 0, 0) };
@@ -1052,6 +1056,11 @@ void LedDeviceManagerTest::testPrepareForSleepSyncFlushesOffAndCloseBeforeReturn
 	QVERIFY(QMetaObject::invokeMethod(mgr, "setColors", Qt::QueuedConnection, Q_ARG(QList<QRgb>, white)));
 	QVERIFY(dev->setColorsEnteredSem.tryAcquire(1, 1000));
 	QVERIFY(QMetaObject::invokeMethod(mgr, "setColors", Qt::QueuedConnection, Q_ARG(QList<QRgb>, red)));
+	bool redQueued = false;
+	QVERIFY(QMetaObject::invokeMethod(mgr, [mgr, &redQueued]() {
+		redQueued = mgr->m_cmdQueue.contains(LedDeviceCommands::SetColors);
+	}, Qt::BlockingQueuedConnection));
+	QVERIFY(redQueued);
 
 	std::atomic<bool> offLedsEntered{ false };
 	{
@@ -1062,7 +1071,8 @@ void LedDeviceManagerTest::testPrepareForSleepSyncFlushesOffAndCloseBeforeReturn
 			timer.start();
 			while (!syncWaiting && !QThread::currentThread()->isInterruptionRequested() && timer.elapsed() < 1000) {
 				QMetaObject::invokeMethod(mgr, [mgr, &syncWaiting]() {
-					syncWaiting = (mgr->m_backlightStatus == Backlight::StatusOff
+					syncWaiting = (mgr->m_isPreparingForSleep
+						&& mgr->m_backlightStatus == Backlight::StatusOff
 						&& mgr->m_cmdQueue.contains(LedDeviceCommands::OffLeds));
 				}, Qt::BlockingQueuedConnection);
 				if (!syncWaiting)
@@ -1171,8 +1181,21 @@ void LedDeviceManagerTest::testPrepareForSleepSyncFlushesOffAndCloseBeforeReturn
 	offLedsEntered.store(false);
 	{
 		ReleaserThreadGuard releaser{ nullptr, dev };
-		releaser.thread = QThread::create([dev, &offLedsEntered]() {
-			QThread::msleep(20);
+		releaser.thread = QThread::create([mgr, dev, &offLedsEntered]() {
+			bool syncWaiting = false;
+			QElapsedTimer timer;
+			timer.start();
+			while (!syncWaiting && !QThread::currentThread()->isInterruptionRequested() && timer.elapsed() < 1000) {
+				QMetaObject::invokeMethod(mgr, [mgr, &syncWaiting]() {
+					syncWaiting = (mgr->m_isPreparingForSleep
+						&& mgr->m_backlightStatus == Backlight::StatusOff
+						&& mgr->m_cmdQueue.contains(LedDeviceCommands::OffLeds));
+				}, Qt::BlockingQueuedConnection);
+				if (!syncWaiting)
+					QThread::msleep(1);
+			}
+			if (!syncWaiting || QThread::currentThread()->isInterruptionRequested())
+				return;
 			dev->holdSetColors.store(false);
 			dev->setColorsReleaseSem.release();
 			offLedsEntered.store(dev->offLedsEnteredSem.tryAcquire(1, 1000));
@@ -1294,6 +1317,44 @@ void LedDeviceManagerTest::testPrepareForSleepSyncBoundedTimeoutWhenStalled()
 
 		dev->holdOffLeds.store(false);
 		dev->offLedsReleaseSem.release();
+		QTRY_VERIFY_WITH_TIMEOUT(dev->eventsSnapshot().contains(QStringLiteral("close")), 1000);
+		const QStringList events = dev->eventsSnapshot();
+		QCOMPARE(events.count(QStringLiteral("offLeds")), 1);
+		QVERIFY(events.indexOf(QStringLiteral("close")) > events.indexOf(QStringLiteral("offLeds")));
+	}
+
+	// 4. Fallback onSessionChange(Sleeping) preserves pending queued OffLeds even when KeepLightsOnAfterSuspend is true
+	{
+		struct RestoreSuspendSetting {
+			bool prev;
+			~RestoreSuspendSetting() { Settings::setKeepLightsOnAfterSuspend(prev); }
+		} restore{ Settings::isKeepLightsOnAfterSuspend() };
+		Settings::setKeepLightsOnAfterSuspend(true);
+
+		MockLedDevice *dev = new MockLedDevice();
+		TestableLedDeviceManager mgr(dev);
+		mgr.m_cmdTimeoutMs = 5000;
+
+		QSignalSpy openSpy(&mgr, &LedDeviceManager::openDeviceSuccess);
+		QSignalSpy ioSpy(&mgr, &LedDeviceManager::ioDeviceSuccess);
+		mgr.init();
+		QTRY_VERIFY(openSpy.count() == 1 && ioSpy.count() >= 1 && mgr.m_linkState == LedDeviceManager::LinkState::Ready);
+
+		dev->takeEvents();
+		dev->holdSetColors.store(true);
+		const QList<QRgb> green = { qRgb(0, 255, 0) };
+		mgr.setColors(green);
+		QVERIFY(dev->setColorsEnteredSem.tryAcquire(1, 1000));
+		mgr.switchOffLeds();
+		QVERIFY(mgr.m_cmdQueue.contains(LedDeviceCommands::OffLeds));
+
+		mgr.onSessionChange(SystemSession::Status::Sleeping);
+		QVERIFY(mgr.m_isSleeping);
+		QCOMPARE(mgr.m_linkState, LedDeviceManager::LinkState::Closed);
+		QCOMPARE(mgr.m_backlightStatus, Backlight::StatusOff);
+
+		dev->holdSetColors.store(false);
+		dev->setColorsReleaseSem.release();
 		QTRY_VERIFY_WITH_TIMEOUT(dev->eventsSnapshot().contains(QStringLiteral("close")), 1000);
 		const QStringList events = dev->eventsSnapshot();
 		QCOMPARE(events.count(QStringLiteral("offLeds")), 1);

@@ -310,14 +310,19 @@ void AbstractLedDeviceSerial::flushSerialOutput(QSerialPort *port, int timeoutMs
 	flushTimer.start();
 	while (m_serialDevice == port && port->isOpen() && port->bytesToWrite() > 0) {
 		const qint64 remaining = timeoutMs - flushTimer.elapsed();
-		if (remaining <= 0 || !waitForSerialBytesWritten(port, static_cast<int>(remaining)))
+		if (remaining <= 0)
 			break;
+		if (!waitForSerialBytesWritten(port, static_cast<int>(remaining))) {
+			if (port->error() == QSerialPort::TimeoutError)
+				port->clearError();
+			break;
+		}
 	}
 }
 
 void AbstractLedDeviceSerial::onSerialError(quint64 generation, QSerialPort::SerialPortError error)
 {
-	if (error == QSerialPort::NoError)
+	if (error == QSerialPort::NoError || error == QSerialPort::TimeoutError)
 		return;
 
 	if (generation != m_portGeneration || m_serialDevice == nullptr)

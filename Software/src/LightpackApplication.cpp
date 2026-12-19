@@ -201,6 +201,7 @@ void LightpackApplication::initializeAll()
 	qRegisterMetaType<Backlight::Status>("Backlight::Status");
 	qRegisterMetaType<DeviceLocked::DeviceLockStatus>("DeviceLocked::DeviceLockStatus");
 	qRegisterMetaType< QList<Plugin*> >("QList<Plugin*>");
+	qRegisterMetaType<SystemSession::Status>("SystemSession::Status");
 
 
 	if (Settings::isBacklightEnabled())
