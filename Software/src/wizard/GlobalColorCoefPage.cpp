@@ -167,6 +167,10 @@ bool GlobalColorCoefPage::validatePage()
 		Settings::setLedCoefBlue(id, widget->getCoefBlue());
 	}
 
+	for (QVariantMap::const_iterator it = _transSettings->zonePlacementValues.constBegin();
+		 it != _transSettings->zonePlacementValues.constEnd(); ++it)
+		Settings::setValue(it.key(), it.value());
+
 	cleanupPage();
 	return true;
 }
