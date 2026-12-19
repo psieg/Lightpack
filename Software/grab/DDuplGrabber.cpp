@@ -632,6 +632,7 @@ bool DDuplGrabber::pollPendingThreadCommand()
 
 bool DDuplGrabber::runThreadCommand(DWORD timeout) {
 	DWORD errorcode;
+	const DDuplGrabberThreadCommand command = m_worker->command;
 	ResetEvent(m_worker->threadReturnEvent);
 	m_threadCommandPending = true;
 	SetEvent(m_worker->threadEvent);
@@ -641,7 +642,7 @@ bool DDuplGrabber::runThreadCommand(DWORD timeout) {
 		return true;
 	}
 	else {
-		qWarning(Q_FUNC_INFO " couldn't execute thread command: %x %x", m_worker->command, errorcode);
+		qWarning(Q_FUNC_INFO " couldn't execute thread command: %x %x", command, errorcode);
 		return false;
 	}
 }
@@ -651,6 +652,7 @@ void DDuplGrabber::startGrabbing()
 	m_grabbingRequested = true;
 	if (pollPendingThreadCommand()) {
 		m_pendingDisplayReset.store(true);
+		GrabberBase::startGrabbing();
 	} else {
 		m_worker->lastRetryCheck = 0;
 		m_lastEmptyOutputCheck = 0;
@@ -659,9 +661,9 @@ void DDuplGrabber::startGrabbing()
 			m_worker->state = LostAccess;
 			m_worker->adaptersDirty = true;
 		}
+		if (m_worker->state != Unavailable)
+			GrabberBase::startGrabbing();
 	}
-	if (m_worker->state != Unavailable)
-		GrabberBase::startGrabbing();
 }
 
 void DDuplGrabber::stopGrabbing()
