@@ -988,6 +988,7 @@ void LedDeviceManagerTest::testPrepareForSleepSyncFlushesOffAndCloseBeforeReturn
 {
 	MockLedDevice *dev = new MockLedDevice();
 	auto *mgr = new TestableLedDeviceManager(dev);
+	mgr->m_cmdTimeoutMs = 5000;
 	QThread mgrThread;
 	dev->moveToThread(&mgrThread);
 	mgr->moveToThread(&mgrThread);
@@ -1042,9 +1043,6 @@ void LedDeviceManagerTest::testPrepareForSleepSyncFlushesOffAndCloseBeforeReturn
 	QSignalSpy ioSpy(mgr, &LedDeviceManager::ioDeviceSuccess);
 	QVERIFY(QMetaObject::invokeMethod(mgr, "init", Qt::BlockingQueuedConnection));
 	QTRY_VERIFY_WITH_TIMEOUT(openSpy.count() == 1 && ioSpy.count() >= 1, 2000);
-	QVERIFY(QMetaObject::invokeMethod(mgr, [mgr]() {
-		mgr->m_cmdTimeoutMs = 5000;
-	}, Qt::BlockingQueuedConnection));
 
 	const QList<QRgb> white = { qRgb(255, 255, 255) };
 	const QList<QRgb> red = { qRgb(255, 0, 0) };
