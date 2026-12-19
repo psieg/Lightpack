@@ -83,6 +83,7 @@ HEADERS += \
     ../src/LedDeviceVirtual.hpp \
     ../src/LedDeviceManager.hpp \
     ../src/SystemSession.hpp \
+    ../src/SessionStateTracker.hpp \
     ../src/TimeEvaluations.hpp \
     ../src/WindowsPowerThrottling.hpp \
     ../src/SoundVisualizer.hpp \
@@ -93,7 +94,8 @@ HEADERS += \
     LedDeviceSerialTest.hpp \
     PluginHardeningTest.hpp \
     WindowsPowerThrottlingTest.hpp \
-    SoundVisualizerTest.hpp
+    SoundVisualizerTest.hpp \
+    SessionStateTrackerTest.hpp
 
 SOURCES += \
     ../src/ApiServerSetColorTask.cpp \
@@ -128,7 +130,8 @@ SOURCES += \
     LedDeviceManagerTest.cpp \
     LedDeviceSerialTest.cpp \
     WindowsPowerThrottlingTest.cpp \
-    SoundVisualizerTest.cpp
+    SoundVisualizerTest.cpp \
+    SessionStateTrackerTest.cpp
 
 win32{
     HEADERS += \

@@ -75,6 +75,7 @@ public slots:
 	void onDx9GrabberEnabledChanged(bool state);
 #endif
 	void start(bool isGrabEnabled);
+	void setSessionPaused(bool isPaused);
 	void ledDeviceCallSuccess(bool isSuccess);
 	void ledDeviceOpenSuccess(bool isSuccess);
 	void settingsProfileChanged(const QString &profileName);
@@ -108,6 +109,8 @@ private:
 	void clearColorsNew();
 	void clearColorsCurrent();
 	void initLedWidgets(int numberOfLeds);
+	bool shouldGrab() const;
+	bool updateGrabberRunningState();
 
 private:
 	QList<GrabberBase*> m_grabbers;
@@ -140,6 +143,7 @@ private:
 	bool m_avgColorsOnAllLeds;
 	bool m_isGrabbingStarted{ false };
 	bool m_isGrabbingSuspendedDueToDeviceError{ false };
+	bool m_isGrabbingPausedBySession{ false };
 	int m_overBrighten;
 	bool m_isApplyBlueLightReduction;
 	bool m_isApplyColorTemperature;

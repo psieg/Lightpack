@@ -162,7 +162,6 @@ void LightpackApplication::initializeAll()
 	setQuitOnLastWindowClosed(false);
 
 	m_noGui = false;
-	m_isSessionLocked = false;
 
 	processCommandLineArguments();
 
@@ -403,99 +402,42 @@ void LightpackApplication::quitFromWizard(int result)
 
 void LightpackApplication::onSessionChange(SystemSession::Status change)
 {
-	switch (change)
+	if (change == SystemSession::Status::Ending)
 	{
-		case SystemSession::Status::Ending:
-			prepareForShutdown();
-			break;
-		case SystemSession::Status::Locking:
-			if (!m_isSessionLocked)
-				m_isLightsWereOnBeforeLock = m_backlightStatus && !m_isLightsTurnedOffBySessionChange;
-
-			if (!SettingsScope::Settings::isKeepLightsOnAfterLock())
-			{
-				if (m_ledDeviceManager)
-					QMetaObject::invokeMethod(m_ledDeviceManager, "switchOffLeds", Qt::QueuedConnection);
-				m_isLightsTurnedOffBySessionChange = true;
-			}
-			DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Sleeping, isSessionLocked:" << m_isSessionLocked << "isLightsWereOnBeforeLock:" << m_isLightsWereOnBeforeLock << "isLightsTurnedOffBySessionChange : " << m_isLightsTurnedOffBySessionChange;
-			m_isSessionLocked = true;
-			break;
-		case SystemSession::Status::Unlocking:
-			DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Unlocking, isSessionLocked:" << m_isSessionLocked << "isLightsWereOnBeforeLock:" << m_isLightsWereOnBeforeLock;
-			if ((m_isSessionLocked && !SettingsScope::Settings::isKeepLightsOnAfterLock() && m_isLightsWereOnBeforeLock)
-				|| (m_isSuspending && !SettingsScope::Settings::isKeepLightsOnAfterSuspend() && m_isLightsWereOnBeforeSuspend))
-			{
-				if (m_ledDeviceManager)
-					QMetaObject::invokeMethod(m_ledDeviceManager, "switchOnLeds", Qt::QueuedConnection);
-				m_isLightsTurnedOffBySessionChange = false;
-			}
-			m_isSessionLocked = false;
-			m_isSuspending = false;
-			break;
-		case SystemSession::Status::Sleeping:
-			if (!m_isSuspending)
-				m_isLightsWereOnBeforeSuspend = m_backlightStatus && !m_isLightsTurnedOffBySessionChange;
-
-			if (!SettingsScope::Settings::isKeepLightsOnAfterSuspend())
-			{
-				if (m_ledDeviceManager)
-					QMetaObject::invokeMethod(m_ledDeviceManager, "switchOffLeds", Qt::QueuedConnection);
-				m_isLightsTurnedOffBySessionChange = true;
-			}
-
-			DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Sleeping, isSuspending:" << m_isSuspending << "isLightsWereOnBeforeSuspend:" << m_isLightsWereOnBeforeSuspend << "isLightsTurnedOffBySessionChange : " << m_isLightsTurnedOffBySessionChange;
-			m_isSuspending = true;
-			break;
-		case SystemSession::Status::Resuming:
-			DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Resuming, isSuspending:" << m_isSuspending << "isLightsWereOnBeforeSuspend:" << m_isLightsWereOnBeforeSuspend;
-
-			if (m_isSuspending && !SettingsScope::Settings::isKeepLightsOnAfterSuspend() && m_isLightsWereOnBeforeSuspend)
-			{
-				if (m_ledDeviceManager)
-					QMetaObject::invokeMethod(m_ledDeviceManager, "switchOnLeds", Qt::QueuedConnection);
-				m_isLightsTurnedOffBySessionChange = false;
-			}
-
-			m_isSuspending = false;
-			break;
-		case SystemSession::Status::ResumingAutomatic:
-			// Unattended wake (e.g. wake timer / Modern Standby): LedDeviceManager
-			// reopens the device, while LEDs stay off until interactive resume
-			// (Resuming, DisplayOn, or Unlocking).
-			DEBUG_LOW_LEVEL << Q_FUNC_INFO << "ResumingAutomatic, isSuspending:" << m_isSuspending;
-			break;
-		case SystemSession::Status::DisplayOff:
-			if (!m_isDisplayOff)
-				m_isLightsWereOnBeforeDisplaySleep = m_backlightStatus && !m_isLightsTurnedOffBySessionChange;
-
-			if (!SettingsScope::Settings::isKeepLightsOnAfterScreenOff())
-			{
-				if (m_ledDeviceManager)
-					QMetaObject::invokeMethod(m_ledDeviceManager, "switchOffLeds", Qt::QueuedConnection);
-				m_isLightsTurnedOffBySessionChange = true;
-			}
-			m_isDisplayOff = true;
-			break;
-		case SystemSession::Status::DisplayOn:
-		{
-			const bool keepOffWhileLocked = m_isSessionLocked && !SettingsScope::Settings::isKeepLightsOnAfterLock();
-			if (!keepOffWhileLocked
-				&& ((m_isDisplayOff && !SettingsScope::Settings::isKeepLightsOnAfterScreenOff() && m_isLightsWereOnBeforeDisplaySleep)
-					|| (m_isSuspending && !SettingsScope::Settings::isKeepLightsOnAfterSuspend() && m_isLightsWereOnBeforeSuspend)))
-			{
-				if (m_ledDeviceManager)
-					QMetaObject::invokeMethod(m_ledDeviceManager, "switchOnLeds", Qt::QueuedConnection);
-				m_isLightsTurnedOffBySessionChange = false;
-			}
-			m_isDisplayOff = false;
-			if (!keepOffWhileLocked)
-				m_isSuspending = false;
-			break;
-		}
-		case SystemSession::Status::DisplayDimmed:
-			break;
+		prepareForShutdown();
+		return;
 	}
+
+	SessionStateTracker::Policy policy;
+	policy.keepLightsOnAfterLock = SettingsScope::Settings::isKeepLightsOnAfterLock();
+	policy.keepLightsOnAfterSuspend = SettingsScope::Settings::isKeepLightsOnAfterSuspend();
+	policy.keepLightsOnAfterScreenOff = SettingsScope::Settings::isKeepLightsOnAfterScreenOff();
+#ifdef Q_OS_MACOS
+	policy.pauseGrabbingOnLock = true;
+#endif
+
+	const SessionStateTracker::TransitionResult result = m_sessionState.onSessionChange(
+		change,
+		m_backlightStatus != Backlight::StatusOff,
+		policy);
+
+	if (m_ledDeviceManager)
+	{
+		if (result.ledAction == SessionStateTracker::LedAction::SwitchOff)
+			QMetaObject::invokeMethod(m_ledDeviceManager, "switchOffLeds", Qt::QueuedConnection);
+		else if (result.ledAction == SessionStateTracker::LedAction::SwitchOn)
+			QMetaObject::invokeMethod(m_ledDeviceManager, "switchOnLeds", Qt::QueuedConnection);
+	}
+
+	if (m_grabManager)
+		m_grabManager->setSessionPaused(result.shouldPauseGrabbing);
+
+	DEBUG_LOW_LEVEL << Q_FUNC_INFO << "change:" << change
+					<< "isSessionLocked:" << m_sessionState.isSessionLocked()
+					<< "isSuspending:" << m_sessionState.isSuspending()
+					<< "isDisplayOff:" << m_sessionState.isDisplayOff()
+					<< "shouldPauseGrabbing:" << result.shouldPauseGrabbing
+					<< "isLightsTurnedOffBySessionChange:" << m_sessionState.isLightsTurnedOffBySessionChange();
 }
 
 void LightpackApplication::processCommandLineArguments()
