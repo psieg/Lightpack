@@ -114,6 +114,7 @@ struct DDuplScreenData
 	DXGI_MAPPED_RECT surfaceMap;
 };
 
+namespace {
 	void freeScreenList(QList<GrabbedScreen>& screens)
 	{
 		for (GrabbedScreen& screen : screens)
