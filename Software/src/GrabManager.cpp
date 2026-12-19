@@ -692,9 +692,15 @@ void GrabManager::applyScreenGeometryChanges()
 		DEBUG_LOW_LEVEL << Q_FUNC_INFO << "new values [" << i << "]" << "x =" << x << "y =" << y << "w =" << width << "h =" << height;
 	}
 
+	bool anyScreenGeometryChanged = false;
 	for (QScreen *screen : screens) {
-		m_lastScreenGeometry.insert(screen, screen->geometry());
+		const QRect geom = screen->geometry();
+		if (m_lastScreenGeometry.value(screen) != geom)
+			anyScreenGeometryChanged = true;
+		m_lastScreenGeometry.insert(screen, geom);
 	}
+	if (anyScreenGeometryChanged)
+		emit changeScreen();
 }
 
 void GrabManager::initGrabbers()
@@ -715,6 +721,7 @@ void GrabManager::initGrabbers()
 	DDuplGrabber* dDuplGrabber = new DDuplGrabber(NULL, m_grabberContext);
 	m_grabbers[Grab::GrabberTypeDDupl] = initGrabber(dDuplGrabber);
 	connect(this, &GrabManager::onSessionChange, dDuplGrabber, &DDuplGrabber::onSessionChange);
+	connect(this, &GrabManager::changeScreen, dDuplGrabber, &DDuplGrabber::onDisplayChange);
 #endif
 
 #ifdef X11_GRAB_SUPPORT

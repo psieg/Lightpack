@@ -17,6 +17,7 @@
 #include "WindowsPowerThrottlingTest.hpp"
 #include "SoundVisualizerTest.hpp"
 #include "SessionStateTrackerTest.hpp"
+#include "DDuplRecoveryTest.hpp"
 #include "debug.h"
 
 #include <iostream>
@@ -52,6 +53,7 @@ int main(int argc, char *argv[])
 	tests.append(new WindowsPowerThrottlingTest());
 	tests.append(new SoundVisualizerTest());
 	tests.append(new SessionStateTrackerTest());
+	tests.append(new DDuplRecoveryTest());
 #if !defined(Q_OS_WIN) && !defined(Q_OS_MACOS) && defined(PULSEAUDIO_SUPPORT)
 	tests.append(new PulseAudioSoundManagerTest());
 #endif

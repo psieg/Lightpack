@@ -86,6 +86,7 @@ HEADERS += \
     include/ColorProvider.hpp \
     include/GrabberContext.hpp \
     include/BlueLightReduction.hpp \
+    include/DDuplRecoveryPolicy.hpp \
     $${GRABBERS_HEADERS}
 
 SOURCES += \

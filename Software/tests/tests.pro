@@ -64,6 +64,7 @@ HEADERS += \
     ../src/LightpackCommandLineParser.hpp \
     ../src/WizardWaitHelper.hpp \
     ../grab/include/calculations.hpp \
+    ../grab/include/DDuplRecoveryPolicy.hpp \
     ../math/include/PrismatikMath.hpp \
     SettingsWindowMockup.hpp \
     GrabCalculationTest.hpp \
@@ -95,7 +96,8 @@ HEADERS += \
     PluginHardeningTest.hpp \
     WindowsPowerThrottlingTest.hpp \
     SoundVisualizerTest.hpp \
-    SessionStateTrackerTest.hpp
+    SessionStateTrackerTest.hpp \
+    DDuplRecoveryTest.hpp
 
 SOURCES += \
     ../src/ApiServerSetColorTask.cpp \
@@ -131,7 +133,8 @@ SOURCES += \
     LedDeviceSerialTest.cpp \
     WindowsPowerThrottlingTest.cpp \
     SoundVisualizerTest.cpp \
-    SessionStateTrackerTest.cpp
+    SessionStateTrackerTest.cpp \
+    DDuplRecoveryTest.cpp
 
 win32{
     HEADERS += \
