@@ -47,8 +47,11 @@ done
 # restore exec permissions (stripped by the loop above)
 chmod +x "$debdir/DEBIAN/postinst"
 
-# update MD5 sums
-hashdeep -r "$debdir/usr" > "$debdir/DEBIAN/md5sums"
+# update MD5 sums (sort file entries for deterministic control.tar ordering)
+hashdeep -r "$debdir/usr" > "$debdir/DEBIAN/md5sums.tmp"
+grep -E '^(%%%%|##)' "$debdir/DEBIAN/md5sums.tmp" > "$debdir/DEBIAN/md5sums"
+grep -vE '^(%%%%|##)' "$debdir/DEBIAN/md5sums.tmp" | LC_ALL=C sort -t, -k4 >> "$debdir/DEBIAN/md5sums"
+rm -f "$debdir/DEBIAN/md5sums.tmp"
 chmod 0644 "$debdir/DEBIAN/md5sums"
 
 # build package in format "name_version_arch.deb"
