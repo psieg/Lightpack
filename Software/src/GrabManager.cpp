@@ -715,6 +715,7 @@ void GrabManager::initGrabbers()
 	DDuplGrabber* dDuplGrabber = new DDuplGrabber(NULL, m_grabberContext);
 	m_grabbers[Grab::GrabberTypeDDupl] = initGrabber(dDuplGrabber);
 	connect(this, &GrabManager::onSessionChange, dDuplGrabber, &DDuplGrabber::onSessionChange);
+	connect(this, &GrabManager::changeScreen, dDuplGrabber, &DDuplGrabber::onDisplayChange);
 #endif
 
 #ifdef X11_GRAB_SUPPORT

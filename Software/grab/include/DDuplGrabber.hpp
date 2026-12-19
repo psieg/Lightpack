@@ -25,6 +25,7 @@
 #pragma once
 
 #include <GrabberBase.hpp>
+#include "DDuplRecoveryPolicy.hpp"
 #ifdef DDUPL_GRAB_SUPPORT
 
 #if !defined NOMINMAX
@@ -36,23 +37,16 @@
 #endif
 
 #include <windows.h>
+#include <atomic>
 
-// Forward declaration of IDXGIAdapter1 to avoid including dxgi here
+// Forward declarations of DXGI interfaces to avoid including dxgi here
 #include <comdef.h>
+MIDL_INTERFACE("770aae78-f26f-4dba-a829-253c83d1b387") IDXGIFactory1;
+_COM_SMARTPTR_TYPEDEF(IDXGIFactory1, __uuidof(IDXGIFactory1));
 MIDL_INTERFACE("29038f61-3839-4626-91fd-086879011a05") IDXGIAdapter1;
 _COM_SMARTPTR_TYPEDEF(IDXGIAdapter1, __uuidof(IDXGIAdapter1));
 namespace SystemSession {
 	enum Status : int;
-};
-enum DDuplGrabberState
-{
-	Uninitialized,
-	Ready,
-	Allocated,
-	LostAccess,
-	AccessDeniedDesktop,
-	AccessDeniedDuplication,
-	Unavailable
 };
 enum DDuplGrabberThreadCommand
 {
@@ -70,8 +64,11 @@ public:
 
 	DECLARE_GRABBER_NAME("DDuplGrabber")
 
+	void startGrabbing() override;
+
 public slots:
 	void onSessionChange(SystemSession::Status change);
+	void onDisplayChange();
 
 protected slots:
 	virtual GrabResult grabScreens();
@@ -85,15 +82,25 @@ protected slots:
 
 protected:
 	bool init();
+	bool ensureInitialized();
+	bool ensureAdaptersCurrent();
 	bool recreateAdapters();
+	bool pollPendingThreadCommand();
 	void freeScreens();
 	GrabResult returnBlackBuffer();
 	bool runThreadCommand(DWORD timeout);
 
 private:
+	IDXGIFactory1Ptr m_factory;
 	QList<IDXGIAdapter1Ptr> m_adapters;
+	QList<ScreenInfo> m_cachedScreensWithWidgets;
 	DDuplGrabberState m_state;
-	DWORD m_accessDeniedLastCheck;
+	ULONGLONG m_lastRetryCheck;
+	ULONGLONG m_lastEmptyOutputCheck;
+	bool m_adaptersDirty;
+	bool m_dllsInitialized;
+	bool m_threadCommandPending;
+	std::atomic<bool> m_pendingDisplayReset;
 
 	FARPROC m_createDXGIFactory1Func;
 	FARPROC m_D3D11CreateDeviceFunc;
