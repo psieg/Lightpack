@@ -16,6 +16,8 @@ struct FakePortStats
 {
 	std::atomic<qint64> pendingBytes{ 0 };
 	std::atomic<int> closeCount{ 0 };
+	std::atomic<int> waitForBytesWrittenCalls{ 0 };
+	std::atomic<qint64> pendingBytesAtClose{ -1 };
 	std::atomic<bool> destroyed{ false };
 	QMutex packetsMutex;
 	QList<QByteArray> writtenPackets;
@@ -74,6 +76,7 @@ public:
 
 	std::atomic<bool> nextAllowOpen{ true };
 	std::atomic<bool> nextAllowConfigure{ true };
+	std::atomic<bool> drainOnWaitForBytesWritten{ false };
 	std::atomic<int> clearOutputCount{ 0 };
 
 protected:
@@ -81,6 +84,7 @@ protected:
 	bool openSerialPort(QSerialPort *port) override;
 	bool configureSerialPort(QSerialPort *port) override;
 	void clearSerialOutput(QSerialPort *port) override;
+	bool waitForSerialBytesWritten(QSerialPort *port, int msecs) override;
 
 private:
 	QMutex m_portsMutex;
@@ -148,6 +152,8 @@ private Q_SLOTS:
 	void testBytesWrittenProgressPreventsSpuriousWatchdog();
 	void testArdulightFramingAndStallWatchdog();
 	void testEndToEndManagerRecoveryAfterSerialStall();
+	void testSwitchOffAndCloseFlushPendingSerialBytesBeforeClose();
+	void testEndToEndSleepSyncFlushesSerialBeforeClose();
 
 private:
 	SupportedDevices::DeviceType m_prevConnectedDevice{ SupportedDevices::DefaultDeviceType };

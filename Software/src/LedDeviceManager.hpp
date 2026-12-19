@@ -53,6 +53,13 @@ public:
 	*/
 	Q_INVOKABLE void switchOffLedsSync(int timeoutMs = 1000);
 
+	/*!
+		Flushes LED switch-off (if requested or already pending) and closes the
+		device on its worker thread, waiting up to \a timeoutMs total so OS sleep
+		notifications do not return before the device has finished.
+	*/
+	Q_INVOKABLE void prepareForSleepSync(bool switchOff, int timeoutMs = 1000);
+
 signals:
 	void openDeviceSuccess(bool isSuccess);
 	void ioDeviceSuccess(bool isSuccess);

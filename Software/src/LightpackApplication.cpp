@@ -421,16 +421,25 @@ void LightpackApplication::onSessionChange(SystemSession::Status change)
 		m_backlightStatus != Backlight::StatusOff,
 		policy);
 
-	if (m_ledDeviceManager)
+	if (change == SystemSession::Status::Sleeping)
 	{
-		if (result.ledAction == SessionStateTracker::LedAction::SwitchOff)
-			QMetaObject::invokeMethod(m_ledDeviceManager, "switchOffLeds", Qt::QueuedConnection);
-		else if (result.ledAction == SessionStateTracker::LedAction::SwitchOn)
-			QMetaObject::invokeMethod(m_ledDeviceManager, "switchOnLeds", Qt::QueuedConnection);
+		if (m_grabManager)
+			m_grabManager->setSessionPaused(result.shouldPauseGrabbing);
+		prepareForSleep(result.ledAction == SessionStateTracker::LedAction::SwitchOff);
 	}
+	else
+	{
+		if (m_ledDeviceManager)
+		{
+			if (result.ledAction == SessionStateTracker::LedAction::SwitchOff)
+				QMetaObject::invokeMethod(m_ledDeviceManager, "switchOffLeds", Qt::QueuedConnection);
+			else if (result.ledAction == SessionStateTracker::LedAction::SwitchOn)
+				QMetaObject::invokeMethod(m_ledDeviceManager, "switchOnLeds", Qt::QueuedConnection);
+		}
 
-	if (m_grabManager)
-		m_grabManager->setSessionPaused(result.shouldPauseGrabbing);
+		if (m_grabManager)
+			m_grabManager->setSessionPaused(result.shouldPauseGrabbing);
+	}
 
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << "change:" << change
 					<< "isSessionLocked:" << m_sessionState.isSessionLocked()
@@ -834,6 +843,27 @@ void LightpackApplication::initGrabManager()
 			connect(m_soundManager, &SoundManagerBase::visualizerFrametime,	m_settingsWindow, &SettingsWindow::refreshAmbilightEvaluated, Qt::QueuedConnection);
 	}
 #endif
+}
+
+void LightpackApplication::prepareForSleep(bool shouldSwitchOff)
+{
+	DEBUG_LOW_LEVEL << Q_FUNC_INFO << "shouldSwitchOff:" << shouldSwitchOff;
+
+	if (m_ledDeviceManager
+		&& m_ledDeviceManagerThread
+		&& m_ledDeviceManagerThread->isRunning())
+	{
+		if (QThread::currentThread() == m_ledDeviceManagerThread) {
+			m_ledDeviceManager->prepareForSleepSync(shouldSwitchOff, 1000);
+		} else {
+			QMetaObject::invokeMethod(
+				m_ledDeviceManager,
+				"prepareForSleepSync",
+				Qt::BlockingQueuedConnection,
+				Q_ARG(bool, shouldSwitchOff),
+				Q_ARG(int, 1000));
+		}
+	}
 }
 
 void LightpackApplication::prepareForShutdown()
