@@ -32,6 +32,8 @@ public:
 private Q_SLOTS:
 	void testRetryBackoffPolicies();
 	void testAdapterRefreshAndAllocatedInvalidation();
+	void testEnsureAdapterBackoffOrchestration();
+	void testCooldownHelper();
 	void testPermanentVsTransientDuplicateOutputErrors();
 	void testSessionResetTriggers();
 	void testBlackBufferLayoutMatchesArgbPitch();

@@ -85,6 +85,64 @@ void DDuplRecoveryTest::testAdapterRefreshAndAllocatedInvalidation()
 	QCOMPARE(DDuplRecovery::shouldRefreshAdapters(LostAccess, true, true, false, 1016, 1000), true);
 }
 
+void DDuplRecoveryTest::testEnsureAdapterBackoffOrchestration()
+{
+	using DDuplRecovery::AdapterEnsureAction;
+
+	// AccessDeniedDesktop + empty adapters: repeatedly polling every ~16ms must stay in DeferBackoff
+	// without resetting lastFailureMs until the 1000ms window elapses.
+	std::uint64_t lastFailureMs = 1000;
+	for (std::uint64_t t : { 1000ULL, 1016ULL, 1500ULL, 1999ULL }) {
+		const auto action = DDuplRecovery::planAdapterEnsure(
+			AccessDeniedDesktop, true, false, true, t, lastFailureMs);
+		QCOMPARE(action, AdapterEnsureAction::DeferBackoff);
+	}
+	QCOMPARE(DDuplRecovery::planAdapterEnsure(
+		AccessDeniedDesktop, true, false, true, 2000ULL, lastFailureMs), AdapterEnsureAction::RefreshNow);
+
+	// AccessDeniedDuplication + empty adapters: 5000ms window
+	QCOMPARE(DDuplRecovery::planAdapterEnsure(
+		AccessDeniedDuplication, true, false, true, 1016ULL, 1000ULL), AdapterEnsureAction::DeferBackoff);
+	QCOMPARE(DDuplRecovery::planAdapterEnsure(
+		AccessDeniedDuplication, true, false, true, 5999ULL, 1000ULL), AdapterEnsureAction::DeferBackoff);
+	QCOMPARE(DDuplRecovery::planAdapterEnsure(
+		AccessDeniedDuplication, true, false, true, 6000ULL, 1000ULL), AdapterEnsureAction::RefreshNow);
+
+	// TransientError + empty adapters: 5000ms window
+	QCOMPARE(DDuplRecovery::planAdapterEnsure(
+		TransientError, true, false, true, 1016ULL, 1000ULL), AdapterEnsureAction::DeferBackoff);
+	QCOMPARE(DDuplRecovery::planAdapterEnsure(
+		TransientError, true, false, true, 5999ULL, 1000ULL), AdapterEnsureAction::DeferBackoff);
+	QCOMPARE(DDuplRecovery::planAdapterEnsure(
+		TransientError, true, false, true, 6000ULL, 1000ULL), AdapterEnsureAction::RefreshNow);
+
+	// Backoff states with existing adapters inside backoff keep using existing adapters
+	QCOMPARE(DDuplRecovery::planAdapterEnsure(
+		AccessDeniedDesktop, true, true, false, 1500ULL, 1000ULL), AdapterEnsureAction::UseExisting);
+	QCOMPARE(DDuplRecovery::planAdapterEnsure(
+		AccessDeniedDuplication, true, true, false, 2000ULL, 1000ULL), AdapterEnsureAction::UseExisting);
+
+	// Allocated uses existing when clean & current, refreshes immediately when dirty or stale
+	QCOMPARE(DDuplRecovery::planAdapterEnsure(
+		Allocated, false, true, false, 1000ULL, 0ULL), AdapterEnsureAction::UseExisting);
+	QCOMPARE(DDuplRecovery::planAdapterEnsure(
+		Allocated, true, true, false, 1000ULL, 0ULL), AdapterEnsureAction::RefreshNow);
+	QCOMPARE(DDuplRecovery::planAdapterEnsure(
+		Allocated, false, false, false, 1000ULL, 0ULL), AdapterEnsureAction::RefreshNow);
+
+	// Unavailable never refreshes
+	QCOMPARE(DDuplRecovery::planAdapterEnsure(
+		Unavailable, true, false, true, 100000ULL, 0ULL), AdapterEnsureAction::DeferBackoff);
+}
+
+void DDuplRecoveryTest::testCooldownHelper()
+{
+	QCOMPARE(DDuplRecovery::shouldRetryCooldown(1000ULL, 0ULL, 5000ULL), true);
+	QCOMPARE(DDuplRecovery::shouldRetryCooldown(5999ULL, 1000ULL, 5000ULL), false);
+	QCOMPARE(DDuplRecovery::shouldRetryCooldown(6000ULL, 1000ULL, 5000ULL), true);
+	QCOMPARE(DDuplRecovery::shouldRetryCooldown(500ULL, 1000ULL, 5000ULL), false);
+}
+
 void DDuplRecoveryTest::testPermanentVsTransientDuplicateOutputErrors()
 {
 	// E_NOTIMPL is permanent
@@ -176,4 +234,11 @@ void DDuplRecoveryTest::testBlackBufferLayoutEdgeCasesAndRotation()
 	const auto inverted = DDuplRecovery::calculateBlackBufferLayout(1920, 1080, 3, 2);
 	QCOMPARE(inverted.width, 240);
 	QCOMPARE(inverted.height, 135);
+
+	// DXGI_MODE_ROTATION_ROTATE90 maps to grabScreen.rotation = 3
+	const auto rotate90 = DDuplRecovery::calculateBlackBufferLayout(1920, 1080, 3, 3);
+	QCOMPARE(rotate90.width, 135);
+	QCOMPARE(rotate90.height, 240);
+	QCOMPARE(rotate90.bytesPerRow, static_cast<std::size_t>(540));
+	QCOMPARE(rotate90.totalBytes, static_cast<std::size_t>(240 * 540));
 }

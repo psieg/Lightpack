@@ -38,13 +38,8 @@
 
 #include <windows.h>
 #include <atomic>
+#include <memory>
 
-// Forward declarations of DXGI interfaces to avoid including dxgi here
-#include <comdef.h>
-MIDL_INTERFACE("770aae78-f26f-4dba-a829-253c83d1b387") IDXGIFactory1;
-_COM_SMARTPTR_TYPEDEF(IDXGIFactory1, __uuidof(IDXGIFactory1));
-MIDL_INTERFACE("29038f61-3839-4626-91fd-086879011a05") IDXGIAdapter1;
-_COM_SMARTPTR_TYPEDEF(IDXGIAdapter1, __uuidof(IDXGIAdapter1));
 namespace SystemSession {
 	enum Status : int;
 };
@@ -54,6 +49,7 @@ enum DDuplGrabberThreadCommand
 	Reallocate
 };
 
+struct DDuplWorkerState;
 
 class DDuplGrabber : public GrabberBase
 {
@@ -65,6 +61,8 @@ public:
 	DECLARE_GRABBER_NAME("DDuplGrabber")
 
 	void startGrabbing() override;
+	void stopGrabbing() override;
+	bool isGrabbingStarted() const override;
 
 public slots:
 	void onSessionChange(SystemSession::Status change);
@@ -73,7 +71,6 @@ public slots:
 protected slots:
 	virtual GrabResult grabScreens();
 	virtual bool reallocate(const QList< ScreenInfo > &grabScreens);
-	bool _reallocate(const QList< ScreenInfo > &grabScreens, bool noRecursion = false);
 
 	virtual QList< ScreenInfo > * screensWithWidgets(QList< ScreenInfo > * result, const QList<GrabWidget *> &grabWidgets);
 	QList< ScreenInfo > * __screensWithWidgets(QList< ScreenInfo > * result, const QList<GrabWidget *> &grabWidgets, bool noRecursion = false);
@@ -83,36 +80,22 @@ protected slots:
 protected:
 	bool init();
 	bool ensureInitialized();
-	bool ensureAdaptersCurrent();
-	bool recreateAdapters();
 	bool pollPendingThreadCommand();
+	void commitWorkerReallocateResult();
 	void freeScreens();
 	GrabResult returnBlackBuffer();
 	bool runThreadCommand(DWORD timeout);
 
 private:
-	IDXGIFactory1Ptr m_factory;
-	QList<IDXGIAdapter1Ptr> m_adapters;
+	std::shared_ptr<DDuplWorkerState> m_worker;
 	QList<ScreenInfo> m_cachedScreensWithWidgets;
-	DDuplGrabberState m_state;
-	ULONGLONG m_lastRetryCheck;
 	ULONGLONG m_lastEmptyOutputCheck;
-	bool m_adaptersDirty;
+	ULONGLONG m_lastNullMonitorCheck;
 	bool m_dllsInitialized;
 	bool m_threadCommandPending;
+	bool m_grabbingRequested;
 	std::atomic<bool> m_pendingDisplayReset;
-
-	FARPROC m_createDXGIFactory1Func;
-	FARPROC m_D3D11CreateDeviceFunc;
-	HMODULE m_dxgiDll;
-	HMODULE m_d3d11Dll;
-
-	friend DWORD WINAPI DDuplGrabberThreadProc(LPVOID arg);
 	HANDLE m_thread;
-	HANDLE m_threadEvent, m_threadReturnEvent;
-	DDuplGrabberThreadCommand m_threadCommand;
-	QList<ScreenInfo> m_threadReallocateArg;
-	bool m_threadReallocateResult;
 	bool m_isSessionLocked;
 };
 

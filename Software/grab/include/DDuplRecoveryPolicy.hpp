@@ -96,6 +96,41 @@ inline bool shouldRefreshAdapters(
 	return true;
 }
 
+enum class AdapterEnsureAction
+{
+	UseExisting,
+	DeferBackoff,
+	RefreshNow
+};
+
+inline AdapterEnsureAction planAdapterEnsure(
+	DDuplGrabberState state,
+	bool adaptersDirty,
+	bool factoryCurrent,
+	bool adaptersEmpty,
+	std::uint64_t nowMs,
+	std::uint64_t lastFailureMs)
+{
+	if (state == Unavailable)
+		return AdapterEnsureAction::DeferBackoff;
+
+	const bool needsRefresh = adaptersDirty || !factoryCurrent || adaptersEmpty;
+	if (!needsRefresh)
+		return AdapterEnsureAction::UseExisting;
+
+	if (shouldRefreshAdapters(state, adaptersDirty, factoryCurrent, adaptersEmpty, nowMs, lastFailureMs))
+		return AdapterEnsureAction::RefreshNow;
+
+	return adaptersEmpty ? AdapterEnsureAction::DeferBackoff : AdapterEnsureAction::UseExisting;
+}
+
+inline bool shouldRetryCooldown(std::uint64_t nowMs, std::uint64_t lastCheckMs, std::uint64_t cooldownMs)
+{
+	if (lastCheckMs == 0)
+		return true;
+	return nowMs >= lastCheckMs && (nowMs - lastCheckMs) >= cooldownMs;
+}
+
 inline bool isPermanentDuplicateOutputError(std::int32_t hr)
 {
 	// E_NOTIMPL indicates Desktop Duplication is fundamentally unsupported

@@ -32,6 +32,9 @@
 #include <dxgi1_2.h>
 #include <d3d11.h>
 #include <algorithm>
+#include <memory>
+_COM_SMARTPTR_TYPEDEF(IDXGIFactory1, __uuidof(IDXGIFactory1));
+_COM_SMARTPTR_TYPEDEF(IDXGIAdapter1, __uuidof(IDXGIAdapter1));
 _COM_SMARTPTR_TYPEDEF(IDXGIOutput, __uuidof(IDXGIOutput));
 _COM_SMARTPTR_TYPEDEF(IDXGIOutput1, __uuidof(IDXGIOutput1));
 _COM_SMARTPTR_TYPEDEF(IDXGIOutputDuplication, __uuidof(IDXGIOutputDuplication));
@@ -111,47 +114,365 @@ struct DDuplScreenData
 	DXGI_MAPPED_RECT surfaceMap;
 };
 
-DWORD WINAPI DDuplGrabberThreadProc(LPVOID arg) {
-	DDuplGrabber* _this = (DDuplGrabber*)arg;
-	DWORD errorcode;
-
-	while (true) {
-		if (WAIT_OBJECT_0 == (errorcode = WaitForSingleObject(_this->m_threadEvent, INFINITE))) {
-			switch (_this->m_threadCommand) {
-			case Exit:
-				SetEvent(_this->m_threadReturnEvent);
-				return 0;
-			case Reallocate:
-				_this->m_threadReallocateResult = _this->_reallocate(_this->m_threadReallocateArg);
-				break;
+	void freeScreenList(QList<GrabbedScreen>& screens)
+	{
+		for (GrabbedScreen& screen : screens)
+		{
+			if (screen.imgData != NULL)
+			{
+				DDuplScreenData* screenData = (DDuplScreenData*)screen.associatedData;
+				if (!screenData || screenData->textureCopy == nullptr)
+					free((void*)screen.imgData);// if we don't have a texture we have a manually allocated black frame
+				screen.imgData = NULL;
+				screen.imgDataSize = 0;
 			}
-			SetEvent(_this->m_threadReturnEvent);
+
+			if (screen.associatedData != NULL)
+			{
+				delete (DDuplScreenData*)screen.associatedData;
+				screen.associatedData = NULL;
+			}
+
+			screen.scale = 1.0;
+			screen.bytesPerRow = 0;
 		}
+
+		screens.clear();
 	}
+}
+
+struct DDuplWorkerState
+{
+	~DDuplWorkerState()
+	{
+		// Release screen COM interfaces, adapters, and factory before closing events and unloading DLLs.
+		freeScreenList(builtScreens);
+		adapters.clear();
+		factory = nullptr;
+
+		if (threadEvent)
+			CloseHandle(threadEvent);
+		if (threadReturnEvent)
+			CloseHandle(threadReturnEvent);
+
+		if (dxgiDll)
+			FreeLibrary(dxgiDll);
+		if (d3d11Dll)
+			FreeLibrary(d3d11Dll);
+	}
+
+	HANDLE threadEvent{NULL};
+	HANDLE threadReturnEvent{NULL};
+	HMODULE dxgiDll{NULL};
+	HMODULE d3d11Dll{NULL};
+	FARPROC createDXGIFactory1Func{NULL};
+	FARPROC d3d11CreateDeviceFunc{NULL};
+	IDXGIFactory1Ptr factory{nullptr};
+	QList<IDXGIAdapter1Ptr> adapters;
+	DDuplGrabberThreadCommand command{Exit};
+	QList<ScreenInfo> reallocateArg;
+	QList<GrabbedScreen> builtScreens;
+	bool reallocateResult{false};
+	DDuplGrabberState state{Uninitialized};
+	ULONGLONG lastRetryCheck{0};
+	bool adaptersDirty{false};
+	std::atomic<bool> cancelRequested{false};
+};
+
+namespace {
+	bool recreateAdaptersOnState(DDuplWorkerState& ws)
+	{
+		ws.adapters.clear();
+		ws.factory = nullptr;
+
+		if (!ws.createDXGIFactory1Func) {
+			ws.adaptersDirty = true;
+			return false;
+		}
+
+		IDXGIFactory1Ptr factory;
+		HRESULT hr = ((CreateDXGIFactory1Func)ws.createDXGIFactory1Func)(__uuidof(IDXGIFactory1), (void**)&factory);
+		if (FAILED(hr) || !factory)
+		{
+			qCritical(Q_FUNC_INFO " Failed to CreateDXGIFactory1: 0x%X", hr);
+			ws.adaptersDirty = true;
+			return false;
+		}
+
+		IDXGIAdapter1Ptr adapter;
+		HRESULT enumHr = S_OK;
+		for (int i = 0; SUCCEEDED(enumHr = factory->EnumAdapters1(i, &adapter)); i++)
+		{
+			DXGI_ADAPTER_DESC1 desc;
+			if (FAILED(adapter->GetDesc1(&desc)))
+				continue;
+			DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Found Adapter: " << QString::fromWCharArray(desc.Description);
+			ws.adapters.push_back(adapter);
+		}
+		if (enumHr != DXGI_ERROR_NOT_FOUND) {
+			qWarning(Q_FUNC_INFO " EnumAdapters1 stopped unexpectedly: 0x%X", enumHr);
+		}
+
+		if (ws.adapters.isEmpty()) {
+			qWarning(Q_FUNC_INFO " No DXGI adapters enumerated");
+			ws.adaptersDirty = true;
+			return false;
+		}
+
+		ws.factory = factory;
+		ws.adaptersDirty = false;
+		ws.state = DDuplRecovery::stateAfterAdapterRefresh(ws.state);
+		return true;
+	}
+
+	bool ensureAdaptersReadyOnState(DDuplWorkerState& ws, QList<GrabbedScreen>* screensToFreeOnFailure)
+	{
+		const ULONGLONG nowMs = GetTickCount64();
+		const bool factoryCurrent = (ws.factory && ws.factory->IsCurrent() == TRUE);
+		const auto action = DDuplRecovery::planAdapterEnsure(
+			ws.state, ws.adaptersDirty, factoryCurrent, ws.adapters.isEmpty(), nowMs, ws.lastRetryCheck);
+		if (action == DDuplRecovery::AdapterEnsureAction::UseExisting) {
+			if (ws.state == Uninitialized)
+				ws.state = Ready;
+			return true;
+		}
+		if (action == DDuplRecovery::AdapterEnsureAction::DeferBackoff) {
+			// Do not call freeScreens() or overwrite ws.lastRetryCheck while waiting for backoff to expire.
+			return false;
+		}
+		if (!recreateAdaptersOnState(ws)) {
+			if (screensToFreeOnFailure)
+				freeScreenList(*screensToFreeOnFailure);
+			if (ws.state != AccessDeniedDesktop && ws.state != AccessDeniedDuplication)
+				ws.state = TransientError;
+			ws.lastRetryCheck = nowMs;
+			return false;
+		}
+		if (ws.state == Uninitialized)
+			ws.state = Ready;
+		return true;
+	}
+
+	// Must be called from DDuplGrabberThreadProc !
+	bool reallocateOnState(DDuplWorkerState& ws, const QList< ScreenInfo > &grabScreens, bool noRecursion = false)
+	{
+		if (!ensureAdaptersReadyOnState(ws, &ws.builtScreens))
+			return false;
+
+		freeScreenList(ws.builtScreens);
+
+		HDESK screensaverDesk = OpenInputDesktop(0, true, DESKTOP_SWITCHDESKTOP);
+		if (!screensaverDesk) {
+			DWORD err = GetLastError();
+
+			if (err == ERROR_ACCESS_DENIED) {
+				// fake success, see grabScreens
+				ws.state = AccessDeniedDesktop;
+				ws.lastRetryCheck = GetTickCount64();
+				qWarning(Q_FUNC_INFO " Access to input desktop denied, retry later");
+				return true;
+			} else {
+				ws.state = TransientError;
+				ws.lastRetryCheck = GetTickCount64();
+				ws.adaptersDirty = true;
+				qCritical(Q_FUNC_INFO " Failed to open input desktop: %x", err);
+				return false;
+			}
+		}
+
+		BOOL success = SetThreadDesktop(screensaverDesk);
+		DWORD setDesktopErr = success ? ERROR_SUCCESS : GetLastError();
+		CloseDesktop(screensaverDesk);
+		if (!success) {
+			ws.state = TransientError;
+			ws.lastRetryCheck = GetTickCount64();
+			qCritical(Q_FUNC_INFO " Failed to set grab desktop: %x", setDesktopErr);
+			return false;
+		}
+
+		const auto alreadyMatched = [&ws](HMONITOR monitor) {
+			for (const GrabbedScreen& built : ws.builtScreens) {
+				if (built.screenInfo.handle == monitor)
+					return true;
+			}
+			return false;
+		};
+
+		for (const IDXGIAdapter1Ptr& adapter : ws.adapters)
+		{
+			if (ws.builtScreens.size() == grabScreens.size())
+				break;
+
+			ID3D11DevicePtr device;
+			ID3D11DeviceContextPtr context;
+			IDXGIOutputPtr output;
+			HRESULT outHr = S_OK;
+			for (int i = 0; SUCCEEDED(outHr = adapter->EnumOutputs(i, &output)); i++)
+			{
+				if (ws.builtScreens.size() == grabScreens.size())
+					break;
+
+				DXGI_OUTPUT_DESC outputDesc;
+				if (FAILED(output->GetDesc(&outputDesc)))
+					continue;
+
+				if (!outputDesc.AttachedToDesktop || outputDesc.Monitor == NULL)
+					continue;
+
+				for (const ScreenInfo& screenInfo : grabScreens)
+				{
+					if (screenInfo.handle != outputDesc.Monitor || alreadyMatched(outputDesc.Monitor))
+						continue;
+
+					if (!device) {
+						D3D_FEATURE_LEVEL featureLevel;
+						HRESULT devHr = ((D3D11CreateDeviceFunc)ws.d3d11CreateDeviceFunc)(
+							adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &device, &featureLevel, &context);
+						if (FAILED(devHr))
+						{
+							qCritical(Q_FUNC_INFO " Failed to create D3D11 device: 0x%X", devHr);
+							freeScreenList(ws.builtScreens);
+							if (!noRecursion && recreateAdaptersOnState(ws))
+								return reallocateOnState(ws, grabScreens, true);
+							ws.state = TransientError;
+							ws.lastRetryCheck = GetTickCount64();
+							return false;
+						}
+					}
+
+					IDXGIOutput1Ptr output1;
+					HRESULT hr = output->QueryInterface(IID_IDXGIOutput1, (void**)&output1);
+					if (FAILED(hr))
+					{
+						qCritical(Q_FUNC_INFO " Failed to cast output to IDXGIOutput1: 0x%X", hr);
+						freeScreenList(ws.builtScreens);
+						if (!noRecursion && recreateAdaptersOnState(ws))
+							return reallocateOnState(ws, grabScreens, true);
+						ws.state = TransientError;
+						ws.lastRetryCheck = GetTickCount64();
+						return false;
+					}
+
+					IDXGIOutputDuplicationPtr duplication;
+					hr = output1->DuplicateOutput(device, &duplication);
+					if (hr == E_ACCESSDENIED)
+					{
+						// fake success, see grabScreens
+						freeScreenList(ws.builtScreens);
+						ws.state = AccessDeniedDuplication;
+						ws.lastRetryCheck = GetTickCount64();
+						qWarning(Q_FUNC_INFO " Desktop Duplication not available, access denied, retry later");
+						return true;
+					}
+					else if (DDuplRecovery::isPermanentDuplicateOutputError(hr))
+					{
+						freeScreenList(ws.builtScreens);
+						ws.state = Unavailable;
+						qCritical(Q_FUNC_INFO " Desktop Duplication not supported on this OS/configuration (desktop 0x%p, 0x%X)", screenInfo.handle, hr);
+						return false;
+					}
+					else if (FAILED(hr))
+					{
+						freeScreenList(ws.builtScreens);
+						if (!noRecursion) {
+							qWarning(Q_FUNC_INFO " Failed to duplicate output (0x%X). Recreating adapters", hr);
+							if (recreateAdaptersOnState(ws))
+								return reallocateOnState(ws, grabScreens, true);
+						} else {
+							qCritical(Q_FUNC_INFO " Failed to duplicate output after adapter recreation: 0x%X", hr);
+						}
+						ws.state = TransientError;
+						ws.lastRetryCheck = GetTickCount64();
+						return false;
+					}
+
+					GrabbedScreen grabScreen;
+					grabScreen.imgData = (unsigned char *)NULL;
+					grabScreen.imgFormat = BufferFormatArgb;
+					grabScreen.screenInfo = screenInfo;
+					grabScreen.scale = 1.0;
+					switch (outputDesc.Rotation) {
+					case DXGI_MODE_ROTATION_ROTATE90:
+						grabScreen.rotation = 3; // If the screen is rotated 90, in the screen coordinates the image is rotated 270
+						break;
+					case DXGI_MODE_ROTATION_ROTATE180:
+						grabScreen.rotation = 2;
+						break;
+					case DXGI_MODE_ROTATION_ROTATE270:
+						grabScreen.rotation = 1; // If the screen is rotated 270, in the screen coordinates the image is rotated 90
+						break;
+					default:
+						grabScreen.rotation = 0;
+					}
+					grabScreen.bytesPerRow = 0;
+					grabScreen.associatedData = new DDuplScreenData(output, duplication, device, context);
+
+					ws.builtScreens.append(grabScreen);
+
+					break;
+				}
+			}
+			if (outHr != DXGI_ERROR_NOT_FOUND) {
+				qWarning(Q_FUNC_INFO " EnumOutputs stopped unexpectedly: 0x%X", outHr);
+			}
+		}
+
+		if (ws.builtScreens.size() != grabScreens.size()) {
+			qWarning() << Q_FUNC_INFO << "Matched" << ws.builtScreens.size() << "of" << grabScreens.size() << "DXGI outputs during reallocation";
+			freeScreenList(ws.builtScreens);
+			if (!noRecursion && recreateAdaptersOnState(ws))
+				return reallocateOnState(ws, grabScreens, true);
+			ws.state = TransientError;
+			ws.lastRetryCheck = GetTickCount64();
+			return false;
+		}
+
+		ws.state = Allocated;
+		ws.lastRetryCheck = 0;
+
+		return true;
+	}
+}
+
+DWORD WINAPI DDuplGrabberThreadProc(LPVOID arg) {
+	std::unique_ptr<std::shared_ptr<DDuplWorkerState>> argHolder(
+		reinterpret_cast<std::shared_ptr<DDuplWorkerState>*>(arg));
+	std::shared_ptr<DDuplWorkerState> state = *argHolder;
+	argHolder.reset();
+
+	while (!state->cancelRequested.load()) {
+		if (WAIT_OBJECT_0 != WaitForSingleObject(state->threadEvent, INFINITE))
+			break;
+		if (state->cancelRequested.load()) {
+			SetEvent(state->threadReturnEvent);
+			return 0;
+		}
+		switch (state->command) {
+		case Exit:
+			SetEvent(state->threadReturnEvent);
+			return 0;
+		case Reallocate:
+			state->reallocateResult = reallocateOnState(*state, state->reallocateArg);
+			break;
+		}
+		SetEvent(state->threadReturnEvent);
+		if (state->cancelRequested.load())
+			return 0;
+	}
+	return 0;
 }
 
 DDuplGrabber::DDuplGrabber(QObject * parent, GrabberContext *context)
 	: GrabberBase(parent, context),
-	m_factory(nullptr),
-	m_adapters(),
+	m_worker(std::make_shared<DDuplWorkerState>()),
 	m_cachedScreensWithWidgets(),
-	m_state(Uninitialized),
-	m_lastRetryCheck(0),
 	m_lastEmptyOutputCheck(0),
-	m_adaptersDirty(false),
+	m_lastNullMonitorCheck(0),
 	m_dllsInitialized(false),
 	m_threadCommandPending(false),
+	m_grabbingRequested(false),
 	m_pendingDisplayReset(false),
-	m_createDXGIFactory1Func(NULL),
-	m_D3D11CreateDeviceFunc(NULL),
-	m_dxgiDll(NULL),
-	m_d3d11Dll(NULL),
 	m_thread(NULL),
-	m_threadEvent(NULL),
-	m_threadReturnEvent(NULL),
-	m_threadCommand(Exit),
-	m_threadReallocateArg(),
-	m_threadReallocateResult(false),
 	m_isSessionLocked(false)
 {
 }
@@ -161,12 +482,12 @@ DDuplGrabber::~DDuplGrabber()
 	bool threadExitedCleanly = (m_thread == NULL);
 	if (m_thread) {
 		if (m_threadCommandPending) {
-			if (WAIT_OBJECT_0 == WaitForSingleObject(m_threadReturnEvent, THREAD_DESTRUCTION_WAIT_TIMEOUT)) {
+			if (WAIT_OBJECT_0 == WaitForSingleObject(m_worker->threadReturnEvent, THREAD_DESTRUCTION_WAIT_TIMEOUT)) {
 				m_threadCommandPending = false;
 			}
 		}
 		if (!m_threadCommandPending) {
-			m_threadCommand = Exit;
+			m_worker->command = Exit;
 			if (runThreadCommand(THREAD_DESTRUCTION_WAIT_TIMEOUT)) {
 				if (WAIT_OBJECT_0 == WaitForSingleObject(m_thread, THREAD_DESTRUCTION_WAIT_TIMEOUT)) {
 					threadExitedCleanly = true;
@@ -175,179 +496,124 @@ DDuplGrabber::~DDuplGrabber()
 		} else {
 			qWarning(Q_FUNC_INFO " worker thread still busy during destruction");
 		}
+		if (!threadExitedCleanly) {
+			m_worker->cancelRequested.store(true);
+			SetEvent(m_worker->threadEvent);
+			qWarning(Q_FUNC_INFO " detaching stuck worker thread via shared state on shutdown");
+		}
 		CloseHandle(m_thread);
 		m_thread = NULL;
 	}
 
-	if (threadExitedCleanly) {
-		freeScreens();
-
-		// release adapters and factory before unloading libraries
-		m_adapters.clear();
-		m_factory = nullptr;
-
-		if (m_threadEvent)
-			CloseHandle(m_threadEvent);
-		if (m_threadReturnEvent)
-			CloseHandle(m_threadReturnEvent);
-
-		if (m_dxgiDll)
-			FreeLibrary(m_dxgiDll);
-		if (m_d3d11Dll)
-			FreeLibrary(m_d3d11Dll);
-	} else {
-		qWarning(Q_FUNC_INFO " detaching stuck worker thread resources cleanly on shutdown");
-	}
+	// Release GUI-owned screen COM objects while m_worker still keeps dxgi.dll/d3d11.dll loaded.
+	freeScreens();
+	m_worker.reset();
 }
 
 bool DDuplGrabber::init()
 {
-	if (m_state == Unavailable)
+	if (m_worker->state == Unavailable)
 		return false;
 
 	if (!m_dllsInitialized) {
 		const ULONGLONG nowMs = GetTickCount64();
-		if (m_state == TransientError && !DDuplRecovery::shouldRetryAllocation(m_state, nowMs, m_lastRetryCheck))
+		if (m_worker->state == TransientError && !DDuplRecovery::shouldRetryAllocation(m_worker->state, nowMs, m_worker->lastRetryCheck))
 			return false;
 
 #ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
 #define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
 #endif
-		if (!m_dxgiDll)
-			m_dxgiDll = LoadLibraryExW(L"dxgi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-		if (!m_d3d11Dll)
-			m_d3d11Dll = LoadLibraryExW(L"d3d11.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-		if (!m_dxgiDll || !m_d3d11Dll) {
-			m_state = Unavailable;
+		if (!m_worker->dxgiDll)
+			m_worker->dxgiDll = LoadLibraryExW(L"dxgi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+		if (!m_worker->d3d11Dll)
+			m_worker->d3d11Dll = LoadLibraryExW(L"d3d11.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+		if (!m_worker->dxgiDll || !m_worker->d3d11Dll) {
+			m_worker->state = Unavailable;
+			m_timer->stop();
 			return false;
 		}
 
-		m_createDXGIFactory1Func = GetProcAddress(m_dxgiDll, "CreateDXGIFactory1");
-		m_D3D11CreateDeviceFunc = GetProcAddress(m_d3d11Dll, "D3D11CreateDevice");
-		if (!m_createDXGIFactory1Func || !m_D3D11CreateDeviceFunc) {
-			m_state = Unavailable;
+		m_worker->createDXGIFactory1Func = GetProcAddress(m_worker->dxgiDll, "CreateDXGIFactory1");
+		m_worker->d3d11CreateDeviceFunc = GetProcAddress(m_worker->d3d11Dll, "D3D11CreateDevice");
+		if (!m_worker->createDXGIFactory1Func || !m_worker->d3d11CreateDeviceFunc) {
+			m_worker->state = Unavailable;
+			m_timer->stop();
 			return false;
 		}
 
-		if (NULL == (m_threadEvent = CreateEventW(NULL, FALSE, FALSE, NULL))) {
+		if (NULL == (m_worker->threadEvent = CreateEventW(NULL, FALSE, FALSE, NULL))) {
 			qCritical(Q_FUNC_INFO " unable to create threadEvent");
-			m_state = TransientError;
-			m_lastRetryCheck = nowMs;
+			m_worker->state = TransientError;
+			m_worker->lastRetryCheck = nowMs;
 			return false;
 		}
 
-		if (NULL == (m_threadReturnEvent = CreateEventW(NULL, FALSE, FALSE, NULL))) {
+		if (NULL == (m_worker->threadReturnEvent = CreateEventW(NULL, FALSE, FALSE, NULL))) {
 			qCritical(Q_FUNC_INFO " unable to create threadReturnEvent");
-			CloseHandle(m_threadEvent);
-			m_threadEvent = NULL;
-			m_state = TransientError;
-			m_lastRetryCheck = nowMs;
+			CloseHandle(m_worker->threadEvent);
+			m_worker->threadEvent = NULL;
+			m_worker->state = TransientError;
+			m_worker->lastRetryCheck = nowMs;
 			return false;
 		}
 
-		if (NULL == (m_thread = CreateThread(NULL, 0, DDuplGrabberThreadProc, this, 0, NULL))) {
+		auto* threadArg = new std::shared_ptr<DDuplWorkerState>(m_worker);
+		if (NULL == (m_thread = CreateThread(NULL, 0, DDuplGrabberThreadProc, threadArg, 0, NULL))) {
+			delete threadArg;
 			qCritical(Q_FUNC_INFO " unable to create thread");
-			CloseHandle(m_threadEvent);
-			m_threadEvent = NULL;
-			CloseHandle(m_threadReturnEvent);
-			m_threadReturnEvent = NULL;
-			m_state = TransientError;
-			m_lastRetryCheck = nowMs;
+			CloseHandle(m_worker->threadEvent);
+			m_worker->threadEvent = NULL;
+			CloseHandle(m_worker->threadReturnEvent);
+			m_worker->threadReturnEvent = NULL;
+			m_worker->state = TransientError;
+			m_worker->lastRetryCheck = nowMs;
 			return false;
 		}
 
 		m_dllsInitialized = true;
 	}
 
-	if (!recreateAdapters()) {
-		m_state = TransientError;
-		m_lastRetryCheck = GetTickCount64();
+	if (!recreateAdaptersOnState(*m_worker)) {
+		m_worker->state = TransientError;
+		m_worker->lastRetryCheck = GetTickCount64();
 		return false;
 	}
 
-	m_state = Ready;
-	m_lastRetryCheck = 0;
+	m_worker->state = Ready;
+	m_worker->lastRetryCheck = 0;
 	return true;
 }
 
 bool DDuplGrabber::ensureInitialized()
 {
-	if (m_state == Unavailable)
+	if (m_worker->state == Unavailable)
 		return false;
 
-	const ULONGLONG nowMs = GetTickCount64();
 	if (!m_dllsInitialized)
 		return init();
 
-	if (m_state == TransientError && m_adapters.isEmpty() && !DDuplRecovery::shouldRetryAllocation(m_state, nowMs, m_lastRetryCheck))
-		return false;
-
-	if (!ensureAdaptersCurrent()) {
-		freeScreens();
-		if (m_state != AccessDeniedDesktop && m_state != AccessDeniedDuplication)
-			m_state = TransientError;
-		m_lastRetryCheck = nowMs;
-		return false;
-	}
-
-	if (m_state == Uninitialized)
-		m_state = Ready;
-
-	return true;
+	return ensureAdaptersReadyOnState(*m_worker, &_screensWithWidgets);
 }
 
-bool DDuplGrabber::ensureAdaptersCurrent()
+void DDuplGrabber::commitWorkerReallocateResult()
 {
-	const ULONGLONG nowMs = GetTickCount64();
-	const bool factoryCurrent = (m_factory && m_factory->IsCurrent() == TRUE);
-	if (!DDuplRecovery::shouldRefreshAdapters(m_state, m_adaptersDirty, factoryCurrent, m_adapters.isEmpty(), nowMs, m_lastRetryCheck))
-		return !m_adapters.isEmpty();
+	freeScreens();
+	_screensWithWidgets.swap(m_worker->builtScreens);
 
-	return recreateAdapters();
-}
-
-bool DDuplGrabber::recreateAdapters() {
-	m_adapters.clear();
-	m_factory = nullptr;
-
-	if (!m_createDXGIFactory1Func) {
-		m_adaptersDirty = true;
-		return false;
+	if (m_worker->state == Unavailable) {
+		m_timer->stop();
 	}
 
-	IDXGIFactory1Ptr factory;
-	HRESULT hr = ((CreateDXGIFactory1Func)m_createDXGIFactory1Func)(__uuidof(IDXGIFactory1), (void**)&factory);
-	if (FAILED(hr) || !factory)
-	{
-		qCritical(Q_FUNC_INFO " Failed to CreateDXGIFactory1: 0x%X", hr);
-		m_adaptersDirty = true;
-		return false;
+	if (m_pendingDisplayReset.exchange(false)) {
+		if (m_worker->state != Unavailable) {
+			m_worker->lastRetryCheck = 0;
+			m_lastEmptyOutputCheck = 0;
+			m_lastNullMonitorCheck = 0;
+			m_worker->adaptersDirty = true;
+			if (m_worker->state == Allocated || m_worker->state == TransientError || m_worker->state == AccessDeniedDesktop || m_worker->state == AccessDeniedDuplication)
+				m_worker->state = LostAccess;
+		}
 	}
-
-	IDXGIAdapter1Ptr adapter;
-	HRESULT enumHr = S_OK;
-	for (int i = 0; SUCCEEDED(enumHr = factory->EnumAdapters1(i, &adapter)); i++)
-	{
-		DXGI_ADAPTER_DESC1 desc;
-		if (FAILED(adapter->GetDesc1(&desc)))
-			continue;
-		DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Found Adapter: " << QString::fromWCharArray(desc.Description);
-		m_adapters.push_back(adapter);
-	}
-	if (enumHr != DXGI_ERROR_NOT_FOUND) {
-		qWarning(Q_FUNC_INFO " EnumAdapters1 stopped unexpectedly: 0x%X", enumHr);
-	}
-
-	if (m_adapters.isEmpty()) {
-		qWarning(Q_FUNC_INFO " No DXGI adapters enumerated");
-		m_adaptersDirty = true;
-		return false;
-	}
-
-	m_factory = factory;
-	m_adaptersDirty = false;
-	m_state = DDuplRecovery::stateAfterAdapterRefresh(m_state);
-	return true;
 }
 
 bool DDuplGrabber::pollPendingThreadCommand()
@@ -355,17 +621,9 @@ bool DDuplGrabber::pollPendingThreadCommand()
 	if (!m_threadCommandPending)
 		return false;
 
-	if (WAIT_OBJECT_0 == WaitForSingleObject(m_threadReturnEvent, 0)) {
+	if (WAIT_OBJECT_0 == WaitForSingleObject(m_worker->threadReturnEvent, 0)) {
 		m_threadCommandPending = false;
-		if (m_pendingDisplayReset.exchange(false)) {
-			if (m_state != Unavailable) {
-				m_lastRetryCheck = 0;
-				m_lastEmptyOutputCheck = 0;
-				m_adaptersDirty = true;
-				if (m_state == Allocated || m_state == TransientError || m_state == AccessDeniedDesktop || m_state == AccessDeniedDuplication)
-					m_state = LostAccess;
-			}
-		}
+		commitWorkerReallocateResult();
 		return false;
 	}
 	return true;
@@ -373,33 +631,47 @@ bool DDuplGrabber::pollPendingThreadCommand()
 
 bool DDuplGrabber::runThreadCommand(DWORD timeout) {
 	DWORD errorcode;
-	ResetEvent(m_threadReturnEvent);
+	ResetEvent(m_worker->threadReturnEvent);
 	m_threadCommandPending = true;
-	SetEvent(m_threadEvent);
+	SetEvent(m_worker->threadEvent);
 
-	if (WAIT_OBJECT_0 == (errorcode = WaitForSingleObject(m_threadReturnEvent, timeout))) {
+	if (WAIT_OBJECT_0 == (errorcode = WaitForSingleObject(m_worker->threadReturnEvent, timeout))) {
 		m_threadCommandPending = false;
 		return true;
 	}
 	else {
-		qWarning(Q_FUNC_INFO " couldn't execute thread command: %x %x", m_threadCommand, errorcode);
+		qWarning(Q_FUNC_INFO " couldn't execute thread command: %x %x", m_worker->command, errorcode);
 		return false;
 	}
 }
 
 void DDuplGrabber::startGrabbing()
 {
+	m_grabbingRequested = true;
 	if (pollPendingThreadCommand()) {
 		m_pendingDisplayReset.store(true);
 	} else {
-		m_lastRetryCheck = 0;
+		m_worker->lastRetryCheck = 0;
 		m_lastEmptyOutputCheck = 0;
-		if (m_state == TransientError || m_state == AccessDeniedDesktop || m_state == AccessDeniedDuplication) {
-			m_state = LostAccess;
-			m_adaptersDirty = true;
+		m_lastNullMonitorCheck = 0;
+		if (m_worker->state == TransientError || m_worker->state == AccessDeniedDesktop || m_worker->state == AccessDeniedDuplication) {
+			m_worker->state = LostAccess;
+			m_worker->adaptersDirty = true;
 		}
 	}
-	GrabberBase::startGrabbing();
+	if (m_worker->state != Unavailable)
+		GrabberBase::startGrabbing();
+}
+
+void DDuplGrabber::stopGrabbing()
+{
+	m_grabbingRequested = false;
+	GrabberBase::stopGrabbing();
+}
+
+bool DDuplGrabber::isGrabbingStarted() const
+{
+	return m_grabbingRequested || GrabberBase::isGrabbingStarted();
 }
 
 bool anyWidgetOnThisMonitor(HMONITOR monitor, const QList<GrabWidget *> &grabWidgets)
@@ -430,13 +702,16 @@ QList< ScreenInfo > * DDuplGrabber::__screensWithWidgets(QList< ScreenInfo > * r
 		return result;
 	}
 
-	if (m_state == Unavailable)
+	if (m_worker->state == Unavailable) {
+		if (m_timer->isActive())
+			m_timer->stop();
 		return result;
+	}
 
 	if (!ensureInitialized())
 		return result;
 
-	for (const IDXGIAdapter1Ptr& adapter : m_adapters)
+	for (const IDXGIAdapter1Ptr& adapter : m_worker->adapters)
 	{
 		IDXGIOutputPtr output;
 		HRESULT outHr = S_OK;
@@ -446,22 +721,29 @@ QList< ScreenInfo > * DDuplGrabber::__screensWithWidgets(QList< ScreenInfo > * r
 			if (FAILED(output->GetDesc(&outputDesc)))
 				continue;
 
+			if (!outputDesc.AttachedToDesktop)
+				continue;
+
 			if (outputDesc.Monitor == NULL) {
 				if (!noRecursion
-					&& m_state != TransientError
-					&& m_state != AccessDeniedDesktop
-					&& m_state != AccessDeniedDuplication)
+					&& m_worker->state != TransientError
+					&& m_worker->state != AccessDeniedDesktop
+					&& m_worker->state != AccessDeniedDuplication)
 				{
-					qWarning() << Q_FUNC_INFO << "Found a monitor with NULL handle. Recreating adapters";
-					if (recreateAdapters())
-						return __screensWithWidgets(result, grabWidgets, true);
-					freeScreens();
-					m_state = TransientError;
-					m_lastRetryCheck = GetTickCount64();
-					result->clear();
-					return result;
+					const ULONGLONG nowMs = GetTickCount64();
+					if (DDuplRecovery::shouldRetryCooldown(nowMs, m_lastNullMonitorCheck, DDuplRecovery::kTransientErrorRetryMs)) {
+						m_lastNullMonitorCheck = nowMs;
+						qWarning() << Q_FUNC_INFO << "Found an attached monitor with NULL handle. Recreating adapters";
+						if (recreateAdaptersOnState(*m_worker))
+							return __screensWithWidgets(result, grabWidgets, true);
+						freeScreens();
+						m_worker->state = TransientError;
+						m_worker->lastRetryCheck = nowMs;
+						result->clear();
+						return result;
+					}
 				}
-				qWarning() << Q_FUNC_INFO << "Found a monitor with NULL handle";
+				DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Skipping attached monitor with NULL handle";
 				continue;
 			}
 
@@ -484,17 +766,17 @@ QList< ScreenInfo > * DDuplGrabber::__screensWithWidgets(QList< ScreenInfo > * r
 	}
 
 	if (result->isEmpty() && !grabWidgets.isEmpty() && !noRecursion
-		&& m_state != TransientError && m_state != AccessDeniedDesktop && m_state != AccessDeniedDuplication)
+		&& m_worker->state != TransientError && m_worker->state != AccessDeniedDesktop && m_worker->state != AccessDeniedDuplication)
 	{
 		const ULONGLONG nowMs = GetTickCount64();
-		if (nowMs - m_lastEmptyOutputCheck >= DDuplRecovery::kTransientErrorRetryMs) {
+		if (DDuplRecovery::shouldRetryCooldown(nowMs, m_lastEmptyOutputCheck, DDuplRecovery::kTransientErrorRetryMs)) {
 			m_lastEmptyOutputCheck = nowMs;
 			qWarning() << Q_FUNC_INFO << "No matching DXGI outputs found for widgets; recreating adapters";
-			if (recreateAdapters())
+			if (recreateAdaptersOnState(*m_worker))
 				return __screensWithWidgets(result, grabWidgets, true);
 			freeScreens();
-			m_state = TransientError;
-			m_lastRetryCheck = nowMs;
+			m_worker->state = TransientError;
+			m_worker->lastRetryCheck = nowMs;
 			return result;
 		}
 	}
@@ -518,12 +800,13 @@ void DDuplGrabber::onSessionChange(SystemSession::Status change)
 	{
 		if (pollPendingThreadCommand()) {
 			m_pendingDisplayReset.store(true);
-		} else if (m_state != Unavailable) {
-			m_lastRetryCheck = 0;
+		} else if (m_worker->state != Unavailable) {
+			m_worker->lastRetryCheck = 0;
 			m_lastEmptyOutputCheck = 0;
-			m_adaptersDirty = true;
-			if (m_state == TransientError || m_state == AccessDeniedDesktop || m_state == AccessDeniedDuplication)
-				m_state = LostAccess;
+			m_lastNullMonitorCheck = 0;
+			m_worker->adaptersDirty = true;
+			if (m_worker->state == TransientError || m_worker->state == AccessDeniedDesktop || m_worker->state == AccessDeniedDuplication)
+				m_worker->state = LostAccess;
 		}
 	}
 }
@@ -535,15 +818,16 @@ void DDuplGrabber::onDisplayChange()
 		return;
 	}
 
-	if (m_state == Unavailable)
+	if (m_worker->state == Unavailable)
 		return;
 
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << "display change detected, invalidating DXGI adapters";
-	m_lastRetryCheck = 0;
+	m_worker->lastRetryCheck = 0;
 	m_lastEmptyOutputCheck = 0;
-	m_adaptersDirty = true;
-	if (m_state == Allocated || m_state == TransientError || m_state == AccessDeniedDesktop || m_state == AccessDeniedDuplication)
-		m_state = LostAccess;
+	m_lastNullMonitorCheck = 0;
+	m_worker->adaptersDirty = true;
+	if (m_worker->state == Allocated || m_worker->state == TransientError || m_worker->state == AccessDeniedDesktop || m_worker->state == AccessDeniedDuplication)
+		m_worker->state = LostAccess;
 }
 
 bool DDuplGrabber::isReallocationNeeded(const QList< ScreenInfo > &grabScreens) const
@@ -551,12 +835,12 @@ bool DDuplGrabber::isReallocationNeeded(const QList< ScreenInfo > &grabScreens) 
 	if (m_threadCommandPending)
 		return false;
 
-	if (m_state != Allocated)
+	if (m_worker->state != Allocated)
 	{
-		return DDuplRecovery::shouldRetryAllocation(m_state, GetTickCount64(), m_lastRetryCheck);
+		return DDuplRecovery::shouldRetryAllocation(m_worker->state, GetTickCount64(), m_worker->lastRetryCheck);
 	}
 
-	if (m_adaptersDirty || !m_factory || !m_factory->IsCurrent())
+	if (m_worker->adaptersDirty || !m_worker->factory || !m_worker->factory->IsCurrent())
 		return true;
 
 	if (GrabberBase::isReallocationNeeded(grabScreens))
@@ -572,28 +856,7 @@ bool DDuplGrabber::isReallocationNeeded(const QList< ScreenInfo > &grabScreens) 
 
 void DDuplGrabber::freeScreens()
 {
-	for (GrabbedScreen& screen : _screensWithWidgets)
-	{
-		if (screen.imgData != NULL)
-		{
-			DDuplScreenData* screenData = (DDuplScreenData*)screen.associatedData;
-			if (!screenData || screenData->textureCopy == nullptr)
-				free((void*)screen.imgData);// if we don't have a texture we have a manually allocated black frame
-			screen.imgData = NULL;
-			screen.imgDataSize = 0;
-		}
-
-		if (screen.associatedData != NULL)
-		{
-			delete (DDuplScreenData*)screen.associatedData;
-			screen.associatedData = NULL;
-		}
-
-		screen.scale = 1.0;
-		screen.bytesPerRow = 0;
-	}
-
-	_screensWithWidgets.clear();
+	freeScreenList(_screensWithWidgets);
 }
 
 bool DDuplGrabber::reallocate(const QList< ScreenInfo > &grabScreens)
@@ -603,184 +866,26 @@ bool DDuplGrabber::reallocate(const QList< ScreenInfo > &grabScreens)
 		return false;
 	}
 
-	// Reallocate on the dedicated thread to be able to SetThreadDesktop to the currently active input desktop
-	// once the duplication is created, it seems like it can be used from the normal thread.
-	m_threadCommand = Reallocate;
-	m_threadReallocateArg = grabScreens;
-	if (runThreadCommand(THREAD_REALLOCATE_WAIT_TIMEOUT)) {
-		if (m_pendingDisplayReset.exchange(false) && m_state != Unavailable) {
-			m_lastRetryCheck = 0;
-			m_lastEmptyOutputCheck = 0;
-			m_adaptersDirty = true;
-			if (m_state == Allocated || m_state == TransientError || m_state == AccessDeniedDesktop || m_state == AccessDeniedDuplication)
-				m_state = LostAccess;
-		}
-		return m_threadReallocateResult;
-	}
-
-	// Worker timed out and is still running _reallocate(): do NOT touch m_state or
-	// m_adapters here while the worker owns them; return false until it completes.
-	return false;
-}
-
-// Must be called from DDuplGrabberThreadProc !
-bool DDuplGrabber::_reallocate(const QList< ScreenInfo > &grabScreens, bool noRecursion)
-{
 	if (!ensureInitialized())
 		return false;
 
+	// Release old GUI-owned screen resources before waking the worker so neither thread shares COM objects.
 	freeScreens();
 
-	HDESK screensaverDesk = OpenInputDesktop(0, true, DESKTOP_SWITCHDESKTOP);
-	if (!screensaverDesk) {
-		DWORD err = GetLastError();
-
-		if (err == ERROR_ACCESS_DENIED) {
-			// fake success, see grabScreens
-			m_state = AccessDeniedDesktop;
-			m_lastRetryCheck = GetTickCount64();
-			qWarning(Q_FUNC_INFO " Access to input desktop denied, retry later");
-			return true;
-		} else {
-			m_state = TransientError;
-			m_lastRetryCheck = GetTickCount64();
-			m_adaptersDirty = true;
-			qCritical(Q_FUNC_INFO " Failed to open input desktop: %x", err);
-			return false;
-		}
+	// Reallocate on the dedicated thread to be able to SetThreadDesktop to the currently active input desktop
+	// once the duplication is created, it seems like it can be used from the normal thread.
+	m_worker->command = Reallocate;
+	m_worker->reallocateArg = grabScreens;
+	m_worker->reallocateResult = false;
+	freeScreenList(m_worker->builtScreens);
+	if (runThreadCommand(THREAD_REALLOCATE_WAIT_TIMEOUT)) {
+		commitWorkerReallocateResult();
+		return m_worker->reallocateResult;
 	}
 
-	BOOL success = SetThreadDesktop(screensaverDesk);
-	CloseDesktop(screensaverDesk);
-	if (!success) {
-		m_state = TransientError;
-		m_lastRetryCheck = GetTickCount64();
-		qCritical(Q_FUNC_INFO " Failed to set grab desktop: %x", GetLastError());
-		return false;
-	}
-
-	for (const IDXGIAdapter1Ptr& adapter : m_adapters)
-	{
-		ID3D11DevicePtr device;
-		ID3D11DeviceContextPtr context;
-		D3D_FEATURE_LEVEL featureLevel;
-		HRESULT hr = ((D3D11CreateDeviceFunc)m_D3D11CreateDeviceFunc)(adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &device, &featureLevel, &context);
-		if (FAILED(hr))
-		{
-			qCritical(Q_FUNC_INFO " Failed to create D3D11 device: 0x%X", hr);
-			freeScreens();
-			if (!noRecursion && recreateAdapters())
-				return _reallocate(grabScreens, true);
-			m_state = TransientError;
-			m_lastRetryCheck = GetTickCount64();
-			return false;
-		}
-
-		IDXGIOutputPtr output;
-		HRESULT outHr = S_OK;
-		for (int i = 0; SUCCEEDED(outHr = adapter->EnumOutputs(i, &output)); i++)
-		{
-			IDXGIOutput1Ptr output1;
-			hr = output->QueryInterface(IID_IDXGIOutput1, (void**)&output1);
-			if (FAILED(hr))
-			{
-				qCritical(Q_FUNC_INFO " Failed to cast output to IDXGIOutput1: 0x%X", hr);
-				freeScreens();
-				if (!noRecursion && recreateAdapters())
-					return _reallocate(grabScreens, true);
-				m_state = TransientError;
-				m_lastRetryCheck = GetTickCount64();
-				return false;
-			}
-
-			DXGI_OUTPUT_DESC outputDesc;
-			if (FAILED(output->GetDesc(&outputDesc)))
-				continue;
-
-			for (const ScreenInfo& screenInfo : grabScreens)
-			{
-				if (screenInfo.handle == outputDesc.Monitor)
-				{
-					IDXGIOutputDuplicationPtr duplication;
-					hr = output1->DuplicateOutput(device, &duplication);
-					if (hr == E_ACCESSDENIED)
-					{
-						// fake success, see grabScreens
-						freeScreens();
-						m_state = AccessDeniedDuplication;
-						m_lastRetryCheck = GetTickCount64();
-						qWarning(Q_FUNC_INFO " Desktop Duplication not available, access denied, retry later");
-						return true;
-					}
-					else if (DDuplRecovery::isPermanentDuplicateOutputError(hr))
-					{
-						freeScreens();
-						m_state = Unavailable;
-						qCritical(Q_FUNC_INFO " Desktop Duplication not supported on this OS/configuration (desktop 0x%p, 0x%X)", screenInfo.handle, hr);
-						return false;
-					}
-					else if (FAILED(hr))
-					{
-						freeScreens();
-						if (!noRecursion) {
-							qWarning(Q_FUNC_INFO " Failed to duplicate output (0x%X). Recreating adapters", hr);
-							if (recreateAdapters())
-								return _reallocate(grabScreens, true);
-						} else {
-							qCritical(Q_FUNC_INFO " Failed to duplicate output after adapter recreation: 0x%X", hr);
-						}
-						m_state = TransientError;
-						m_lastRetryCheck = GetTickCount64();
-						return false;
-					}
-
-					GrabbedScreen grabScreen;
-					grabScreen.imgData = (unsigned char *)NULL;
-					grabScreen.imgFormat = BufferFormatArgb;
-					grabScreen.screenInfo = screenInfo;
-					grabScreen.scale = 1.0;
-					switch (outputDesc.Rotation) {
-					case DXGI_MODE_ROTATION_ROTATE90:
-						grabScreen.rotation = 3; // If the screen is rotated 90, in the screen coordinates the image is rotated 270
-						break;
-					case DXGI_MODE_ROTATION_ROTATE180:
-						grabScreen.rotation = 2;
-						break;
-					case DXGI_MODE_ROTATION_ROTATE270:
-						grabScreen.rotation = 1; // If the screen is rotated 270, in the screen coordinates the image is rotated 90
-						break;
-					default:
-						grabScreen.rotation = 0;
-					}
-					grabScreen.bytesPerRow = 0;
-					grabScreen.associatedData = new DDuplScreenData(output, duplication, device, context);
-
-					_screensWithWidgets.append(grabScreen);
-
-					break;
-				}
-			}
-
-		}
-		if (outHr != DXGI_ERROR_NOT_FOUND) {
-			qWarning(Q_FUNC_INFO " EnumOutputs stopped unexpectedly: 0x%X", outHr);
-		}
-	}
-
-	if (_screensWithWidgets.size() != grabScreens.size()) {
-		qWarning() << Q_FUNC_INFO << "Matched" << _screensWithWidgets.size() << "of" << grabScreens.size() << "DXGI outputs during reallocation";
-		freeScreens();
-		if (!noRecursion && recreateAdapters())
-			return _reallocate(grabScreens, true);
-		m_state = TransientError;
-		m_lastRetryCheck = GetTickCount64();
-		return false;
-	}
-
-	m_state = Allocated;
-	m_lastRetryCheck = 0;
-
-	return true;
+	// Worker timed out and is still running reallocateOnState(): do NOT touch m_worker->state,
+	// adapters, or builtScreens here while the worker owns them; return false until it completes.
+	return false;
 }
 
 BufferFormat mapDXGIFormatToBufferFormat(DXGI_FORMAT format)
@@ -854,15 +959,15 @@ GrabResult DDuplGrabber::grabScreens()
 		return GrabResultFrameNotReady;
 	}
 
-	if (m_state != Allocated)
+	if (m_worker->state != Allocated)
 	{
-		if (m_state == AccessDeniedDuplication)
+		if (m_worker->state == AccessDeniedDuplication)
 		{
 			// If access to Desktop Duplication is denied, as far as we know 3D application is running
 			// Return black buffers and retry allocation in isReallocationNeeded
 			return returnBlackBuffer();
 		}
-		else if (m_state == AccessDeniedDesktop)
+		else if (m_worker->state == AccessDeniedDesktop)
 		{
 			// If access to the input desktop is denied, as far as we know a secure desktop is active
 			// Retry allocation in isReallocationNeeded
@@ -890,8 +995,8 @@ GrabResult DDuplGrabber::grabScreens()
 		{
 			if (screen.associatedData == NULL)
 			{
-				m_state = LostAccess;
-				m_adaptersDirty = true;
+				m_worker->state = LostAccess;
+				m_worker->adaptersDirty = true;
 				return GrabResultError;
 			}
 
@@ -910,15 +1015,15 @@ GrabResult DDuplGrabber::grabScreens()
 			{
 				// in theory, DXGI_ERROR_INVALID_CALL is returned if the frame was not released
 				// it also happens in conjunction with secure desktop (even though the frame was properly released)
-				m_state = LostAccess;
-				m_adaptersDirty = true;
+				m_worker->state = LostAccess;
+				m_worker->adaptersDirty = true;
 				DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Lost Access to desktop" << screen.screenInfo.handle << ":" << IntToPtr(0xffffffff & hr) << ", requesting realloc";
 				return GrabResultFrameNotReady;
 			}
 			else if (FAILED(hr))
 			{
-				m_state = LostAccess;
-				m_adaptersDirty = true;
+				m_worker->state = LostAccess;
+				m_worker->adaptersDirty = true;
 				qCritical(Q_FUNC_INFO " Failed to AcquireNextFrame: 0x%X", hr);
 				return GrabResultError;
 			}
@@ -935,8 +1040,8 @@ GrabResult DDuplGrabber::grabScreens()
 			hr = resource->QueryInterface(IID_ID3D11Texture2D, (void**)&texture);
 			if (FAILED(hr))
 			{
-				m_state = LostAccess;
-				m_adaptersDirty = true;
+				m_worker->state = LostAccess;
+				m_worker->adaptersDirty = true;
 				qCritical(Q_FUNC_INFO " Failed to cast resource to ID3D11Texture2D: 0x%X", hr);
 				return GrabResultError;
 			}
@@ -948,8 +1053,8 @@ GrabResult DDuplGrabber::grabScreens()
 			if ((screen.rotation % 2 == 0 && (desc.Width != screen.screenInfo.rect.width() || desc.Height != screen.screenInfo.rect.height()))
 				|| (screen.rotation % 2 == 1 && (desc.Height != screen.screenInfo.rect.width() || desc.Width != screen.screenInfo.rect.height())))
 			{
-				m_state = LostAccess;
-				m_adaptersDirty = true;
+				m_worker->state = LostAccess;
+				m_worker->adaptersDirty = true;
 				qCritical(Q_FUNC_INFO " Dimension mismatch: screen %d x %d, texture %d x %d",
 					screen.screenInfo.rect.width(),
 					screen.screenInfo.rect.height(),
@@ -994,8 +1099,8 @@ GrabResult DDuplGrabber::grabScreens()
 			hr = screenData->device->CreateTexture2D(&texDesc, NULL, &screenData->textureCopy);
 			if (FAILED(hr))
 			{
-				m_state = LostAccess;
-				m_adaptersDirty = true;
+				m_worker->state = LostAccess;
+				m_worker->adaptersDirty = true;
 				qCritical(Q_FUNC_INFO " Failed to CreateTexture2D: 0x%X", hr);
 				return GrabResultError;
 			}
@@ -1020,8 +1125,8 @@ GrabResult DDuplGrabber::grabScreens()
 				if (FAILED(hr))
 				{
 					screenData->textureCopy = nullptr;
-					m_state = LostAccess;
-					m_adaptersDirty = true;
+					m_worker->state = LostAccess;
+					m_worker->adaptersDirty = true;
 					qCritical(Q_FUNC_INFO " Failed to CreateTexture2D: 0x%X", hr);
 					return GrabResultError;
 				}
@@ -1030,8 +1135,8 @@ GrabResult DDuplGrabber::grabScreens()
 				if (FAILED(hr))
 				{
 					screenData->textureCopy = nullptr;
-					m_state = LostAccess;
-					m_adaptersDirty = true;
+					m_worker->state = LostAccess;
+					m_worker->adaptersDirty = true;
 					qCritical(Q_FUNC_INFO " Failed to CreateShaderResourceView: 0x%X", hr);
 					return GrabResultError;
 				}
@@ -1049,8 +1154,8 @@ GrabResult DDuplGrabber::grabScreens()
 			if (FAILED(hr))
 			{
 				screenData->textureCopy = nullptr;
-				m_state = LostAccess;
-				m_adaptersDirty = true;
+				m_worker->state = LostAccess;
+				m_worker->adaptersDirty = true;
 				qCritical(Q_FUNC_INFO " Failed to cast textureCopy to IID_IDXGISurface1: 0x%X", hr);
 				return GrabResultError;
 			}
@@ -1059,8 +1164,8 @@ GrabResult DDuplGrabber::grabScreens()
 			if (FAILED(hr))
 			{
 				screenData->textureCopy = nullptr;
-				m_state = LostAccess;
-				m_adaptersDirty = true;
+				m_worker->state = LostAccess;
+				m_worker->adaptersDirty = true;
 				qCritical(Q_FUNC_INFO " Failed to get surface map: 0x%X", hr);
 				return GrabResultError;
 			}
@@ -1081,8 +1186,8 @@ GrabResult DDuplGrabber::grabScreens()
 	}
 	catch (const _com_error& e)
 	{
-		m_state = LostAccess;
-		m_adaptersDirty = true;
+		m_worker->state = LostAccess;
+		m_worker->adaptersDirty = true;
 		qCritical(Q_FUNC_INFO " COM Error: 0x%X", e.Error());
 		return GrabResultError;
 	}

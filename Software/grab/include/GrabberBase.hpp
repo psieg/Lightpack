@@ -137,4 +137,5 @@ protected:
 	int grabScreensCount;
 	QList<GrabbedScreen> _screensWithWidgets;
 	QScopedPointer<QTimer> m_timer;
+	bool m_loggedNoScreensWithWidgets{false};
 };

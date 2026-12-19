@@ -79,6 +79,7 @@ void GrabberBase::startGrabbing()
 {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << this->metaObject()->className();
 	grabScreensCount = 0;
+	m_loggedNoScreensWithWidgets = false;
 	m_timer->start();
 }
 
@@ -138,10 +139,14 @@ void GrabberBase::grab()
 	screens2Grab.reserve(5);
 	screensWithWidgets(&screens2Grab, *_context->grabWidgets);
 	if (screens2Grab.empty()) {
-		qCritical() << Q_FUNC_INFO << "No screens with widgets found";
+		if (!m_loggedNoScreensWithWidgets) {
+			qCritical() << Q_FUNC_INFO << "No screens with widgets found";
+			m_loggedNoScreensWithWidgets = true;
+		}
 		emit frameGrabAttempted(GrabResultError);
 		return;
 	}
+	m_loggedNoScreensWithWidgets = false;
 	if (isReallocationNeeded(screens2Grab)) {
 		DEBUG_LOW_LEVEL << Q_FUNC_INFO << "reallocating";
 		if (!reallocate(screens2Grab)) {
