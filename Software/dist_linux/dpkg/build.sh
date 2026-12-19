@@ -22,7 +22,11 @@ done
 # copy the build
 install -Dm755 -s ../../bin/Prismatik "$debdir/usr/bin/prismatik"
 
-timestamp=`date -u`
+if [ -n "$SOURCE_DATE_EPOCH" ]; then
+	timestamp=`date -u -d "@$SOURCE_DATE_EPOCH"`
+else
+	timestamp=`date -u`
+fi
 size=`du -s deb | cut -f 1`
 
 # copy deb specific template files
@@ -48,6 +52,9 @@ hashdeep -r "$debdir/usr" > "$debdir/DEBIAN/md5sums"
 chmod 0644 "$debdir/DEBIAN/md5sums"
 
 # build package in format "name_version_arch.deb"
+if [ -n "$SOURCE_DATE_EPOCH" ]; then
+	find "$debdir" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
+fi
 fakeroot dpkg-deb --build "$debdir/" .
 
 # delete working dir on success

@@ -47,10 +47,16 @@ cd /Lightpack/Software/dist_linux
 EOF
 chmod +x "$indockerbuild"
 
+set -- -e "QT_HASH_SEED=${QT_HASH_SEED:-0}"
+if [ -n "$SOURCE_DATE_EPOCH" ]; then
+	set -- "$@" -e "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH"
+fi
+
 docker run \
 	-v "$(pwd)/../..:/Lightpack" \
 	-v "$indockerbuild:/build.sh" \
 	-v "/etc/localtime:/etc/localtime:ro" \
+	"$@" \
 	--user="$(id -u):$(id -g)" \
 	--rm \
 	--name "prismatik_builder_$pkgmgr" "prismatik/$os:$version"
