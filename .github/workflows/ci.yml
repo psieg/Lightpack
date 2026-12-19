@@ -244,7 +244,6 @@ jobs:
           Write-Host "VCToolsVersion=$env:VCToolsVersion"
           Write-Host "WindowsSDKVersion=$env:WindowsSDKVersion"
           Write-Host "Qt=$env:QT_ROOT_DIR"
-          Write-Host "InnoSetup=$((Get-Item 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe').VersionInfo.ProductVersion)"
       - name: Build Installer
         shell: cmd
         run: |
