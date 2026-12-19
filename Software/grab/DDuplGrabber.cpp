@@ -308,11 +308,8 @@ namespace {
 			ID3D11DeviceContextPtr context;
 			IDXGIOutputPtr output;
 			HRESULT outHr = S_OK;
-			for (int i = 0; SUCCEEDED(outHr = adapter->EnumOutputs(i, &output)); i++)
+			for (int i = 0; ws.builtScreens.size() < grabScreens.size() && SUCCEEDED(outHr = adapter->EnumOutputs(i, &output)); i++)
 			{
-				if (ws.builtScreens.size() == grabScreens.size())
-					break;
-
 				DXGI_OUTPUT_DESC outputDesc;
 				if (FAILED(output->GetDesc(&outputDesc)))
 					continue;
@@ -413,7 +410,7 @@ namespace {
 					break;
 				}
 			}
-			if (outHr != DXGI_ERROR_NOT_FOUND) {
+			if (FAILED(outHr) && outHr != DXGI_ERROR_NOT_FOUND) {
 				qWarning(Q_FUNC_INFO " EnumOutputs stopped unexpectedly: 0x%X", outHr);
 			}
 		}
@@ -752,15 +749,24 @@ QList< ScreenInfo > * DDuplGrabber::__screensWithWidgets(QList< ScreenInfo > * r
 
 			if (anyWidgetOnThisMonitor(outputDesc.Monitor, grabWidgets))
 			{
-				ScreenInfo screenInfo;
-				screenInfo.rect = QRect(
-					outputDesc.DesktopCoordinates.left,
-					outputDesc.DesktopCoordinates.top,
-					outputDesc.DesktopCoordinates.right - outputDesc.DesktopCoordinates.left,
-					outputDesc.DesktopCoordinates.bottom - outputDesc.DesktopCoordinates.top);
-				screenInfo.handle = outputDesc.Monitor;
+				bool alreadyAdded = false;
+				for (const ScreenInfo& existing : *result) {
+					if (existing.handle == outputDesc.Monitor) {
+						alreadyAdded = true;
+						break;
+					}
+				}
+				if (!alreadyAdded) {
+					ScreenInfo screenInfo;
+					screenInfo.rect = QRect(
+						outputDesc.DesktopCoordinates.left,
+						outputDesc.DesktopCoordinates.top,
+						outputDesc.DesktopCoordinates.right - outputDesc.DesktopCoordinates.left,
+						outputDesc.DesktopCoordinates.bottom - outputDesc.DesktopCoordinates.top);
+					screenInfo.handle = outputDesc.Monitor;
 
-				result->append(screenInfo);
+					result->append(screenInfo);
+				}
 			}
 		}
 		if (outHr != DXGI_ERROR_NOT_FOUND) {
