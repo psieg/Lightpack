@@ -117,7 +117,7 @@ void LedDeviceManager::init()
 
 void LedDeviceManager::onRecreateTimerTimeout()
 {
-	if (m_isSleeping) {
+	if (m_isSleeping || m_isPreparingForSleep) {
 		DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Skipping timer recreate while sleeping";
 		return;
 	}
@@ -203,6 +203,7 @@ void LedDeviceManager::switchOffLedsSync(int timeoutMs)
 		timeoutTimer.setSingleShot(true);
 		connect(&timeoutTimer, &QTimer::timeout, &loop, &QEventLoop::quit);
 		connect(this, &LedDeviceManager::offLedsWaitFinished, &loop, &QEventLoop::quit);
+		QMetaObject::invokeMethod(&loop, []() {}, Qt::QueuedConnection);
 		timeoutTimer.start(timeoutMs);
 		loop.exec();
 	}
@@ -215,8 +216,14 @@ void LedDeviceManager::prepareForSleepSync(bool switchOff, int timeoutMs)
 					<< "linkState:" << static_cast<int>(m_linkState)
 					<< "isSleeping:" << m_isSleeping;
 
-	if (m_isSleeping)
+	if (m_isSleeping || m_isPreparingForSleep)
 		return;
+
+	struct PreparingGuard {
+		bool &flag;
+		explicit PreparingGuard(bool &f) : flag(f) { flag = true; }
+		~PreparingGuard() { flag = false; }
+	} preparingGuard(m_isPreparingForSleep);
 
 	QElapsedTimer budget;
 	budget.start();
@@ -262,15 +269,18 @@ void LedDeviceManager::prepareForSleepSync(bool switchOff, int timeoutMs)
 		const qint64 remainingMs = (timeoutMs > 0) ? (timeoutMs - budget.elapsed()) : 0;
 		if (m_ledDeviceThread != nullptr
 			&& m_ledDeviceThread->isRunning()
+			&& m_ledDevice->thread() == m_ledDeviceThread
 			&& QThread::currentThread() != m_ledDeviceThread
 			&& remainingMs > 0)
 		{
 			auto closeDone = std::make_shared<QSemaphore>(0);
 			emit ledDeviceClose();
-			QMetaObject::invokeMethod(m_ledDevice, [closeDone]() {
-				closeDone->release();
-			}, Qt::QueuedConnection);
-			closeDone->tryAcquire(1, static_cast<int>(remainingMs));
+			if (QMetaObject::invokeMethod(m_ledDevice, [closeDone]() {
+					closeDone->release();
+				}, Qt::QueuedConnection))
+			{
+				closeDone->tryAcquire(1, static_cast<int>(remainingMs));
+			}
 		} else {
 			emit ledDeviceClose();
 		}
@@ -475,7 +485,7 @@ void LedDeviceManager::handleDeviceFailure()
 
 	emit ioDeviceSuccess(false);
 
-	if (m_isSleeping)
+	if (m_isSleeping || m_isPreparingForSleep)
 		return;
 
 	triggerRecreateLedDevice();
@@ -869,9 +879,11 @@ void LedDeviceManager::onSessionChange(SystemSession::Status status)
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << "status:" << status;
 
 	if (status == SystemSession::Status::Sleeping) {
-		if (m_isSleeping)
+		if (m_isSleeping || m_isPreparingForSleep)
 			return;
-		const bool switchOff = !Settings::isKeepLightsOnAfterSuspend();
+		const bool pendingOffLeds = (m_backlightStatus == Backlight::StatusOff)
+			&& (m_inFlightCmd == LedDeviceCommands::OffLeds || m_cmdQueue.contains(LedDeviceCommands::OffLeds));
+		const bool switchOff = !Settings::isKeepLightsOnAfterSuspend() || pendingOffLeds;
 		const bool offAlreadyInFlight = (m_linkState == LinkState::Ready
 			&& m_inFlightCmd == LedDeviceCommands::OffLeds);
 		if (switchOff)

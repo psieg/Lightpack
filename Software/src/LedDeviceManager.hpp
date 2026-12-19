@@ -158,6 +158,7 @@ private:
 	QHash<AbstractLedDevice *, int> m_pendingOpens;
 	int m_consecutiveOpenTimeouts{ 0 };
 	bool m_isSleeping{ false };
+	bool m_isPreparingForSleep{ false };
 	bool m_isLastCommandCompleted{ true };
 	bool m_isColorsSaved{ false };
 	bool m_firmwareVersionRequested{ false };

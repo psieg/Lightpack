@@ -160,8 +160,11 @@ bool TestableAdalightDevice::waitForSerialBytesWritten(QSerialPort *port, int ms
 		return false;
 	if (auto stats = fake->stats())
 		stats->waitForBytesWrittenCalls.fetch_add(1);
-	if (!drainOnWaitForBytesWritten.load())
+	if (!drainOnWaitForBytesWritten.load()) {
+		if (emitTimeoutErrorOnWaitFailure.load())
+			fake->simulateError(QSerialPort::TimeoutError);
 		return false;
+	}
 	fake->simulateDrain(fake->bytesToWrite());
 	return true;
 }
@@ -218,6 +221,7 @@ void TestableArdulightDevice::clearSerialOutput(QSerialPort *port)
 void LedDeviceSerialTest::initTestCase()
 {
 	qRegisterMetaType<QList<QRgb>>("QList<QRgb>");
+	qRegisterMetaType<SystemSession::Status>("SystemSession::Status");
 	static QTemporaryDir s_configDir;
 	QVERIFY(s_configDir.isValid());
 	Settings::Initialize(s_configDir.path(), false);
@@ -623,6 +627,42 @@ void LedDeviceSerialTest::testSwitchOffAndCloseFlushPendingSerialBytesBeforeClos
 		QCOMPARE(stats->pendingBytesAtClose.load(), qint64(138));
 		QVERIFY(stats->destroyed.load());
 	}
+}
+
+void LedDeviceSerialTest::testSwitchOffFlushTimeoutDoesNotPurgePort()
+{
+	const QList<QRgb> frame1(44, qRgb(10, 20, 30));
+	TestableAdalightDevice dev(QStringLiteral("COM50"), 115200);
+	dev.drainOnWaitForBytesWritten.store(false);
+	dev.emitTimeoutErrorOnWaitFailure.store(true);
+	QSignalSpy ioSpy(&dev, &AbstractLedDevice::ioDeviceSuccess);
+
+	dev.open();
+	FakeSerialPort *port = dev.currentPort();
+	const std::shared_ptr<FakePortStats> stats = dev.portStatsAt(0);
+	QVERIFY(port != nullptr);
+	QVERIFY(stats != nullptr);
+
+	dev.setColors(frame1);
+	QCOMPARE(stats->pendingBytes.load(), qint64(138));
+
+	dev.switchOffLeds();
+	QCOMPARE(stats->packetCount(), 2);
+	QCOMPARE(stats->pendingBytes.load(), qint64(276));
+	QVERIFY(stats->waitForBytesWrittenCalls.load() >= 1);
+
+	QCoreApplication::processEvents();
+	QCOMPARE(ioSpy.count(), 0);
+	QCOMPARE(dev.currentPort(), port);
+	QCOMPARE(dev.clearOutputCount.load(), 0);
+	QCOMPARE(stats->closeCount.load(), 0);
+	QCOMPARE(stats->pendingBytes.load(), qint64(276));
+
+	dev.drainOnWaitForBytesWritten.store(true);
+	dev.close();
+	QCOMPARE(stats->closeCount.load(), 1);
+	QCOMPARE(stats->pendingBytesAtClose.load(), qint64(0));
+	QVERIFY(stats->destroyed.load());
 }
 
 void LedDeviceSerialTest::testEndToEndSleepSyncFlushesSerialBeforeClose()
