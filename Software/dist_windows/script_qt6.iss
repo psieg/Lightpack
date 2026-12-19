@@ -29,6 +29,7 @@ OutputBaseFilename={#MyAppName} Setup {#MyAppVersion}
 SetupIconFile=Prismatik.ico
 Compression=lzma/Max
 SolidCompression=true
+TimeStampsInUTC=yes
 AppCopyright=
 UninstallDisplayName={#MyAppName} {cm:RemoveOnly}
 UninstallDisplayIcon={app}\Prismatik.exe

@@ -23,9 +23,12 @@ INCLUDEPATH += ./include \
                ../math/include \
                ..
 
-QMAKE_CFLAGS = $$(CFLAGS)
-QMAKE_CXXFLAGS = $$(CXXFLAGS)
-QMAKE_LFLAGS = $$(LDFLAGS)
+ENV_CFLAGS = $$(CFLAGS)
+!isEmpty(ENV_CFLAGS): QMAKE_CFLAGS += $$ENV_CFLAGS
+ENV_CXXFLAGS = $$(CXXFLAGS)
+!isEmpty(ENV_CXXFLAGS): QMAKE_CXXFLAGS += $$ENV_CXXFLAGS
+ENV_LFLAGS = $$(LDFLAGS)
+!isEmpty(ENV_LFLAGS): QMAKE_LFLAGS += $$ENV_LFLAGS
 
 CONFIG(clang) {
     QMAKE_CXXFLAGS += -stdlib=libc++

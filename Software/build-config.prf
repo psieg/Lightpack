@@ -39,3 +39,27 @@ macx {
         }
     }
 }
+
+#------------------------------------------------------------------------------
+# Deterministic build settings
+#------------------------------------------------------------------------------
+win32:CONFIG(msvc) {
+    REPO_ROOT = $$shell_path($$clean_path($$PWD/..))
+    QMAKE_CFLAGS += /experimental:deterministic "\"/pathmap:$${REPO_ROOT}=C:\\src\""
+    QMAKE_CXXFLAGS += /experimental:deterministic "\"/pathmap:$${REPO_ROOT}=C:\\src\""
+    QMAKE_LIBFLAGS += /Brepro
+    QMAKE_LFLAGS_RELEASE += /Brepro /PDBALTPATH:%_PDB% /INCREMENTAL:NO
+}
+
+unix {
+    REPO_ROOT = $$clean_path($$PWD/..)
+    equals(MAKEFILE_GENERATOR, XCODE) {
+        QMAKE_CFLAGS += "-ffile-prefix-map=$${REPO_ROOT}=."
+        QMAKE_CXXFLAGS += "-ffile-prefix-map=$${REPO_ROOT}=."
+        macx:QMAKE_LFLAGS += "-Wl,-oso_prefix,$${REPO_ROOT}/"
+    } else {
+        QMAKE_CFLAGS += $$shell_quote("-ffile-prefix-map=$${REPO_ROOT}=.")
+        QMAKE_CXXFLAGS += $$shell_quote("-ffile-prefix-map=$${REPO_ROOT}=.")
+        macx:QMAKE_LFLAGS += $$shell_quote("-Wl,-oso_prefix,$${REPO_ROOT}/")
+    }
+}

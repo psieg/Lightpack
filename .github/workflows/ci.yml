@@ -15,6 +15,11 @@ jobs:
     steps:
       - name: Checkout Source
         uses: actions/checkout@v7
+      - name: Set deterministic build env
+        run: |
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          echo "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH" >> $GITHUB_ENV
+          echo "QT_HASH_SEED=0" >> $GITHUB_ENV
       - name: Build
         working-directory: Software/dist_linux
         run: ./build-in-docker.sh pacman archlinux latest
@@ -77,6 +82,11 @@ jobs:
     steps:
       - name: Checkout Source
         uses: actions/checkout@v7
+      - name: Set deterministic build env
+        run: |
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          echo "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH" >> $GITHUB_ENV
+          echo "QT_HASH_SEED=0" >> $GITHUB_ENV
       - name: Build
         working-directory: Software/dist_linux
         run: ./build-in-docker.sh dpkg ${{ matrix.os }}
@@ -133,7 +143,7 @@ jobs:
         with:
           cache: true
           cache-key-prefix: install-qt-action-default
-          version: '6.8.*'
+          version: '6.8.3'
           arch: win64_msvc2022_64
           modules: qtserialport
       - name: Cached Bass
@@ -157,14 +167,21 @@ jobs:
         uses: actions/cache@v6
         with:
           path: C:\NightLight
-          key: ${{ runner.os }}-nightlight_1.3_1909
+          key: ${{ runner.os }}-nightlight_1.3_1909-884fa7eb
       - name: Install NightLight
         if: steps.cache-nightlight.outputs.cache-hit != 'true'
-        shell: powershell
+        shell: pwsh
         run: |
-          If (!(Test-Path -Path "C:\NightLight" )) {
-            (New-Object System.Net.WebClient).DownloadFile("https://github.com/zomfg/NightLightLibrary/releases/download/v1.3/NightLightLibrary-x64-1.3-win1909preview.zip", "C:\NightLight.zip")
+          if (!(Test-Path -Path "C:\NightLight")) {
+            Invoke-WebRequest -Uri "https://github.com/zomfg/NightLightLibrary/releases/download/v1.3/NightLightLibrary-x64-1.3-win1909preview.zip" -OutFile "C:\NightLight.zip"
+            $actual = (Get-FileHash -Path "C:\NightLight.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+            $expected = "884fa7eba81d77b578575fb4fb2afd87a39c5256d93867e4994b761825cc76d1"
+            if ($actual -ne $expected) {
+              Remove-Item -Force "C:\NightLight.zip"
+              throw "NightLight SHA-256 mismatch: expected $expected, got $actual"
+            }
             Expand-Archive C:\NightLight.zip -DestinationPath C:\NightLight
+            Remove-Item -Force "C:\NightLight.zip"
           }
       - name: Set build vars
         shell: bash
@@ -175,6 +192,12 @@ jobs:
           echo "DEFINES += NIGHTLIGHT_SUPPORT" >> build-vars.prf
           echo "NIGHTLIGHT_DIR = \"C:\\NightLight\"" >> build-vars.prf
           echo "TARGET_ARCH = x86_64" >> build-vars.prf
+      - name: Set deterministic build env
+        shell: bash
+        run: |
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          echo "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH" >> $GITHUB_ENV
+          echo "QT_HASH_SEED=0" >> $GITHUB_ENV
       - name: Build
         shell: cmd
         run: |
@@ -207,6 +230,24 @@ jobs:
           PlatformToolset: v143
         run: |
           scripts/win32/prepare_installer.sh
+      - name: Normalize installer input timestamps
+        shell: pwsh
+        run: |
+          $epoch = [DateTimeOffset]::FromUnixTimeSeconds([long]$env:SOURCE_DATE_EPOCH).UtcDateTime
+          Get-ChildItem -Path dist_windows -Recurse -File -Force | ForEach-Object {
+            $_.CreationTimeUtc = $epoch
+            $_.LastWriteTimeUtc = $epoch
+          }
+      - name: Log toolchain versions
+        shell: pwsh
+        run: |
+          $v143File = Join-Path $env:VCINSTALLDIR 'Auxiliary\Build\Microsoft.VCToolsVersion.v143.default.txt'
+          $v143Ver = if (Test-Path $v143File) { (Get-Content $v143File -Raw).Trim() } else { 'unknown' }
+          Write-Host "VCToolsVersion(v143)=$v143Ver"
+          Write-Host "VCToolsVersion(default)=$env:VCToolsVersion"
+          Write-Host "VCToolsRedistDir=$env:VCToolsRedistDir"
+          Write-Host "WindowsSDKVersion=$env:WindowsSDKVersion"
+          Write-Host "Qt=$env:QT_ROOT_DIR"
       - name: Build Installer
         shell: cmd
         run: |
@@ -246,8 +287,14 @@ jobs:
         with:
           cache: true
           cache-key-prefix: install-qt-action-default
-          version: '6.8.*'
+          version: '6.8.3'
           modules: qtserialport
+      - name: Set deterministic build env
+        run: |
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          echo "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH" >> $GITHUB_ENV
+          echo "QT_HASH_SEED=0" >> $GITHUB_ENV
+          echo "ZERO_AR_DATE=1" >> $GITHUB_ENV
       - name: Build
         run: |
           export PATH="$QT_ROOT_DIR/bin:$PATH"
@@ -255,7 +302,14 @@ jobs:
           find . -name "Makefile*" -exec sed -i '' 's/-framework AGL//g' {} +
           make -j$(sysctl -n hw.ncpu)
           sudo mdutil -a -i off || true
-          macdeployqt bin/Prismatik.app -dmg
+          macdeployqt bin/Prismatik.app
+          TOUCH_TS=$(TZ=UTC date -r "$SOURCE_DATE_EPOCH" +%Y%m%d%H%M.%S)
+          find bin/Prismatik.app -exec env TZ=UTC touch -h -t "$TOUCH_TS" {} +
+          DMG_STAGE=$(mktemp -d)
+          trap 'rm -rf "$DMG_STAGE"' EXIT
+          cp -a bin/Prismatik.app "$DMG_STAGE/Prismatik.app"
+          env TZ=UTC touch -h -t "$TOUCH_TS" "$DMG_STAGE"
+          hdiutil create -volname Prismatik -srcfolder "$DMG_STAGE" -ov -format UDZO bin/Prismatik.dmg
       - name: Run Tests
         run: |
           set -xe
