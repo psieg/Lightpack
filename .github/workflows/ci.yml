@@ -1,10 +1,18 @@
 name: CI
-on: 
+on:
   push:
+    branches:
+      - master
+    tags:
+      - '*'
   pull_request:
   workflow_dispatch:
   schedule:
     - cron: '43 17 * * FRI'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 defaults:
   run:
     working-directory: ./Software
@@ -30,6 +38,7 @@ jobs:
             -v "$GITHUB_WORKSPACE:/Lightpack" \
             --user="$(id -u):$(id -g)" \
             -e QT_QPA_PLATFORM=offscreen \
+            -e GLIBC_TUNABLES=glibc.malloc.perturb=165 \
             -e HOME=/tmp \
             --entrypoint /bin/sh \
             prismatik/archlinux:latest \
@@ -76,6 +85,7 @@ jobs:
   build-dpkg:
     runs-on: ubuntu-24.04
     strategy:
+      fail-fast: false
       matrix:
         os: [ 'ubuntu 24.04', 'ubuntu 22.04', 'debian 12' ]
     name: dpkg Build (${{ matrix.os }})
@@ -98,6 +108,7 @@ jobs:
             -v "$GITHUB_WORKSPACE:/Lightpack" \
             --user="$(id -u):$(id -g)" \
             -e QT_QPA_PLATFORM=offscreen \
+            -e GLIBC_TUNABLES=glibc.malloc.perturb=165 \
             -e HOME=/tmp \
             --entrypoint /bin/sh \
             "prismatik/$1:$2" \
@@ -320,6 +331,9 @@ jobs:
           DYLD_FRAMEWORK_PATH="$QT_ROOT_DIR/lib" \
           QT_PLUGIN_PATH="$QT_ROOT_DIR/plugins" \
           QT_QPA_PLATFORM=offscreen \
+          MallocScribble=1 \
+          MallocPreScribble=1 \
+          MallocGuardEdges=1 \
           "$TEST_EXE"
       - name: Check Package
         run: |
@@ -334,3 +348,45 @@ jobs:
         with:
           name: ${{ env.PKG_NAME }}
           path: ${{ env.PKG_PATH }}
+
+  test-sanitizers:
+    name: Sanitizer Tests (ASan + UBSan)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v7
+      - name: Install Dependencies
+        run: |
+          set -xe
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            pkg-config \
+            qmake6 \
+            qt6-base-dev \
+            qt6-base-dev-tools \
+            libqt6serialport6-dev \
+            libusb-1.0-0-dev \
+            libudev-dev \
+            libpulse-dev \
+            libfftw3-dev \
+            libx11-dev \
+            libxext-dev \
+            libgl-dev
+      - name: Build Tests (ASan + UBSan)
+        run: |
+          set -xe
+          qmake6 -r CONFIG+=sanitizers
+          make sub-tests -j$(nproc)
+      - name: Run Tests (ASan + UBSan)
+        run: |
+          set -xe
+          TEST_EXE="$PWD/tests/bin/LightpackTests"
+          TEST_WORKDIR=$(mktemp -d)
+          trap 'rm -rf "$TEST_WORKDIR"' EXIT
+          cd "$TEST_WORKDIR"
+          QT_QPA_PLATFORM=offscreen \
+          HOME=/tmp \
+          ASAN_OPTIONS=halt_on_error=1:detect_stack_use_after_return=1:strict_string_checks=1:check_initialization_order=1:strict_init_order=1:detect_leaks=1 \
+          UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+          "$TEST_EXE"

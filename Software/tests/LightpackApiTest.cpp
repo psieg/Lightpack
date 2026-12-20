@@ -90,7 +90,7 @@ void LightpackApiTest::initTestCase()
 void LightpackApiTest::init()
 {
 	if (m_socket == NULL)
-		m_socket = new QTcpSocket();
+		m_socket = new QTcpSocket(this);
 
 	// Reconnect to host before each test case
 	m_socket->connectToHost("127.0.0.1", 3636);

@@ -28,6 +28,7 @@
 
 #include <QtDebug>
 #include <QApplication>
+#include <QEvent>
 #include <QKeySequence>
 #include <QSize>
 #include <QPoint>
@@ -51,6 +52,29 @@
 
 namespace
 {
+class SynchronizedSettings : public QSettings
+{
+public:
+	SynchronizedSettings(const QString &fileName, Format format, QMutex *mutex, QObject *parent = nullptr)
+		: QSettings(fileName, format, parent)
+		, m_mutex(mutex)
+	{
+	}
+
+protected:
+	bool event(QEvent *ev) override
+	{
+		if (ev->type() == QEvent::UpdateRequest && m_mutex != nullptr) {
+			QMutexLocker locker(m_mutex);
+			return QSettings::event(ev);
+		}
+		return QSettings::event(ev);
+	}
+
+private:
+	QMutex *m_mutex{ nullptr };
+};
+
 bool isPathReparseOrSymlink(const QString &rawPath)
 {
 	if (rawPath.isEmpty())
@@ -355,10 +379,16 @@ bool Settings::Initialize( const QString & applicationDirPath, bool isDebugLevel
 	}
 	bool settingsWasPresent = QFileInfo::exists(mainConfigPath);
 
-	m_mainConfig = new QSettings(mainConfigPath, QSettings::IniFormat);
-	#if (QT_VERSION < QT_VERSION_CHECK(6, 0, 0))
-	m_mainConfig->setIniCodec("UTF-8");
-	#endif
+	{
+		QMutexLocker locker(&m_mutex);
+		delete m_currentProfile;
+		m_currentProfile = nullptr;
+		delete m_mainConfig;
+		m_mainConfig = new SynchronizedSettings(mainConfigPath, QSettings::IniFormat, &m_mutex);
+		#if (QT_VERSION < QT_VERSION_CHECK(6, 0, 0))
+		m_mainConfig->setIniCodec("UTF-8");
+		#endif
+	}
 
 	setNewOptionMain(Main::Key::MainConfigVersion,		Main::Value::MainConfigVersion /* rewrite */);
 	setNewOptionMain(Main::Key::ProfileLast,			Main::ProfileNameDefault);
@@ -455,14 +485,18 @@ bool Settings::Initialize( const QString & applicationDirPath, bool isDebugLevel
 	}
 
 	// Load last profile
-	m_currentProfile = new QSettings(QStringLiteral("%1%2.ini").arg(getProfilesPath(), profileLast), QSettings::IniFormat);
-	#if (QT_VERSION < QT_VERSION_CHECK(6, 0, 0))
-	m_currentProfile->setIniCodec("UTF-8");
-	#endif
+	{
+		QMutexLocker locker(&m_mutex);
+		delete m_currentProfile;
+		m_currentProfile = new SynchronizedSettings(QStringLiteral("%1%2.ini").arg(getProfilesPath(), profileLast), QSettings::IniFormat, &m_mutex);
+		#if (QT_VERSION < QT_VERSION_CHECK(6, 0, 0))
+		m_currentProfile->setIniCodec("UTF-8");
+		#endif
 
-	DEBUG_LOW_LEVEL << "Settings file:" << m_currentProfile->fileName();
+		DEBUG_LOW_LEVEL << "Settings file:" << m_currentProfile->fileName();
 
-	migrateProfileCoordinates(m_currentProfile);
+		migrateProfileCoordinates(m_currentProfile);
+	}
 
 	// Initialize m_devicesMap for mapping DeviceType on DeviceName
 	initDevicesMap();
@@ -609,7 +643,7 @@ void Settings::loadOrCreateProfile(const QString & profileName)
 		delete m_currentProfile;
 	}
 
-	m_currentProfile = new QSettings(profileNewPath, QSettings::IniFormat);
+	m_currentProfile = new SynchronizedSettings(profileNewPath, QSettings::IniFormat, &m_mutex);
 	#if (QT_VERSION < QT_VERSION_CHECK(6, 0, 0))
 	m_currentProfile->setIniCodec("UTF-8");
 	#endif
@@ -655,7 +689,7 @@ void Settings::renameCurrentProfile(const QString & profileName)
 		delete m_currentProfile;
 
 		// Update m_currentProfile point to new QSettings with configName
-		m_currentProfile = new QSettings(QStringLiteral("%1%2.ini").arg(getProfilesPath(), profileName), QSettings::IniFormat);
+		m_currentProfile = new SynchronizedSettings(QStringLiteral("%1%2.ini").arg(getProfilesPath(), profileName), QSettings::IniFormat, &m_mutex);
 		#if (QT_VERSION < QT_VERSION_CHECK(6, 0, 0))
 		m_currentProfile->setIniCodec("UTF-8");
 		#endif
@@ -666,6 +700,7 @@ void Settings::renameCurrentProfile(const QString & profileName)
 	}
 
 	m_currentProfile->sync();
+	locker.unlock();
 	emit m_this->currentProfileNameChanged(profileName);
 }
 
@@ -698,6 +733,7 @@ void Settings::removeCurrentProfile()
 	m_currentProfile = NULL;
 
 	m_mainConfig->setValue(Main::Key::ProfileLast, Main::ProfileNameDefault);
+	locker.unlock();
 
 	emit m_this->currentProfileRemoved();
 }
@@ -985,10 +1021,11 @@ QKeySequence Settings::getHotkey(const QString &actionName)
 {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO;
 	QString key = Main::Key::Hotkeys::SettingsPrefix + actionName;
-	if( !m_mainConfig->contains(key)) {
+	QMutexLocker locker(&m_mutex);
+	if (m_mainConfig == nullptr || !m_mainConfig->contains(key)) {
 		return QKeySequence();
 	}
-	QKeySequence returnSequence = QKeySequence( valueMain(key).toString() );
+	QKeySequence returnSequence = QKeySequence(m_mainConfig->value(key).toString());
 	return returnSequence;
 }
 
@@ -2337,6 +2374,8 @@ void Settings::setNewOption(const QString & name, const QVariant & value,
 										bool isForceSetOption, QSettings * settings /*= m_currentProfile*/)
 {
 	QMutexLocker locker(&m_mutex);
+	if (settings == nullptr)
+		return;
 
 	if (isForceSetOption)
 	{
@@ -2507,8 +2546,11 @@ void Settings::migrateSettings()
 
 		// Remove obsolete keys
 		QString authEnabledKey = QStringLiteral("API/IsAuthEnabled");
-		if(m_mainConfig->contains(authEnabledKey)) {
-			m_mainConfig->remove(authEnabledKey);
+		{
+			QMutexLocker locker(&m_mutex);
+			if (m_mainConfig != nullptr && m_mainConfig->contains(authEnabledKey)) {
+				m_mainConfig->remove(authEnabledKey);
+			}
 		}
 
 		setValueMain(Main::Key::MainConfigVersion, QStringLiteral("3.0"));

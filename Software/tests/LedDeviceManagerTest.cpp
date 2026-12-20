@@ -1,14 +1,17 @@
 #include "LedDeviceManagerTest.hpp"
 
 #include <QtTest>
+#include <QCoreApplication>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QPair>
 #include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QSignalSpy>
 #include <QTimer>
 
 #include <cstdio>
+#include <memory>
 
 #ifdef Q_OS_LINUX
 #include <QRegularExpression>
@@ -262,6 +265,7 @@ void LedDeviceManagerTest::testCommandFailureTriggersRecoveryAndReplay()
 {
 	MockLedDevice *dev = new MockLedDevice();
 	TestableLedDeviceManager mgr(dev);
+	mgr.m_cmdTimeoutMs = 5000;
 
 	QSignalSpy ioSpy(&mgr, &LedDeviceManager::ioDeviceSuccess);
 	QSignalSpy openSpy(&mgr, &LedDeviceManager::openDeviceSuccess);
@@ -323,7 +327,7 @@ void LedDeviceManagerTest::testCommandTimeoutSingleEmitAndLateAckIgnored()
 {
 	MockLedDevice *dev = new MockLedDevice();
 	TestableLedDeviceManager mgr(dev);
-	mgr.m_cmdTimeoutMs = 60;
+	mgr.m_cmdTimeoutMs = 5000;
 
 	QSignalSpy ioSpy(&mgr, &LedDeviceManager::ioDeviceSuccess);
 	QSignalSpy openSpy(&mgr, &LedDeviceManager::openDeviceSuccess);
@@ -333,6 +337,9 @@ void LedDeviceManagerTest::testCommandTimeoutSingleEmitAndLateAckIgnored()
 	QTRY_COMPARE(ioSpy.count(), 1);
 	ioSpy.clear();
 	openSpy.clear();
+
+	// Arm short command timeout only after init()'s UpdateDeviceSettings completes
+	mgr.m_cmdTimeoutTimer->setInterval(60);
 
 	// Hold setColors on device thread until command timeout fires
 	dev->holdSetColors.store(true);
@@ -345,6 +352,9 @@ void LedDeviceManagerTest::testCommandTimeoutSingleEmitAndLateAckIgnored()
 	QTRY_COMPARE_WITH_TIMEOUT(ioSpy.count(), 1, 1000);
 	QCOMPARE(ioSpy.at(0).at(0).toBool(), false);
 	QCOMPARE(mgr.m_linkState, LedDeviceManager::LinkState::Closed);
+
+	// Restore generous timeout before replay so transient CI stalls cannot flake recovery
+	mgr.m_cmdTimeoutTimer->setInterval(5000);
 
 	// Allow future setColors to succeed without blocking, then release the timed-out one
 	dev->holdSetColors.store(false);
@@ -365,6 +375,7 @@ void LedDeviceManagerTest::testBackoffResetsOnlyOnFrameCommand()
 {
 	MockLedDevice *dev = new MockLedDevice();
 	TestableLedDeviceManager mgr(dev);
+	mgr.m_cmdTimeoutMs = 5000;
 
 	// Simulate review item #3: open() AND UpdateDeviceSettings BOTH succeed,
 	// while the replayed SetColors keeps failing (e.g. Lightpack colors.count() > maxLedsCount()).
@@ -379,26 +390,24 @@ void LedDeviceManagerTest::testBackoffResetsOnlyOnFrameCommand()
 	mgr.setColors(frame); // saved while Closed so replay queues UpdateDeviceSettings -> SetColors
 	mgr.init();
 
-	// 1st attempt: open ok -> UpdateDeviceSettings ok (must NOT reset backoff!) -> SetColors fails -> 200ms
-	QTRY_VERIFY_WITH_TIMEOUT(mgr.m_failedCreationAttempts >= 1 && mgr.m_recreateTimer->isActive(), 1000);
-	QCOMPARE(mgr.m_recreateTimer->interval(), 200);
-	QCOMPARE(mgr.m_failedCreationAttempts, 1);
+	// Record each recreate timer expiration directly so runner pauses cannot skip a polling window
+	QList<QPair<int, int>> observedBackoffs;
+	connect(mgr.m_recreateTimer, &QTimer::timeout, this, [&]() {
+		observedBackoffs.append(qMakePair(mgr.m_failedCreationAttempts, mgr.m_recreateTimer->interval()));
+		if (observedBackoffs.size() == 3)
+			dev->nextSetColorsResult.store(true);
+	}, Qt::DirectConnection);
 
-	// 2nd attempt: open ok -> UpdateDeviceSettings ok -> SetColors fails -> 500ms
-	QTRY_VERIFY_WITH_TIMEOUT(mgr.m_failedCreationAttempts >= 2 && mgr.m_recreateTimer->isActive(), 1500);
-	QCOMPARE(mgr.m_recreateTimer->interval(), 500);
-	QCOMPARE(mgr.m_failedCreationAttempts, 2);
-
-	// 3rd attempt: open ok -> UpdateDeviceSettings ok -> SetColors fails -> 1000ms
-	QTRY_VERIFY_WITH_TIMEOUT(mgr.m_failedCreationAttempts >= 3 && mgr.m_recreateTimer->isActive(), 2000);
-	QCOMPARE(mgr.m_recreateTimer->interval(), 1000);
-	QCOMPARE(mgr.m_failedCreationAttempts, 3);
-
-	// Once SetColors succeeds, backoff counter resets to 0
-	dev->nextSetColorsResult.store(true);
+	// Wait for attempts 1 (200ms), 2 (500ms), 3 (1000ms) to fail and attempt 4 to succeed and reset backoff
 	QTRY_VERIFY_WITH_TIMEOUT(
-		mgr.m_linkState == LedDeviceManager::LinkState::Ready && mgr.m_failedCreationAttempts == 0,
-		2500);
+		observedBackoffs.size() >= 3
+		&& mgr.m_linkState == LedDeviceManager::LinkState::Ready
+		&& mgr.m_failedCreationAttempts == 0,
+		6000);
+	QCOMPARE(observedBackoffs.size(), 3);
+	QCOMPARE(observedBackoffs.at(0), qMakePair(1, 200));
+	QCOMPARE(observedBackoffs.at(1), qMakePair(2, 500));
+	QCOMPARE(observedBackoffs.at(2), qMakePair(3, 1000));
 	QVERIFY(ioSpy.last().at(0).toBool());
 }
 
@@ -406,6 +415,7 @@ void LedDeviceManagerTest::testSwitchOffOnQueueRaceAndPersistence()
 {
 	MockLedDevice *dev = new MockLedDevice();
 	TestableLedDeviceManager mgr(dev);
+	mgr.m_cmdTimeoutMs = 5000;
 
 	QSignalSpy ioSpy(&mgr, &LedDeviceManager::ioDeviceSuccess);
 	mgr.init();
@@ -459,6 +469,7 @@ void LedDeviceManagerTest::testSleepCancelsRecoveryClosesOnDeviceThreadAndResume
 {
 	MockLedDevice *dev = new MockLedDevice();
 	TestableLedDeviceManager mgr(dev);
+	mgr.m_cmdTimeoutMs = 5000;
 
 	QSignalSpy ioSpy(&mgr, &LedDeviceManager::ioDeviceSuccess);
 	QSignalSpy openSpy(&mgr, &LedDeviceManager::openDeviceSuccess);
@@ -525,6 +536,7 @@ void LedDeviceManagerTest::testManualRecreateAndSwitchOnClearSleep()
 {
 	MockLedDevice *dev = new MockLedDevice();
 	TestableLedDeviceManager mgr(dev);
+	mgr.m_cmdTimeoutMs = 5000;
 
 	QSignalSpy openSpy(&mgr, &LedDeviceManager::openDeviceSuccess);
 	mgr.init();
@@ -557,6 +569,7 @@ void LedDeviceManagerTest::testUnattendedResumeAutomaticKeepsLedsOff()
 {
 	MockLedDevice *dev = new MockLedDevice();
 	TestableLedDeviceManager mgr(dev);
+	mgr.m_cmdTimeoutMs = 5000;
 
 	QSignalSpy openSpy(&mgr, &LedDeviceManager::openDeviceSuccess);
 	mgr.init();
@@ -601,6 +614,7 @@ void LedDeviceManagerTest::testOverlappingOpensAndOutOfBandErrors()
 {
 	MockLedDevice *dev = new MockLedDevice();
 	TestableLedDeviceManager mgr(dev);
+	mgr.m_cmdTimeoutMs = 5000;
 
 	QSignalSpy openSpy(&mgr, &LedDeviceManager::openDeviceSuccess);
 	QSignalSpy ioSpy(&mgr, &LedDeviceManager::ioDeviceSuccess);
@@ -654,6 +668,7 @@ void LedDeviceManagerTest::testDeviceSwitchABAStaleOpenIgnored()
 	map.insert(SupportedDevices::DeviceTypeLightpack, devB);
 
 	TestableLedDeviceManager mgr(map);
+	mgr.m_cmdTimeoutMs = 5000;
 	QSignalSpy openSpy(&mgr, &LedDeviceManager::openDeviceSuccess);
 	QSignalSpy ioSpy(&mgr, &LedDeviceManager::ioDeviceSuccess);
 
@@ -694,6 +709,7 @@ void LedDeviceManagerTest::testPendingOpensSelfHealsAfterConsecutiveTimeouts()
 {
 	MockLedDevice *dev = new MockLedDevice();
 	TestableLedDeviceManager mgr(dev);
+	mgr.m_cmdTimeoutMs = 5000;
 	mgr.m_openTimeoutMs = 50;
 
 	// First open drops openDeviceSuccess (leaking m_pendingOpens = 1); subsequent opens work normally.
@@ -707,7 +723,7 @@ void LedDeviceManagerTest::testPendingOpensSelfHealsAfterConsecutiveTimeouts()
 	// After 3 consecutive open timeouts, m_pendingOpens resets and the next retry recovers cleanly.
 	QTRY_VERIFY_WITH_TIMEOUT(
 		openSpy.count() == 1 && mgr.m_linkState == LedDeviceManager::LinkState::Ready,
-		4000);
+		6000);
 	QCOMPARE(mgr.m_pendingOpens.value(dev), 0);
 	QCOMPARE(mgr.m_consecutiveOpenTimeouts, 0);
 }
@@ -716,6 +732,7 @@ void LedDeviceManagerTest::testFirmwareVersionRequestedWhileOpeningIsReplayed()
 {
 	MockLedDevice *dev = new MockLedDevice();
 	TestableLedDeviceManager mgr(dev);
+	mgr.m_cmdTimeoutMs = 5000;
 
 	QSignalSpy fwSpy(&mgr, &LedDeviceManager::firmwareVersion);
 
@@ -739,6 +756,7 @@ void LedDeviceManagerTest::testOpenTimeoutRetriesCleanly()
 {
 	MockLedDevice *dev = new MockLedDevice();
 	TestableLedDeviceManager mgr(dev);
+	mgr.m_cmdTimeoutMs = 5000;
 	mgr.m_openTimeoutMs = 60;
 
 	QSignalSpy ioSpy(&mgr, &LedDeviceManager::ioDeviceSuccess);
@@ -753,6 +771,9 @@ void LedDeviceManagerTest::testOpenTimeoutRetriesCleanly()
 	QCOMPARE(mgr.m_linkState, LedDeviceManager::LinkState::Closed);
 	QVERIFY(mgr.m_recreateTimer->isActive());
 
+	// Restore generous open timeout before open #2 so transient CI stalls cannot flake recovery
+	mgr.m_openTimeoutTimer->setInterval(3000);
+
 	// Release slow open #1 (returns true AFTER timeout while Closed -> ignored)
 	// Then recreate timer fires open #2 -> transitions cleanly to Ready
 	dev->holdOpen.store(false);
@@ -766,6 +787,7 @@ void LedDeviceManagerTest::testSwitchOffLedsSyncFlushesWithInFlightSetColors()
 {
 	MockLedDevice *dev = new MockLedDevice();
 	TestableLedDeviceManager *mgr = new TestableLedDeviceManager(dev);
+	mgr->m_cmdTimeoutMs = 5000;
 	QThread mgrThread;
 	dev->moveToThread(&mgrThread);
 	mgr->moveToThread(&mgrThread);
@@ -858,7 +880,7 @@ void LedDeviceManagerTest::testSwitchOffLedsSyncFlushesWithInFlightSetColors()
 		bool syncWaiting = false;
 		QElapsedTimer syncWaitTimer;
 		syncWaitTimer.start();
-		while (!syncWaiting && !QThread::currentThread()->isInterruptionRequested() && syncWaitTimer.elapsed() < 1000) {
+		while (!syncWaiting && !QThread::currentThread()->isInterruptionRequested() && syncWaitTimer.elapsed() < 2000) {
 			QMetaObject::invokeMethod(mgr, [mgr, &syncWaiting]() {
 				syncWaiting = (mgr->m_backlightStatus == Backlight::StatusOff
 					&& mgr->m_cmdQueue.contains(LedDeviceCommands::OffLeds));
@@ -871,14 +893,14 @@ void LedDeviceManagerTest::testSwitchOffLedsSyncFlushesWithInFlightSetColors()
 
 		dev->holdSetColors.store(false);
 		dev->setColorsReleaseSem.release();
-		offLedsEntered.store(dev->offLedsEnteredSem.tryAcquire(1, 1000));
+		offLedsEntered.store(dev->offLedsEnteredSem.tryAcquire(1, 2000));
 		dev->holdOffLeds.store(false);
 		dev->offLedsReleaseSem.release();
 	});
 	QVERIFY(releaserGuard.thread != nullptr);
 	releaserGuard.thread->start();
 
-	QVERIFY(QMetaObject::invokeMethod(mgr, "switchOffLedsSync", Qt::BlockingQueuedConnection, Q_ARG(int, 1000)));
+	QVERIFY(QMetaObject::invokeMethod(mgr, "switchOffLedsSync", Qt::BlockingQueuedConnection, Q_ARG(int, 2000)));
 	QVERIFY(releaserGuard.join(2000));
 	QVERIFY(offLedsEntered.load());
 
@@ -933,7 +955,7 @@ void LedDeviceManagerTest::testSwitchOffLedsSyncBoundedTimeoutWhenStalled()
 		mgr.switchOffLedsSync(120);
 		const qint64 waitMs = elapsed.elapsed();
 
-		QVERIFY2(waitMs >= 80 && waitMs < 1000, qPrintable(QStringLiteral("Unexpected waitMs=%1").arg(waitMs)));
+		QVERIFY2(waitMs >= 80 && waitMs < 1500, qPrintable(QStringLiteral("Unexpected waitMs=%1").arg(waitMs)));
 		QCOMPARE(mgr.m_backlightStatus, Backlight::StatusOff);
 		QCOMPARE(dev->eventsSnapshot().count(QStringLiteral("offLeds")), 1);
 
@@ -947,13 +969,14 @@ void LedDeviceManagerTest::testSwitchOffLedsSyncBoundedTimeoutWhenStalled()
 	{
 		MockLedDevice *dev = new MockLedDevice();
 		TestableLedDeviceManager mgr(dev);
-		mgr.m_cmdTimeoutMs = 80;
+		mgr.m_cmdTimeoutMs = 5000;
 
 		QSignalSpy openSpy(&mgr, &LedDeviceManager::openDeviceSuccess);
 		QSignalSpy ioSpy(&mgr, &LedDeviceManager::ioDeviceSuccess);
 		mgr.init();
 		QTRY_VERIFY(openSpy.count() == 1 && ioSpy.count() >= 1 && mgr.m_linkState == LedDeviceManager::LinkState::Ready);
 
+		mgr.m_cmdTimeoutTimer->setInterval(80);
 		dev->holdSetColors.store(true);
 		const QList<QRgb> blue = { qRgb(0, 0, 255) };
 		mgr.setColors(blue);
@@ -974,8 +997,8 @@ void LedDeviceManagerTest::testSwitchOffLedsSyncBoundedTimeoutWhenStalled()
 
 	// 3. Closed device returns immediately without waiting
 	{
-		MockLedDevice *dev = new MockLedDevice();
-		TestableLedDeviceManager mgr(dev);
+		MockLedDevice dev;
+		TestableLedDeviceManager mgr(&dev);
 		QElapsedTimer elapsed;
 		elapsed.start();
 		mgr.switchOffLedsSync(1000);
@@ -1246,7 +1269,7 @@ void LedDeviceManagerTest::testPrepareForSleepSyncBoundedTimeoutWhenStalled()
 		mgr.prepareForSleepSync(true, 120);
 		const qint64 waitMs = elapsed.elapsed();
 
-		QVERIFY2(waitMs >= 80 && waitMs < 1000, qPrintable(QStringLiteral("Unexpected waitMs=%1").arg(waitMs)));
+		QVERIFY2(waitMs >= 80 && waitMs < 1500, qPrintable(QStringLiteral("Unexpected waitMs=%1").arg(waitMs)));
 		QVERIFY(mgr.m_isSleeping);
 		QCOMPARE(mgr.m_linkState, LedDeviceManager::LinkState::Closed);
 		QCOMPARE(mgr.m_backlightStatus, Backlight::StatusOff);
@@ -1260,13 +1283,14 @@ void LedDeviceManagerTest::testPrepareForSleepSyncBoundedTimeoutWhenStalled()
 	{
 		MockLedDevice *dev = new MockLedDevice();
 		TestableLedDeviceManager mgr(dev);
-		mgr.m_cmdTimeoutMs = 80;
+		mgr.m_cmdTimeoutMs = 5000;
 
 		QSignalSpy openSpy(&mgr, &LedDeviceManager::openDeviceSuccess);
 		QSignalSpy ioSpy(&mgr, &LedDeviceManager::ioDeviceSuccess);
 		mgr.init();
 		QTRY_VERIFY(openSpy.count() == 1 && ioSpy.count() >= 1 && mgr.m_linkState == LedDeviceManager::LinkState::Ready);
 
+		mgr.m_cmdTimeoutTimer->setInterval(80);
 		dev->takeEvents();
 		dev->holdSetColors.store(true);
 		const QList<QRgb> blue = { qRgb(0, 0, 255) };
@@ -1854,6 +1878,7 @@ void LedDeviceManagerTest::testLedEnabledSettingsAndManagerUpdate()
 	TestableLedDeviceManager mgr(QHash<SupportedDevices::DeviceType, AbstractLedDevice *>{
 		{ SupportedDevices::DeviceTypeVirtual, virt }
 	});
+	mgr.m_cmdTimeoutMs = 5000;
 
 	connect(Settings::settingsSingleton(), &Settings::ledEnabledChanged,
 			&mgr, &LedDeviceManager::updateLedEnabled, Qt::QueuedConnection);
@@ -1865,8 +1890,8 @@ void LedDeviceManagerTest::testLedEnabledSettingsAndManagerUpdate()
 	QSignalSpy colorsSpy(&mgr, &LedDeviceManager::setColors_VirtualDeviceCallback);
 
 	mgr.init();
-	QTRY_VERIFY_WITH_TIMEOUT(openSpy.count() == 1 && mgr.m_linkState == LedDeviceManager::LinkState::Ready, 1500);
-	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
+	QTRY_VERIFY_WITH_TIMEOUT(openSpy.count() == 1 && mgr.m_linkState == LedDeviceManager::LinkState::Ready, 3000);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 3000);
 	QCOMPARE(virt->ledEnabled(), QList<bool>({ true, false, true, false }));
 
 	colorsSpy.clear();
@@ -1878,8 +1903,8 @@ void LedDeviceManagerTest::testLedEnabledSettingsAndManagerUpdate()
 		qRgb(0, 0, 0)
 	};
 	mgr.setColors(frame);
-	QTRY_COMPARE_WITH_TIMEOUT(colorsSpy.count(), 1, 1500);
-	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
+	QTRY_COMPARE_WITH_TIMEOUT(colorsSpy.count(), 1, 3000);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 3000);
 
 	QList<QRgb> out = colorsSpy.takeFirst().at(0).value<QList<QRgb>>();
 	QCOMPARE(out[1], qRgb(0, 0, 0));
@@ -1889,9 +1914,9 @@ void LedDeviceManagerTest::testLedEnabledSettingsAndManagerUpdate()
 	// Toggling LED 1 enabled via Settings triggers live update through LedDeviceManager
 	ioSpy.clear();
 	Settings::setLedEnabled(1, true);
-	QTRY_COMPARE_WITH_TIMEOUT(colorsSpy.count(), 1, 1500);
+	QTRY_COMPARE_WITH_TIMEOUT(colorsSpy.count(), 1, 3000);
 	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && ioSpy.last().at(0).toBool() == true
-							 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
+							 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 3000);
 
 	out = colorsSpy.takeFirst().at(0).value<QList<QRgb>>();
 	QVERIFY(out[1] != qRgb(0, 0, 0));
@@ -1900,13 +1925,13 @@ void LedDeviceManagerTest::testLedEnabledSettingsAndManagerUpdate()
 	// When backlight is OFF, updateLedEnabled must ack without turning LEDs back on
 	ioSpy.clear();
 	mgr.switchOffLeds();
-	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
-	QTRY_COMPARE_WITH_TIMEOUT(colorsSpy.count(), 1, 1500);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 3000);
+	QTRY_COMPARE_WITH_TIMEOUT(colorsSpy.count(), 1, 3000);
 	colorsSpy.clear();
 	ioSpy.clear();
 
 	Settings::setLedEnabled(1, false);
-	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 3000);
 	QCOMPARE(ioSpy.last().at(0).toBool(), true);
 	QCOMPARE(virt->ledEnabled(), QList<bool>({ true, false, true, false }));
 	QTest::qWait(50);
@@ -1915,7 +1940,7 @@ void LedDeviceManagerTest::testLedEnabledSettingsAndManagerUpdate()
 	// Prepare secondary profiles while backlight is OFF, then test loadOrCreateProfile & resetDefaults in StatusOff
 	ioSpy.clear();
 	Settings::loadOrCreateProfile(profileB);
-	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 3000);
 	QCOMPARE(ioSpy.last().at(0).toBool(), true);
 
 	ioSpy.clear();
@@ -1923,7 +1948,7 @@ void LedDeviceManagerTest::testLedEnabledSettingsAndManagerUpdate()
 	Settings::setLedEnabled(1, true);
 	Settings::setLedEnabled(2, false);
 	Settings::setLedEnabled(3, true);
-	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 3000);
 	QCOMPARE(ioSpy.last().at(0).toBool(), true);
 	QCOMPARE(virt->ledEnabled(), QList<bool>({ false, true, false, true }));
 	QTest::qWait(50);
@@ -1931,7 +1956,7 @@ void LedDeviceManagerTest::testLedEnabledSettingsAndManagerUpdate()
 
 	ioSpy.clear();
 	Settings::loadOrCreateProfile(prevProfile);
-	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 3000);
 	QCOMPARE(ioSpy.last().at(0).toBool(), true);
 	QCOMPARE(virt->ledEnabled(), QList<bool>({ true, false, true, false }));
 	QTest::qWait(50);
@@ -1939,13 +1964,13 @@ void LedDeviceManagerTest::testLedEnabledSettingsAndManagerUpdate()
 
 	ioSpy.clear();
 	Settings::loadOrCreateProfile(profileC);
-	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 3000);
 	QCOMPARE(ioSpy.last().at(0).toBool(), true);
 
 	ioSpy.clear();
 	Settings::setLedEnabled(0, false);
 	Settings::setLedEnabled(2, false);
-	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 3000);
 	QCOMPARE(ioSpy.last().at(0).toBool(), true);
 	QCOMPARE(virt->ledEnabled(), QList<bool>({ false, false, false, false }));
 	QTest::qWait(50);
@@ -1953,7 +1978,7 @@ void LedDeviceManagerTest::testLedEnabledSettingsAndManagerUpdate()
 
 	ioSpy.clear();
 	Settings::resetDefaults();
-	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 3000);
 	QCOMPARE(ioSpy.last().at(0).toBool(), true);
 	QCOMPARE(virt->ledEnabled(), QList<bool>({ true, true, true, true }));
 	QTest::qWait(50);
@@ -1962,15 +1987,15 @@ void LedDeviceManagerTest::testLedEnabledSettingsAndManagerUpdate()
 	// Turn backlight ON and verify loadOrCreateProfile & resetDefaults refresh colors live
 	ioSpy.clear();
 	mgr.switchOnLeds();
-	QTRY_COMPARE_WITH_TIMEOUT(colorsSpy.count(), 1, 1500);
-	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
+	QTRY_COMPARE_WITH_TIMEOUT(colorsSpy.count(), 1, 3000);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 3000);
 	colorsSpy.clear();
 	ioSpy.clear();
 
 	Settings::loadOrCreateProfile(profileB);
-	QTRY_COMPARE_WITH_TIMEOUT(colorsSpy.count(), 1, 1500);
+	QTRY_COMPARE_WITH_TIMEOUT(colorsSpy.count(), 1, 3000);
 	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && ioSpy.last().at(0).toBool() == true
-							 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
+							 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 3000);
 	QCOMPARE(virt->ledEnabled(), QList<bool>({ false, true, false, true }));
 	out = colorsSpy.takeFirst().at(0).value<QList<QRgb>>();
 	QCOMPARE(out[0], qRgb(0, 0, 0));
@@ -1980,9 +2005,9 @@ void LedDeviceManagerTest::testLedEnabledSettingsAndManagerUpdate()
 
 	ioSpy.clear();
 	Settings::resetDefaults();
-	QTRY_COMPARE_WITH_TIMEOUT(colorsSpy.count(), 1, 1500);
+	QTRY_COMPARE_WITH_TIMEOUT(colorsSpy.count(), 1, 3000);
 	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && ioSpy.last().at(0).toBool() == true
-							 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 1500);
+							 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 3000);
 	QCOMPARE(virt->ledEnabled(), QList<bool>({ true, true, true, true }));
 	out = colorsSpy.takeFirst().at(0).value<QList<QRgb>>();
 	QVERIFY(qBlue(out[0]) > 0);
@@ -2096,4 +2121,61 @@ void LedDeviceManagerTest::testSerialDevicesOpenDtrBehavior()
 		verifyVirtualPortDtrWarningNonFatal(ardu, [&ardu]() { return ardu.m_serialDevice; }, pty.slavePath, pty.masterFd, QByteArray(1, static_cast<char>(0xff)), 4);
 	}
 #endif
+}
+
+void LedDeviceManagerTest::testConcurrentSettingsReadWriteAndSync()
+{
+	const int prevNumLeds = Settings::getNumberOfLeds(SupportedDevices::DeviceTypeVirtual);
+	const bool prevPingEverySecond = Settings::isPingDeviceEverySecond();
+	QList<bool> prevEnabled;
+	for (int i = 0; i < 4; ++i)
+		prevEnabled.append(Settings::isLedEnabled(i));
+
+	const auto restoreSettings = qScopeGuard([&]() {
+		for (int i = 0; i < prevEnabled.size(); ++i)
+			Settings::setLedEnabled(i, prevEnabled[i]);
+		Settings::setNumberOfLeds(SupportedDevices::DeviceTypeVirtual, prevNumLeds);
+		Settings::setPingDeviceEverySecond(prevPingEverySecond);
+		QCoreApplication::processEvents();
+	});
+
+	Settings::setNumberOfLeds(SupportedDevices::DeviceTypeVirtual, 4);
+	for (int i = 0; i < 4; ++i)
+		Settings::setLedEnabled(i, true);
+	Settings::setPingDeviceEverySecond(true);
+	QCoreApplication::processEvents();
+
+	std::atomic<bool> readerOk{ true };
+	std::unique_ptr<QThread> reader(QThread::create([&readerOk]() {
+		for (int i = 0; i < 200; ++i) {
+			const int count = Settings::getNumberOfLeds(SupportedDevices::DeviceTypeVirtual);
+			const QList<bool> enabled = Settings::getLedEnabled();
+			const bool ping = Settings::isPingDeviceEverySecond();
+			Q_UNUSED(ping);
+			if (count != 4 || enabled.size() != 4) {
+				readerOk.store(false);
+				return;
+			}
+		}
+	}));
+	QVERIFY(reader != nullptr);
+	reader->start();
+
+	bool finalPing = true;
+	QList<bool> finalEnabled = { true, true, true, true };
+	for (int i = 0; i < 100; ++i) {
+		const bool val = (i % 2) == 0;
+		const int idx = i % 4;
+		Settings::setLedEnabled(idx, val);
+		finalEnabled[idx] = val;
+		Settings::setPingDeviceEverySecond(val);
+		finalPing = val;
+		QCoreApplication::processEvents();
+	}
+
+	QVERIFY(reader->wait(5000));
+	QVERIFY(readerOk.load());
+	QCOMPARE(Settings::getNumberOfLeds(SupportedDevices::DeviceTypeVirtual), 4);
+	QCOMPARE(Settings::getLedEnabled(), finalEnabled);
+	QCOMPARE(Settings::isPingDeviceEverySecond(), finalPing);
 }

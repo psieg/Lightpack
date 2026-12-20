@@ -19,6 +19,19 @@ CONFIG(clang) {
     LIBS += -stdlib=libc++
 }
 
+# Enable Qt and C++ stdlib runtime assertions in test builds (including Release builds)
+DEFINES += QT_FORCE_ASSERTS
+unix:!macx {
+    !CONFIG(clang) {
+        DEFINES += _GLIBCXX_ASSERTIONS
+    }
+    QMAKE_CXXFLAGS += -fno-omit-frame-pointer
+}
+macx {
+    DEFINES += _LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE
+    QMAKE_CXXFLAGS += -fno-omit-frame-pointer
+}
+
 # QMake and GCC produce a lot of stuff
 OBJECTS_DIR = stuff
 MOC_DIR     = stuff
