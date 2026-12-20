@@ -73,6 +73,7 @@ HEADERS += \
     ../grab/include/DDuplRecoveryPolicy.hpp \
     ../grab/include/X11RecoveryPolicy.hpp \
     ../grab/include/MacOSAVRecoveryPolicy.hpp \
+    ../grab/include/WinAPIRecoveryPolicy.hpp \
     ../grab/include/HdrToneMapping.hpp \
     ../grab/include/WinNightLightParser.hpp \
     ../math/include/PrismatikMath.hpp \
@@ -112,6 +113,7 @@ HEADERS += \
     DDuplRecoveryTest.hpp \
     X11GrabberRecoveryTest.hpp \
     MacOSAVRecoveryTest.hpp \
+    WinAPIRecoveryTest.hpp \
     HdrToneMappingTest.hpp \
     WinNightLightParserTest.hpp
 
@@ -154,6 +156,7 @@ SOURCES += \
     DDuplRecoveryTest.cpp \
     X11GrabberRecoveryTest.cpp \
     MacOSAVRecoveryTest.cpp \
+    WinAPIRecoveryTest.cpp \
     HdrToneMappingTest.cpp \
     ../grab/HdrToneMapping.cpp \
     WinNightLightParserTest.cpp

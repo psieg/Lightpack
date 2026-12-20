@@ -89,6 +89,7 @@ HEADERS += \
     include/DDuplRecoveryPolicy.hpp \
     include/X11RecoveryPolicy.hpp \
     include/MacOSAVRecoveryPolicy.hpp \
+    include/WinAPIRecoveryPolicy.hpp \
     include/HdrToneMapping.hpp \
     include/WinNightLightParser.hpp \
     $${GRABBERS_HEADERS}
