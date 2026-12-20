@@ -65,6 +65,7 @@ HEADERS += \
     ../src/WizardWaitHelper.hpp \
     ../grab/include/calculations.hpp \
     ../grab/include/DDuplRecoveryPolicy.hpp \
+    ../grab/include/HdrToneMapping.hpp \
     ../math/include/PrismatikMath.hpp \
     SettingsWindowMockup.hpp \
     GrabCalculationTest.hpp \
@@ -97,7 +98,8 @@ HEADERS += \
     WindowsPowerThrottlingTest.hpp \
     SoundVisualizerTest.hpp \
     SessionStateTrackerTest.hpp \
-    DDuplRecoveryTest.hpp
+    DDuplRecoveryTest.hpp \
+    HdrToneMappingTest.hpp
 
 SOURCES += \
     ../src/ApiServerSetColorTask.cpp \
@@ -134,7 +136,9 @@ SOURCES += \
     WindowsPowerThrottlingTest.cpp \
     SoundVisualizerTest.cpp \
     SessionStateTrackerTest.cpp \
-    DDuplRecoveryTest.cpp
+    DDuplRecoveryTest.cpp \
+    HdrToneMappingTest.cpp \
+    ../grab/HdrToneMapping.cpp
 
 win32{
     HEADERS += \
