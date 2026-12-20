@@ -201,9 +201,11 @@ QList< ScreenInfo > * WinAPIGrabber::screensWithWidgets(QList< ScreenInfo > * re
 		ZeroMemory(&monitorInfo, sizeof(MONITORINFO));
 		monitorInfo.cbSize = sizeof(MONITORINFO);
 
+		SetLastError(ERROR_SUCCESS);
 		if (!GetMonitorInfo(hMonitorNew, &monitorInfo)) {
-			DEBUG_LOW_LEVEL << Q_FUNC_INFO << "GetMonitorInfo failed for monitor"
-							<< hMonitorNew << "error=" << GetLastError();
+			const DWORD err = GetLastError();
+			DEBUG_HIGH_LEVEL << Q_FUNC_INFO << "GetMonitorInfo failed for monitor"
+							 << hMonitorNew << "error=" << err;
 			continue;
 		}
 
@@ -213,9 +215,9 @@ QList< ScreenInfo > * WinAPIGrabber::screensWithWidgets(QList< ScreenInfo > * re
 			monitorInfo.rcMonitor.right,
 			monitorInfo.rcMonitor.bottom);
 		if (!monRect.valid) {
-			DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Skipping monitor with invalid rect"
-							<< monitorInfo.rcMonitor.left << monitorInfo.rcMonitor.top
-							<< monitorInfo.rcMonitor.right << monitorInfo.rcMonitor.bottom;
+			DEBUG_HIGH_LEVEL << Q_FUNC_INFO << "Skipping monitor with invalid rect"
+							 << monitorInfo.rcMonitor.left << monitorInfo.rcMonitor.top
+							 << monitorInfo.rcMonitor.right << monitorInfo.rcMonitor.bottom;
 			continue;
 		}
 
