@@ -33,6 +33,9 @@ private Q_SLOTS:
 	void testLegacyProfileCreatesBackupAndMigrates();
 	void testIdempotentWhenAlreadyLogical();
 	void testNewNonExistentProfileSkipsBackup();
+	void testSoundVisualizerDeviceMigrationDefaults();
+	void testSoundVisualizerDeviceMigrationLegacyIndicesAndInvalid();
+	void testSoundVisualizerDeviceMigrationIdempotentAndEmpty();
 };
 
 #endif // SETTINGSMIGRATIONTEST_HPP

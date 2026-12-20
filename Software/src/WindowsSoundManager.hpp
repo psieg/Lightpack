@@ -25,7 +25,14 @@
 
 #pragma once
 
-#include <QTime>
+#include <QTimer>
+#include <future>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "PrismatikFft.hpp"
 #include "SoundManagerBase.hpp"
 
 class WindowsSoundManager : public SoundManagerBase
@@ -36,14 +43,37 @@ public:
 	virtual ~WindowsSoundManager();
 
 public:
-	virtual void start(bool isMoodLampEnabled);
+	virtual void start(bool isEnabled);
 
 protected:
 	virtual bool init();
+	virtual bool usesStableDeviceId() const override { return true; }
 	virtual void populateDeviceList(QList<SoundManagerDeviceInfo>& devices, int& recommended);
 	virtual void updateFft();
 
 private:
+	struct CaptureStartResult
+	{
+		bool ok{false};
+		unsigned int sampleRate{0};
+	};
+
+	struct WasapiDevice
+	{
+		std::wstring endpointId;
+		QString name;
+		bool isLoopback{false};
+	};
+
+	std::vector<WasapiDevice> enumerateDevices() const;
+	void stopCapture();
+	void captureThreadMain(std::wstring endpointId, bool isLoopback, bool useDefault, std::promise<CaptureStartResult> readyPromise);
+
 	QTimer m_timer;
-	int m_hWnd;
+	std::mutex m_bufferMutex;
+	PrismatikMath::RealFftAnalyzer m_fftAnalyzer;
+	PrismatikMath::AudioRingBuffer m_ringBuffer;
+	std::vector<float> m_timeDomain;
+	std::thread m_captureThread;
+	void* m_stopEvent{nullptr};
 };

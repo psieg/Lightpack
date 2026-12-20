@@ -157,22 +157,6 @@ jobs:
           version: '6.8.3'
           arch: win64_msvc2022_64
           modules: qtserialport
-      - name: Cached Bass
-        id: cache-bass
-        uses: actions/cache@v6
-        with:
-          path: C:\bass
-          key: ${{ runner.os }}-bass_24
-      - name: Install Bass
-        if: steps.cache-bass.outputs.cache-hit != 'true'
-        shell: powershell
-        run: |
-          If (!(Test-Path -Path "C:\bass" )) {
-            (New-Object System.Net.WebClient).DownloadFile("https://un4seen.com/files/bass24.zip", "C:\bass.zip")
-            (New-Object System.Net.WebClient).DownloadFile("https://un4seen.com/files/basswasapi24.zip", "C:\basswasapi.zip")
-            Expand-Archive C:\bass.zip -DestinationPath C:\bass
-            Expand-Archive C:\basswasapi.zip -DestinationPath C:\bass\wasapi
-          }
       - name: Cached NightLight
         id: cache-nightlight
         uses: actions/cache@v6
@@ -197,9 +181,7 @@ jobs:
       - name: Set build vars
         shell: bash
         run: |
-          echo "DEFINES += BASS_SOUND_SUPPORT" > build-vars.prf
-          echo "BASS_DIR = \"C:\\bass\"" >> build-vars.prf
-          echo "BASSWASAPI_DIR = \"C:\\bass\\wasapi\"" >> build-vars.prf
+          echo "DEFINES += WASAPI_SOUND_SUPPORT" > build-vars.prf
           echo "DEFINES += NIGHTLIGHT_SUPPORT" >> build-vars.prf
           echo "NIGHTLIGHT_DIR = \"C:\\NightLight\"" >> build-vars.prf
           echo "TARGET_ARCH = x86_64" >> build-vars.prf

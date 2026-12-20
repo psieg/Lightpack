@@ -785,6 +785,7 @@ void LightpackApplication::initGrabManager()
 	if (m_soundManager)
 	{
 		connect(settings(), &Settings::soundVisualizerDeviceChanged,				m_soundManager, &SoundManagerBase::setDevice);
+		connect(settings(), &Settings::soundVisualizerDeviceIdChanged,			m_soundManager, &SoundManagerBase::setDeviceId);
 		connect(settings(), &Settings::soundVisualizerVisualizerChanged,			m_soundManager, &SoundManagerBase::setVisualizer);
 		connect(settings(), &Settings::soundVisualizerMaxColorChanged,			m_soundManager, &SoundManagerBase::setMaxColor);
 		connect(settings(), &Settings::soundVisualizerMinColorChanged,			m_soundManager, &SoundManagerBase::setMinColor);

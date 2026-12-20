@@ -7,7 +7,7 @@
 | **C++17 Toolchain** | Visual Studio 2022+ ("Desktop development with C++") | System C++ compiler (`g++` / `clang++`), `make`, `pkg-config` (Linux), platform SDK |
 | **Qt SDK (Qt 6.x)** | MSVC 64-bit kit (with `SerialPort`) | Qt base, tools, and `SerialPort` dev packages / frameworks |
 | **TLS / Crypto** *(for update check)* | Built-in Windows Schannel & CNG (no OpenSSL required) | System OpenSSL package / library |
-| **Sound Visualizer** *(optional)* | BASS + BASSWASAPI (`<BASS_DIR>`, `<BASSWASAPI_DIR>`) | Platform audio/FFT libs (e.g. PulseAudio + FFTW3 on Linux; built-in on macOS) |
+| **Sound Visualizer** *(optional)* | Built-in Windows WASAPI + Prismatik FFT (no external libraries) | Platform audio/FFT libs (e.g. PulseAudio + FFTW3 on Linux; built-in on macOS) |
 | **Platform Libraries** | Included in Windows SDK | USB / device headers as required by OS (e.g. `libusb`, `libudev` on Linux) |
 
 ## Environment
@@ -25,12 +25,10 @@ Copy `build-vars.prf.default` to `build-vars.prf` and adjust the section for you
 
 ```ini
 # Example (win32 block):
-BASS_DIR = "<path-to-bass>"
-BASSWASAPI_DIR = "<path-to-basswasapi>"
 TARGET_ARCH = x86_64
 ```
 
-*(Comment out optional `DEFINES` such as `BASS_SOUND_SUPPORT`, `NIGHTLIGHT_SUPPORT`, or `PULSEAUDIO_SUPPORT` if skipping those dependencies.)*
+*(Comment out optional `DEFINES` such as `WASAPI_SOUND_SUPPORT`, `NIGHTLIGHT_SUPPORT`, or `PULSEAUDIO_SUPPORT` if skipping those dependencies.)*
 
 **2. Generate project / Makefiles & Build**
 

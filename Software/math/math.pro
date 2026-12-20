@@ -14,8 +14,10 @@ include(../build-config.prf)
 INCLUDEPATH += ./include
 
 SOURCES += \
-    PrismatikMath.cpp
+    PrismatikMath.cpp \
+    PrismatikFft.cpp
 
 HEADERS += \
     include/colorspace_types.h \
-    include/PrismatikMath.hpp
+    include/PrismatikMath.hpp \
+    include/PrismatikFft.hpp

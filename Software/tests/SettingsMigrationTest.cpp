@@ -119,3 +119,83 @@ void SettingsMigrationTest::testNewNonExistentProfileSkipsBackup()
 
 	QVERIFY(!QFile::exists(profilePath + QStringLiteral(".qt5bak")));
 }
+
+void SettingsMigrationTest::testSoundVisualizerDeviceMigrationDefaults()
+{
+	QTemporaryDir tempDir;
+	QVERIFY(tempDir.isValid());
+
+	const auto runCase = [&](const QString &fileName, bool hasLegacyDevice, int legacyDevice, const QString &expectedId) {
+		const QString path = tempDir.filePath(fileName);
+		if (hasLegacyDevice) {
+			QSettings s(path, QSettings::IniFormat);
+			s.setValue(QStringLiteral("SoundVisualizer/Device"), legacyDevice);
+			s.sync();
+		}
+		QSettings profile(path, QSettings::IniFormat);
+		SettingsScope::Settings::migrateProfileSoundVisualizerDevice(&profile);
+		QCOMPARE(profile.value(QStringLiteral("SoundVisualizer/DeviceId")).toString(), expectedId);
+	};
+
+	runCase(QStringLiteral("missing.ini"), false, 0, QStringLiteral("default_output"));
+	runCase(QStringLiteral("default_out.ini"), true, -1, QStringLiteral("default_output"));
+	runCase(QStringLiteral("default_in.ini"), true, -2, QStringLiteral("default_input"));
+}
+
+void SettingsMigrationTest::testSoundVisualizerDeviceMigrationLegacyIndicesAndInvalid()
+{
+	QTemporaryDir tempDir;
+	QVERIFY(tempDir.isValid());
+
+	const auto runCase = [&](const QString &fileName, const QVariant &legacyValue) {
+		const QString path = tempDir.filePath(fileName);
+		{
+			QSettings s(path, QSettings::IniFormat);
+			s.setValue(QStringLiteral("SoundVisualizer/Device"), legacyValue);
+			s.sync();
+		}
+		QSettings profile(path, QSettings::IniFormat);
+		SettingsScope::Settings::migrateProfileSoundVisualizerDevice(&profile);
+		QCOMPARE(profile.value(QStringLiteral("SoundVisualizer/DeviceId")).toString(), QStringLiteral("default_output"));
+	};
+
+	runCase(QStringLiteral("idx0.ini"), 0);
+	runCase(QStringLiteral("idx7.ini"), 7);
+	runCase(QStringLiteral("neg99.ini"), -99);
+	runCase(QStringLiteral("invalid.ini"), QStringLiteral("invalid"));
+}
+
+void SettingsMigrationTest::testSoundVisualizerDeviceMigrationIdempotentAndEmpty()
+{
+	QTemporaryDir tempDir;
+	QVERIFY(tempDir.isValid());
+
+	// Existing non-empty DeviceId must be preserved even when legacy Device is still present.
+	{
+		const QString path = tempDir.filePath(QStringLiteral("existing.ini"));
+		const QString pinnedId = QStringLiteral("loopback:{0.0.0.00000000}.{1234}");
+		{
+			QSettings s(path, QSettings::IniFormat);
+			s.setValue(QStringLiteral("SoundVisualizer/Device"), -2);
+			s.setValue(QStringLiteral("SoundVisualizer/DeviceId"), pinnedId);
+			s.sync();
+		}
+		QSettings profile(path, QSettings::IniFormat);
+		SettingsScope::Settings::migrateProfileSoundVisualizerDevice(&profile);
+		QCOMPARE(profile.value(QStringLiteral("SoundVisualizer/DeviceId")).toString(), pinnedId);
+	}
+
+	// Whitespace-only DeviceId is treated as missing and migrated from legacy Device.
+	{
+		const QString path = tempDir.filePath(QStringLiteral("empty.ini"));
+		{
+			QSettings s(path, QSettings::IniFormat);
+			s.setValue(QStringLiteral("SoundVisualizer/Device"), -2);
+			s.setValue(QStringLiteral("SoundVisualizer/DeviceId"), QStringLiteral("   "));
+			s.sync();
+		}
+		QSettings profile(path, QSettings::IniFormat);
+		SettingsScope::Settings::migrateProfileSoundVisualizerDevice(&profile);
+		QCOMPARE(profile.value(QStringLiteral("SoundVisualizer/DeviceId")).toString(), QStringLiteral("default_input"));
+	}
+}

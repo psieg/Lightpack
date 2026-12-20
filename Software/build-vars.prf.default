@@ -5,10 +5,8 @@
 # General
 #------------------------------------------------------------------------------
 win32 {
-	# optional: BASS library directory, for sound visualization (http://www.un4seen.com/)
-	DEFINES += BASS_SOUND_SUPPORT
-	BASS_DIR = "C:\\bass"
-	BASSWASAPI_DIR = "C:\\bass\\wasapi"
+	# Windows native WASAPI sound visualizer (no external dependencies)
+	DEFINES += WASAPI_SOUND_SUPPORT
 
 	# optional: Night Light support, x86_64 only (https://github.com/zomfg/NightLightLibrary/releases)
 	DEFINES += NIGHTLIGHT_SUPPORT
