@@ -100,6 +100,8 @@ double MacOSGrabberBase::getDisplayScalingRatio(const CGDirectDisplayID display)
 	const double scaledWidth = static_cast<double>(CGDisplayModeGetWidth(mode));
 	const double realWidth = static_cast<double>(CGDisplayModeGetPixelWidth(mode));
 	CGDisplayModeRelease(mode);
+	if (scaledWidth <= 0.0 || realWidth <= 0.0)
+		return 1.0;
 	return (realWidth / scaledWidth);
 }
 
