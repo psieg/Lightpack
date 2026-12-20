@@ -46,13 +46,6 @@ LIBS += -L../lib -lprismatik-math -lgrab
 win32 {
     CONFIG(msvc):DEFINES += _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE
     LIBS += -ladvapi32 -lsetupapi -luser32 -lshlwapi
-    contains(DEFINES,NIGHTLIGHT_SUPPORT) {
-        contains(QMAKE_TARGET.arch, x86_64) {
-            Release:LIBS += -L$${NIGHTLIGHT_DIR}/Release/
-            Debug:LIBS += -L$${NIGHTLIGHT_DIR}/Debug/
-            LIBS += -lNightLightLibrary
-        }
-    }
 }
 
 INCLUDEPATH += . \
@@ -79,6 +72,7 @@ HEADERS += \
     ../grab/include/calculations.hpp \
     ../grab/include/DDuplRecoveryPolicy.hpp \
     ../grab/include/HdrToneMapping.hpp \
+    ../grab/include/WinNightLightParser.hpp \
     ../math/include/PrismatikMath.hpp \
     SettingsWindowMockup.hpp \
     GrabCalculationTest.hpp \
@@ -114,7 +108,8 @@ HEADERS += \
     PrismatikFftTest.hpp \
     SessionStateTrackerTest.hpp \
     DDuplRecoveryTest.hpp \
-    HdrToneMappingTest.hpp
+    HdrToneMappingTest.hpp \
+    WinNightLightParserTest.hpp
 
 SOURCES += \
     ../src/ApiServerSetColorTask.cpp \
@@ -154,7 +149,8 @@ SOURCES += \
     SessionStateTrackerTest.cpp \
     DDuplRecoveryTest.cpp \
     HdrToneMappingTest.cpp \
-    ../grab/HdrToneMapping.cpp
+    ../grab/HdrToneMapping.cpp \
+    WinNightLightParserTest.cpp
 
 win32{
     HEADERS += \

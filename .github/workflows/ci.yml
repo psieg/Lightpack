@@ -157,33 +157,11 @@ jobs:
           version: '6.8.3'
           arch: win64_msvc2022_64
           modules: qtserialport
-      - name: Cached NightLight
-        id: cache-nightlight
-        uses: actions/cache@v6
-        with:
-          path: C:\NightLight
-          key: ${{ runner.os }}-nightlight_1.3_1909-884fa7eb
-      - name: Install NightLight
-        if: steps.cache-nightlight.outputs.cache-hit != 'true'
-        shell: pwsh
-        run: |
-          if (!(Test-Path -Path "C:\NightLight")) {
-            Invoke-WebRequest -Uri "https://github.com/zomfg/NightLightLibrary/releases/download/v1.3/NightLightLibrary-x64-1.3-win1909preview.zip" -OutFile "C:\NightLight.zip"
-            $actual = (Get-FileHash -Path "C:\NightLight.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
-            $expected = "884fa7eba81d77b578575fb4fb2afd87a39c5256d93867e4994b761825cc76d1"
-            if ($actual -ne $expected) {
-              Remove-Item -Force "C:\NightLight.zip"
-              throw "NightLight SHA-256 mismatch: expected $expected, got $actual"
-            }
-            Expand-Archive C:\NightLight.zip -DestinationPath C:\NightLight
-            Remove-Item -Force "C:\NightLight.zip"
-          }
       - name: Set build vars
         shell: bash
         run: |
           echo "DEFINES += WASAPI_SOUND_SUPPORT" > build-vars.prf
           echo "DEFINES += NIGHTLIGHT_SUPPORT" >> build-vars.prf
-          echo "NIGHTLIGHT_DIR = \"C:\\NightLight\"" >> build-vars.prf
           echo "TARGET_ARCH = x86_64" >> build-vars.prf
       - name: Set deterministic build env
         shell: bash
@@ -200,7 +178,7 @@ jobs:
       - name: Run Tests
         shell: cmd
         run: |
-          set PATH=%QT_ROOT_DIR%\bin;C:\NightLight\Release;%PATH%
+          set PATH=%QT_ROOT_DIR%\bin;%PATH%
           set QT_QPA_PLATFORM=offscreen
           set QT_PLUGIN_PATH=%QT_ROOT_DIR%\plugins
           set TEST_EXE=%CD%\tests\bin\LightpackTests.exe

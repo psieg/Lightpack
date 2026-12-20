@@ -40,10 +40,6 @@
 #include <QRgb>
 #include "BlueLightReduction.hpp"
 
-#if defined(NIGHTLIGHT_SUPPORT)
-namespace NightLightLibrary { class NightLightWrapper; };
-#endif // NIGHTLIGHT_SUPPORT
-
 namespace WinUtils
 {
 extern const WCHAR lightpackHooksDllName[];
@@ -66,30 +62,34 @@ QList<DWORD> * getHookedProcessesIDs(QList<DWORD> * processes, LPCWSTR wstrSyste
 PSECURITY_DESCRIPTOR BuildHookObjectSD(DWORD interactiveUserAccessMask, bool highIntegrityNoWriteUp);
 VOID FreeHookObjectSD(PSECURITY_DESCRIPTOR pSD);
 
+	class GammaRamp : public BlueLightReduction::Client
+	{
+	public:
+		GammaRamp() = default;
+		~GammaRamp() override = default;
+		void apply(QList<QRgb>& colors, const double/*gamma*/) override;
+		static bool isSupported();
+	private:
+		time_t _gammaAge = 0;
+		bool _hasGamma = false;
+		WORD _gammaArray[3][256] = {};
+		static bool loadGamma(LPVOID gamma, HDC* dc);
+	};
+
 #if defined(NIGHTLIGHT_SUPPORT)
 	class NightLight : public BlueLightReduction::Client
 	{
 	public:
 		NightLight();
-		~NightLight();
-		void apply(QList<QRgb>& colors, const double gamma);
+		~NightLight() override;
+		void apply(QList<QRgb>& colors, const double gamma) override;
 		static bool isSupported();
 	private:
-		NightLightLibrary::NightLightWrapper* _client;
+		struct Impl;
+		Impl* _client;
+		GammaRamp _gammaRamp;
 	};
 #endif // NIGHTLIGHT_SUPPORT
-	class GammaRamp : public BlueLightReduction::Client
-	{
-	public:
-		GammaRamp() = default;
-		~GammaRamp() = default;
-		void apply(QList<QRgb>& colors, const double/*gamma*/);
-		static bool isSupported();
-	private:
-		time_t _gammaAge = 0;
-		WORD _gammaArray[3][256];
-		static bool loadGamma(LPVOID gamma, HDC* dc);
-	};
 }
 
 #endif // WINUTILS_HPP
