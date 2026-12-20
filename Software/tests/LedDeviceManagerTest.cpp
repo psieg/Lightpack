@@ -2125,6 +2125,16 @@ void LedDeviceManagerTest::testSerialDevicesOpenDtrBehavior()
 
 void LedDeviceManagerTest::testConcurrentSettingsReadWriteAndSync()
 {
+	QThread *const ownerThread = QCoreApplication::instance()->thread();
+	QVERIFY(Settings::isProfileLoaded());
+	QCOMPARE(Settings::currentProfileThread(), ownerThread);
+	QCOMPARE(Settings::currentProfileThread(), Settings::settingsSingleton()->thread());
+
+	const QString prevProfile = Settings::getCurrentProfileName();
+	const QString profileA = QStringLiteral("ConcurrentProfileA");
+	const QString profileB = QStringLiteral("ConcurrentProfileB");
+	const QString profileAPath = Settings::getProfilesPath() + profileA + QStringLiteral(".ini");
+	const QString profileBPath = Settings::getProfilesPath() + profileB + QStringLiteral(".ini");
 	const int prevNumLeds = Settings::getNumberOfLeds(SupportedDevices::DeviceTypeVirtual);
 	const bool prevPingEverySecond = Settings::isPingDeviceEverySecond();
 	QList<bool> prevEnabled;
@@ -2132,11 +2142,16 @@ void LedDeviceManagerTest::testConcurrentSettingsReadWriteAndSync()
 		prevEnabled.append(Settings::isLedEnabled(i));
 
 	const auto restoreSettings = qScopeGuard([&]() {
+		if (!prevProfile.isEmpty())
+			Settings::loadOrCreateProfile(prevProfile);
+		QFile::remove(profileAPath);
+		QFile::remove(profileBPath);
 		for (int i = 0; i < prevEnabled.size(); ++i)
 			Settings::setLedEnabled(i, prevEnabled[i]);
 		Settings::setNumberOfLeds(SupportedDevices::DeviceTypeVirtual, prevNumLeds);
 		Settings::setPingDeviceEverySecond(prevPingEverySecond);
 		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
 	});
 
 	Settings::setNumberOfLeds(SupportedDevices::DeviceTypeVirtual, 4);
@@ -2145,6 +2160,7 @@ void LedDeviceManagerTest::testConcurrentSettingsReadWriteAndSync()
 	Settings::setPingDeviceEverySecond(true);
 	QCoreApplication::processEvents();
 
+	// Phase 1: concurrent reader thread + main-thread writes and UpdateRequest syncs.
 	std::atomic<bool> readerOk{ true };
 	std::unique_ptr<QThread> reader(QThread::create([&readerOk]() {
 		for (int i = 0; i < 200; ++i) {
@@ -2178,4 +2194,59 @@ void LedDeviceManagerTest::testConcurrentSettingsReadWriteAndSync()
 	QCOMPARE(Settings::getNumberOfLeds(SupportedDevices::DeviceTypeVirtual), 4);
 	QCOMPARE(Settings::getLedEnabled(), finalEnabled);
 	QCOMPARE(Settings::isPingDeviceEverySecond(), finalPing);
+
+	// Phase 2: concurrent cross-thread profile create/switch/delete + main-thread writes and event pumping.
+	std::atomic<bool> mutatorOk{ true };
+	std::atomic<bool> mutatorDone{ false };
+	std::unique_ptr<QThread> mutator(QThread::create([&mutatorOk, &mutatorDone, ownerThread, profileA, profileB]() {
+		const auto markDone = qScopeGuard([&mutatorDone]() {
+			mutatorDone.store(true);
+		});
+		for (int i = 0; i < 30; ++i) {
+			Settings::loadOrCreateProfile(profileA);
+			if (Settings::currentProfileThread() != ownerThread) {
+				mutatorOk.store(false);
+				return;
+			}
+			Settings::loadOrCreateProfile(profileB);
+			if (Settings::currentProfileThread() != ownerThread) {
+				mutatorOk.store(false);
+				return;
+			}
+			Settings::removeCurrentProfile();
+		}
+	}));
+	QVERIFY(mutator != nullptr);
+	mutator->start();
+
+	for (int i = 0; i < 100 || !mutatorDone.load(); ++i) {
+		const bool val = (i % 2) == 0;
+		Settings::setLedEnabled(i % 4, val);
+		Settings::setPingDeviceEverySecond(val);
+		const QString activeProfile = Settings::getCurrentProfileName();
+		Q_UNUSED(activeProfile);
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		if (i >= 100)
+			QThread::msleep(1);
+	}
+
+	QVERIFY(mutator->wait(10000));
+	QVERIFY(mutatorOk.load());
+
+	QCoreApplication::processEvents();
+	QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+	QVERIFY(!Settings::findAllProfiles().contains(profileB));
+	QVERIFY(!QFileInfo::exists(profileBPath));
+
+	std::unique_ptr<QThread> loader(QThread::create([profileA]() {
+		Settings::loadOrCreateProfile(profileA);
+	}));
+	QVERIFY(loader != nullptr);
+	loader->start();
+	QVERIFY(loader->wait(5000));
+	QCOMPARE(Settings::currentProfileThread(), ownerThread);
+	QCoreApplication::processEvents();
+	QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+	QFile::remove(profileAPath);
 }

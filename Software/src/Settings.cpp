@@ -28,7 +28,9 @@
 
 #include <QtDebug>
 #include <QApplication>
+#include <QCoreApplication>
 #include <QEvent>
+#include <QThread>
 #include <QKeySequence>
 #include <QSize>
 #include <QPoint>
@@ -61,11 +63,19 @@ public:
 	{
 	}
 
+	// Must be called while holding *m_mutex.
+	void detach()
+	{
+		m_detached = true;
+	}
+
 protected:
 	bool event(QEvent *ev) override
 	{
 		if (ev->type() == QEvent::UpdateRequest && m_mutex != nullptr) {
 			QMutexLocker locker(m_mutex);
+			if (m_detached)
+				return true;
 			return QSettings::event(ev);
 		}
 		return QSettings::event(ev);
@@ -73,7 +83,69 @@ protected:
 
 private:
 	QMutex *m_mutex{ nullptr };
+	bool m_detached{ false };
 };
+
+QThread *settingsOwnerThread(const SettingsScope::Settings *singleton)
+{
+	if (QCoreApplication::instance() != nullptr)
+		return QCoreApplication::instance()->thread();
+	return singleton != nullptr ? singleton->thread() : nullptr;
+}
+
+SynchronizedSettings *createSynchronizedSettings(const QString &fileName, QMutex *mutex, QThread *ownerThread, bool migrateCoordinates)
+{
+	auto *settings = new SynchronizedSettings(fileName, QSettings::IniFormat, mutex);
+	#if (QT_VERSION < QT_VERSION_CHECK(6, 0, 0))
+	settings->setIniCodec("UTF-8");
+	#endif
+
+	if (migrateCoordinates)
+		SettingsScope::Settings::migrateProfileCoordinates(settings);
+
+	if (ownerThread != nullptr && settings->thread() != ownerThread)
+		settings->moveToThread(ownerThread);
+
+	return settings;
+}
+
+// Caller must hold m_mutex and call slot->sync() beforehand if dirty state must be flushed/cleared.
+void retireSettings(QSettings *&slot)
+{
+	QSettings *old = slot;
+	slot = nullptr;
+	if (old == nullptr)
+		return;
+
+	if (auto *syncSettings = dynamic_cast<SynchronizedSettings *>(old))
+		syncSettings->detach();
+
+	if (QThread::currentThread() == old->thread()) {
+		delete old;
+	} else {
+		old->deleteLater();
+	}
+}
+
+void setNewOptionLocked(QSettings *settings, const QString &name, const QVariant &value, bool isForceSetOption)
+{
+	if (settings == nullptr)
+		return;
+
+	if (isForceSetOption)
+	{
+		settings->setValue(name, value);
+	} else {
+		if (settings->contains(name) == false)
+		{
+			DEBUG_LOW_LEVEL << "Settings:"<< name << "not found."
+					<< "Set it to default value: " << value.toString();
+
+			settings->setValue(name, value);
+		}
+		// else option exists do nothing
+	}
+}
 
 bool isPathReparseOrSymlink(const QString &rawPath)
 {
@@ -381,13 +453,13 @@ bool Settings::Initialize( const QString & applicationDirPath, bool isDebugLevel
 
 	{
 		QMutexLocker locker(&m_mutex);
-		delete m_currentProfile;
-		m_currentProfile = nullptr;
-		delete m_mainConfig;
-		m_mainConfig = new SynchronizedSettings(mainConfigPath, QSettings::IniFormat, &m_mutex);
-		#if (QT_VERSION < QT_VERSION_CHECK(6, 0, 0))
-		m_mainConfig->setIniCodec("UTF-8");
-		#endif
+		if (m_currentProfile != nullptr)
+			m_currentProfile->sync();
+		retireSettings(m_currentProfile);
+		if (m_mainConfig != nullptr)
+			m_mainConfig->sync();
+		retireSettings(m_mainConfig);
+		m_mainConfig = createSynchronizedSettings(mainConfigPath, &m_mutex, settingsOwnerThread(m_this), false);
 	}
 
 	setNewOptionMain(Main::Key::MainConfigVersion,		Main::Value::MainConfigVersion /* rewrite */);
@@ -487,15 +559,12 @@ bool Settings::Initialize( const QString & applicationDirPath, bool isDebugLevel
 	// Load last profile
 	{
 		QMutexLocker locker(&m_mutex);
-		delete m_currentProfile;
-		m_currentProfile = new SynchronizedSettings(QStringLiteral("%1%2.ini").arg(getProfilesPath(), profileLast), QSettings::IniFormat, &m_mutex);
-		#if (QT_VERSION < QT_VERSION_CHECK(6, 0, 0))
-		m_currentProfile->setIniCodec("UTF-8");
-		#endif
+		if (m_currentProfile != nullptr)
+			m_currentProfile->sync();
+		retireSettings(m_currentProfile);
+		m_currentProfile = createSynchronizedSettings(QStringLiteral("%1%2.ini").arg(getProfilesPath(), profileLast), &m_mutex, settingsOwnerThread(m_this), true);
 
 		DEBUG_LOW_LEVEL << "Settings file:" << m_currentProfile->fileName();
-
-		migrateProfileCoordinates(m_currentProfile);
 	}
 
 	// Initialize m_devicesMap for mapping DeviceType on DeviceName
@@ -636,27 +705,26 @@ void Settings::loadOrCreateProfile(const QString & profileName)
 
 	if (!currentProfileFileName.isEmpty())
 	{
+		m_currentProfile->sync();
+
 		// Copy current settings to new one
 		if (currentProfileFileName != profileNewPath)
 			QFile::copy(currentProfileFileName, profileNewPath);
 
-		delete m_currentProfile;
+		retireSettings(m_currentProfile);
 	}
 
-	m_currentProfile = new SynchronizedSettings(profileNewPath, QSettings::IniFormat, &m_mutex);
-	#if (QT_VERSION < QT_VERSION_CHECK(6, 0, 0))
-	m_currentProfile->setIniCodec("UTF-8");
-	#endif
-
-	migrateProfileCoordinates(m_currentProfile);
+	m_currentProfile = createSynchronizedSettings(profileNewPath, &m_mutex, settingsOwnerThread(m_this), true);
 
 	locker.unlock();
 	initCurrentProfile(false);
 	locker.relock();
 
-	DEBUG_LOW_LEVEL << "Settings file:" << m_currentProfile->fileName();
+	if (m_currentProfile != nullptr)
+		DEBUG_LOW_LEVEL << "Settings file:" << m_currentProfile->fileName();
 
-	m_mainConfig->setValue(Main::Key::ProfileLast, profileName);
+	if (m_mainConfig != nullptr)
+		m_mainConfig->setValue(Main::Key::ProfileLast, profileName);
 	locker.unlock();
 }
 
@@ -684,19 +752,18 @@ void Settings::renameCurrentProfile(const QString & profileName)
 
 	if (m_currentProfile->fileName() != profileNewPath)
 	{
+		m_currentProfile->sync();
 		QFile::rename(m_currentProfile->fileName(), profileNewPath);
 
-		delete m_currentProfile;
+		retireSettings(m_currentProfile);
 
 		// Update m_currentProfile point to new QSettings with configName
-		m_currentProfile = new SynchronizedSettings(QStringLiteral("%1%2.ini").arg(getProfilesPath(), profileName), QSettings::IniFormat, &m_mutex);
-		#if (QT_VERSION < QT_VERSION_CHECK(6, 0, 0))
-		m_currentProfile->setIniCodec("UTF-8");
-		#endif
+		m_currentProfile = createSynchronizedSettings(QStringLiteral("%1%2.ini").arg(getProfilesPath(), profileName), &m_mutex, settingsOwnerThread(m_this), false);
 
 		DEBUG_LOW_LEVEL << "Settings file renamed:" << m_currentProfile->fileName();
 
-		m_mainConfig->setValue(Main::Key::ProfileLast, profileName);
+		if (m_mainConfig != nullptr)
+			m_mainConfig->setValue(Main::Key::ProfileLast, profileName);
 	}
 
 	m_currentProfile->sync();
@@ -721,6 +788,7 @@ void Settings::removeCurrentProfile()
 		qWarning() << Q_FUNC_INFO << "Refusing to remove symlink/reparse profile:" << m_currentProfile->fileName();
 		return;
 	}
+	m_currentProfile->sync();
 	bool result = QFile::remove( m_currentProfile->fileName() );
 
 	if (result == false)
@@ -729,10 +797,10 @@ void Settings::removeCurrentProfile()
 		return;
 	}
 
-	delete m_currentProfile;
-	m_currentProfile = NULL;
+	retireSettings(m_currentProfile);
 
-	m_mainConfig->setValue(Main::Key::ProfileLast, Main::ProfileNameDefault);
+	if (m_mainConfig != nullptr)
+		m_mainConfig->setValue(Main::Key::ProfileLast, Main::ProfileNameDefault);
 	locker.unlock();
 
 	emit m_this->currentProfileRemoved();
@@ -746,6 +814,7 @@ QString Settings::getCurrentProfileName()
 		DEBUG_MID_LEVEL << Q_FUNC_INFO << m_currentProfile->fileName();
 	} else {
 		qCritical() << Q_FUNC_INFO << ("current profile isn't set!!!");
+		return QString();
 	}
 
 	return QFileInfo(m_currentProfile->fileName()).completeBaseName();
@@ -759,6 +828,7 @@ QString Settings::getCurrentProfilePath()
 		DEBUG_MID_LEVEL << Q_FUNC_INFO << m_currentProfile->fileName();
 	} else {
 		qCritical() << Q_FUNC_INFO << ("current profile isn't set!!!");
+		return QString();
 	}
 
 	return m_currentProfile->fileName();
@@ -769,6 +839,12 @@ bool Settings::isProfileLoaded()
 	QMutexLocker locker(&m_mutex);
 	DEBUG_HIGH_LEVEL << Q_FUNC_INFO;
 	return m_currentProfile != NULL;
+}
+
+QThread *Settings::currentProfileThread()
+{
+	QMutexLocker locker(&m_mutex);
+	return m_currentProfile != nullptr ? m_currentProfile->thread() : nullptr;
 }
 
 QString Settings::getApplicationDirPath()
@@ -2364,37 +2440,24 @@ void Settings::initCurrentProfile(bool isResetDefault)
 
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << "led";
 	QMutexLocker locker(&m_mutex);
-	m_currentProfile->sync();
+	if (m_currentProfile != nullptr)
+		m_currentProfile->sync();
 	locker.unlock();
 	emit m_this->currentProfileInited(getCurrentProfileName());
 }
 
 
 void Settings::setNewOption(const QString & name, const QVariant & value,
-										bool isForceSetOption, QSettings * settings /*= m_currentProfile*/)
+										bool isForceSetOption, QSettings * settings /*= nullptr*/)
 {
 	QMutexLocker locker(&m_mutex);
-	if (settings == nullptr)
-		return;
-
-	if (isForceSetOption)
-	{
-		settings->setValue(name, value);
-	} else {
-		if (settings->contains(name) == false)
-		{
-			DEBUG_LOW_LEVEL << "Settings:"<< name << "not found."
-					<< "Set it to default value: " << value.toString();
-
-			settings->setValue(name, value);
-		}
-		// else option exists do nothing
-	}
+	setNewOptionLocked(settings != nullptr ? settings : m_currentProfile, name, value, isForceSetOption);
 }
 
 void Settings::setNewOptionMain(const QString & name, const QVariant & value, bool isForceSetOption /*= false*/)
 {
-	setNewOption(name, value, isForceSetOption, m_mainConfig);
+	QMutexLocker locker(&m_mutex);
+	setNewOptionLocked(m_mainConfig, name, value, isForceSetOption);
 }
 
 void Settings::setValueMain(const QString & key, const QVariant & value)
