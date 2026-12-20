@@ -26,11 +26,14 @@
 #pragma once
 
 #include "GrabberBase.hpp"
+#include "X11RecoveryPolicy.hpp"
 #include "../src/enums.hpp"
 
 #ifdef X11_GRAB_SUPPORT
 
+#include <QElapsedTimer>
 #include <QScopedPointer>
+#include <cstdint>
 #include "../src/debug.h"
 
 struct X11GrabberData;
@@ -46,15 +49,28 @@ public:
 
     DECLARE_GRABBER_NAME("X11Grabber")
 
+    virtual void startGrabbing() override;
+
 protected:
-    virtual GrabResult grabScreens();
-    virtual bool reallocate(const QList<ScreenInfo> &screens);
-    virtual QList<ScreenInfo> * screensWithWidgets(QList<ScreenInfo> *result, const QList<GrabWidget *> &grabWidgets);
+    virtual GrabResult grabScreens() override;
+    virtual bool reallocate(const QList<ScreenInfo> &screens) override;
+    virtual QList<ScreenInfo> * screensWithWidgets(QList<ScreenInfo> *result, const QList<GrabWidget *> &grabWidgets) override;
+    virtual bool isReallocationNeeded(const QList<ScreenInfo> &grabScreens) const override;
 
 private:
+    bool ensureDisplay();
+    void closeDisplay();
     void freeScreens();
+    void destroyScreenData(X11GrabberData *data);
+    std::uint64_t currentTimeMs() const;
 
 private:
     _XDisplay *_display;
+    QElapsedTimer _clock;
+    X11Recovery::RetryBackoff _displayBackoff;
+    X11Recovery::RetryBackoff _reallocBackoff;
+    std::uint32_t _consecutiveGrabFailures;
+    bool _loggedDisplayOpenError;
+    bool _loggedShmUnsupported;
 };
 #endif // X11_GRAB_SUPPORT
