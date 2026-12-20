@@ -280,6 +280,7 @@ namespace {
 		void infectCleanDxProcesses();
 	public:
 		void sanitizeProcesses();
+		std::atomic<bool> stop{ false };
 	private:
 		QList<DWORD> m_lastSeenDxProcesses;
 		HMODULE m_hInjectorDll;
@@ -368,12 +369,16 @@ namespace {
 	}
 
 	void D3D10GrabberInjector::infectCleanDxProcesses() {
+		if (stop.load(std::memory_order_acquire))
+			return;
 		QList<DWORD> processes = QList<DWORD>();
 		if (m_injectD3D9)
 			getDxProcessesIDs(&processes, m_systemrootPath);
 		else
 			getDxgiProcessesIDs(&processes, m_systemrootPath);
 		foreach(DWORD procId, processes) {
+			if (stop.load(std::memory_order_acquire))
+				return;
 			// Require the process to have run for at least one full timer tick,
 			// hoping when injection happens their swapchain is already setup
 			if (m_lastSeenDxProcesses.contains(procId)) {
@@ -395,38 +400,23 @@ namespace {
 	}
 
 	template <typename WorkerT>
-	void detachThreadCleanup(QThread *rawThread, WorkerT *rawWorker)
-	{
-		auto cleaned = std::make_shared<bool>(false);
-		QObject::connect(rawThread, &QThread::finished, rawThread, [rawThread, rawWorker, cleaned]() {
-			if (*cleaned)
-				return;
-			*cleaned = true;
-			rawThread->wait();
-			delete rawWorker;
-			rawThread->deleteLater();
-		});
-		if (rawThread->isFinished() && !*cleaned) {
-			*cleaned = true;
-			rawThread->wait();
-			delete rawWorker;
-			delete rawThread;
-		}
-	}
-
-	template <typename WorkerT>
-	void stopAndReleaseThread(QScopedPointer<QThread> &thread, QScopedPointer<WorkerT> &worker)
+	void stopAndReleaseThread(
+		std::unique_ptr<QThread> &thread,
+		std::unique_ptr<WorkerT> &worker,
+		std::shared_ptr<D3D10GrabberPolicy::DetachedThreadState<WorkerT>> &detachState,
+		unsigned long waitTimeoutMs)
 	{
 		if (thread) {
 			thread->quit();
-			if (!thread->wait(D3D10GrabberPolicy::kShutdownThreadWaitMs)) {
+			if (!thread->wait(waitTimeoutMs)) {
 				qWarning() << Q_FUNC_INFO << "D3D10Grabber helper thread did not exit within timeout; detaching cleanup";
-				detachThreadCleanup(thread.take(), worker.take());
+				D3D10GrabberPolicy::detachThreadCleanup(thread, worker, detachState);
 				return;
 			}
 		}
 		worker.reset();
 		thread.reset();
+		detachState.reset();
 	}
 
 } // namespace
@@ -621,12 +611,14 @@ public:
 			FreeHookObjectSD(pReadOnlySD);
 		}
 
-		m_injector->moveToThread(m_injectorThread.data());
+		m_injector->moveToThread(m_injectorThread.get());
+		m_injectorDetachState = D3D10GrabberPolicy::armThreadCleanup<D3D10GrabberInjector>(m_injectorThread.get());
 		m_injectorThread->start();
 
 		PSECURITY_DESCRIPTOR pEventSD = BuildHookObjectSD(SYNCHRONIZE | EVENT_MODIFY_STATE | READ_CONTROL, false);
 		if (!pEventSD) {
-			stopAndReleaseThread(m_injectorThread, m_injector);
+			m_injector->stop.store(true, std::memory_order_release);
+			stopAndReleaseThread(m_injectorThread, m_injector, m_injectorDetachState, D3D10GrabberPolicy::kInjectorShutdownThreadWaitMs);
 			freeIPC();
 			return false;
 		}
@@ -640,20 +632,22 @@ public:
 			qCritical(Q_FUNC_INFO " Init D3D10GrabberWorker failed. D3D10Grabber wasn't initialised.");
 			m_worker.reset();
 			m_workerThread.reset();
-			stopAndReleaseThread(m_injectorThread, m_injector);
+			m_injector->stop.store(true, std::memory_order_release);
+			stopAndReleaseThread(m_injectorThread, m_injector, m_injectorDetachState, D3D10GrabberPolicy::kInjectorShutdownThreadWaitMs);
 			freeIPC();
 			return false;
 		}
-		m_worker->moveToThread(m_workerThread.data());
+		m_worker->moveToThread(m_workerThread.get());
+		m_workerDetachState = D3D10GrabberPolicy::armThreadCleanup<D3D10GrabberWorker>(m_workerThread.get());
 		m_workerThread->start();
-		connect(m_worker.data(), &D3D10GrabberWorker::frameGrabbed, this, &D3D10GrabberImpl::frameGrabbed, Qt::QueuedConnection);
-		QMetaObject::invokeMethod(m_worker.data(), "runLoop", Qt::QueuedConnection);
+		connect(m_worker.get(), &D3D10GrabberWorker::frameGrabbed, this, &D3D10GrabberImpl::frameGrabbed, Qt::QueuedConnection);
+		QMetaObject::invokeMethod(m_worker.get(), "runLoop", Qt::QueuedConnection);
 
 		using namespace std::chrono_literals;
 		m_processesScanAndInfectTimer.reset(new QTimer(this));
 		m_processesScanAndInfectTimer->setInterval(5s);
 		m_processesScanAndInfectTimer->setSingleShot(false);
-		connect(m_processesScanAndInfectTimer.data(), &QTimer::timeout, m_injector.data(), &D3D10GrabberInjector::infectCleanDxProcesses);
+		connect(m_processesScanAndInfectTimer.data(), &QTimer::timeout, m_injector.get(), &D3D10GrabberInjector::infectCleanDxProcesses);
 		m_processesScanAndInfectTimer->start();
 
 		m_checkIfFrameGrabbedTimer.reset(new QTimer(this));
@@ -692,6 +686,8 @@ public:
 				reinterpret_cast<volatile LONG *>(&static_cast<HOOKSGRABBER_CONFIG_DESC *>(m_configMap)->grabbingStarted),
 				FALSE);
 		}
+		m_frameBuffer.clear();
+		m_frameBuffer.shrink_to_fit();
 	}
 
 	bool isInited() const { return m_isInited; }
@@ -708,14 +704,6 @@ public:
 				reinterpret_cast<volatile LONG *>(&static_cast<HOOKSGRABBER_CONFIG_DESC *>(m_configMap)->grabDelay),
 				static_cast<LONG>(m_configDesc.grabDelay));
 		}
-	}
-
-	QList< ScreenInfo > * screensWithWidgets(QList< ScreenInfo > * result, const QList<GrabWidget *> &grabWidgets)
-	{
-		Q_UNUSED(grabWidgets);
-
-		result->clear();
-		return result;
 	}
 
 	GrabResult grabScreens(QList<GrabbedScreen> &grabbedScreens)
@@ -990,26 +978,32 @@ private:
 		}
 
 		if (m_worker) {
-			disconnect(m_worker.data(), nullptr, this, nullptr);
+			disconnect(m_worker.get(), nullptr, this, nullptr);
 			m_worker->stop.store(true, std::memory_order_release);
 			m_worker->wake();
 		}
-		stopAndReleaseThread(m_workerThread, m_worker);
+		stopAndReleaseThread(m_workerThread, m_worker, m_workerDetachState, D3D10GrabberPolicy::kShutdownThreadWaitMs);
 
+		if (m_injector) {
+			disconnect(m_injector.get(), nullptr, nullptr, nullptr);
+			m_injector->stop.store(true, std::memory_order_release);
+		}
 		if (m_injectorThread) {
 			m_injectorThread->quit();
-			if (m_injectorThread->wait(D3D10GrabberPolicy::kShutdownThreadWaitMs)) {
+			if (m_injectorThread->wait(D3D10GrabberPolicy::kInjectorShutdownThreadWaitMs)) {
 				if (m_injector)
 					m_injector->sanitizeProcesses();
 				m_injector.reset();
 				m_injectorThread.reset();
+				m_injectorDetachState.reset();
 			} else {
 				qWarning() << Q_FUNC_INFO << "D3D10GrabberInjector thread did not exit within timeout; detaching cleanup";
-				detachThreadCleanup(m_injectorThread.take(), m_injector.take());
+				D3D10GrabberPolicy::detachThreadCleanup(m_injectorThread, m_injector, m_injectorDetachState);
 			}
 		} else if (m_injector) {
 			m_injector->sanitizeProcesses();
 			m_injector.reset();
+			m_injectorDetachState.reset();
 		}
 
 		disconnect(this, &D3D10GrabberImpl::handleIfFrameGrabbed, nullptr, nullptr);
@@ -1035,10 +1029,12 @@ private:
 	GetHwndCallback_t m_getHwndCb;
 
 	QScopedPointer<QTimer> m_checkIfFrameGrabbedTimer;
-	QScopedPointer<D3D10GrabberWorker> m_worker;
-	QScopedPointer<QThread> m_workerThread;
-	QScopedPointer<D3D10GrabberInjector> m_injector;
-	QScopedPointer<QThread> m_injectorThread;
+	std::unique_ptr<QThread> m_workerThread;
+	std::unique_ptr<D3D10GrabberWorker> m_worker;
+	std::shared_ptr<D3D10GrabberPolicy::DetachedThreadState<D3D10GrabberWorker>> m_workerDetachState;
+	std::unique_ptr<QThread> m_injectorThread;
+	std::unique_ptr<D3D10GrabberInjector> m_injector;
+	std::shared_ptr<D3D10GrabberPolicy::DetachedThreadState<D3D10GrabberInjector>> m_injectorDetachState;
 	HOOKSGRABBER_SHARED_MEM_DESC m_memDesc;
 	D3D10Grabber &m_owner;
 	bool m_injectD3D9;
@@ -1095,6 +1091,10 @@ void D3D10Grabber::startGrabbing() {
 
 void D3D10Grabber::stopGrabbing() {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << this->metaObject()->className();
+	for (int i = 0; i < _screensWithWidgets.size(); ++i) {
+		_screensWithWidgets[i].imgData = nullptr;
+		_screensWithWidgets[i].imgDataSize = 0;
+	}
 	m_impl->stop();
 }
 
@@ -1104,8 +1104,9 @@ void D3D10Grabber::setGrabInterval(int msec) {
 }
 
 /*!
- * Just stub, we don't need to reallocate anything, and we suppose fullscreen application
- * runs on primary screen \see D3D10Grabber#init()
+ * Report the primary screen initialized in \see D3D10Grabber#init() so
+ * \see GrabberBase#grab() reaches \see D3D10Grabber#grabScreens() instead of
+ * short-circuiting on an empty screen list.
  * \param result
  * \param grabWidgets
  * \return
@@ -1115,6 +1116,7 @@ QList< ScreenInfo > * D3D10Grabber::screensWithWidgets(QList< ScreenInfo > * res
 	Q_UNUSED(grabWidgets);
 
 	DEBUG_HIGH_LEVEL << Q_FUNC_INFO << this->metaObject()->className();
+	D3D10GrabberPolicy::populatePrimaryScreenForGrab(result, _screensWithWidgets);
 	return result;
 }
 

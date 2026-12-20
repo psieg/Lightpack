@@ -41,4 +41,6 @@ private slots:
 	void testD3d10ReinitAndGrabberTypeChangeTransitions();
 	void testD3d10HandoffRequestTransitions();
 	void testD3d10MutexWaitClassificationAndTimeouts();
+	void testGrabberBaseGrabDispatchAndD3d10ScreensWithWidgets();
+	void testPreArmedThreadCleanupNormalAndDetached();
 };

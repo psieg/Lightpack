@@ -20,15 +20,22 @@
 
 #include "GrabManagerRecoveryTest.hpp"
 #include "../grab/include/D3D10GrabberPolicy.hpp"
+#include "../grab/include/GrabberBase.hpp"
+#include "../grab/include/GrabberContext.hpp"
 #include "../src/GrabManagerPolicy.hpp"
 #include "../src/GrabWidget.hpp"
 
 #include <QApplication>
+#include <QCoreApplication>
 #include <QFocusEvent>
+#include <QMetaObject>
 #include <QMouseEvent>
 #include <QSignalSpy>
+#include <QThread>
 #include <QtTest>
+#include <atomic>
 #include <memory>
+#include <vector>
 
 namespace {
 
@@ -540,6 +547,10 @@ void GrabManagerRecoveryTest::testD3d10MutexWaitClassificationAndTimeouts()
 	QVERIFY(D3D10GrabberPolicy::kMutexWaitTimeoutMs != D3D10GrabberPolicy::kWaitFailed);
 	QVERIFY(D3D10GrabberPolicy::kShutdownThreadWaitMs > 0ul);
 	QVERIFY(D3D10GrabberPolicy::kShutdownThreadWaitMs <= 10000ul);
+	// Injector shutdown wait must exceed LibraryInjector.c INJECT_WAIT_DELAY (2000 ms)
+	// so a single slow Inject() finishes before falling back to detach cleanup.
+	QVERIFY(D3D10GrabberPolicy::kInjectorShutdownThreadWaitMs > 2000ul);
+	QVERIFY(D3D10GrabberPolicy::kInjectorShutdownThreadWaitMs <= 10000ul);
 
 	// WAIT_OBJECT_0: acquired normally -> owns mutex, safe to read shared memory.
 	{
@@ -575,5 +586,284 @@ void GrabManagerRecoveryTest::testD3d10MutexWaitClassificationAndTimeouts()
 		QCOMPARE(D3D10GrabberPolicy::ownsMutex(outcome), false);
 		QCOMPARE(D3D10GrabberPolicy::canReadSharedFrame(outcome), false);
 		QCOMPARE(D3D10GrabberPolicy::shouldRecoverAbandonedSharedFrame(outcome), false);
+	}
+}
+
+namespace {
+
+class D3d10DispatchTestGrabber : public GrabberBase
+{
+public:
+	D3d10DispatchTestGrabber(QObject *parent, GrabberContext *ctx)
+		: GrabberBase(parent, ctx)
+	{}
+
+	const char * name() const override { return "D3d10DispatchTestGrabber"; }
+
+	void setPrimaryScreenRect(const QRect &rect)
+	{
+		_screensWithWidgets.clear();
+		GrabbedScreen screen;
+		screen.screenInfo.rect = rect;
+		_screensWithWidgets.append(screen);
+	}
+
+	void clearPrimaryScreens()
+	{
+		_screensWithWidgets.clear();
+	}
+
+	void setSolidArgbFrame(unsigned char r, unsigned char g, unsigned char b)
+	{
+		if (_screensWithWidgets.isEmpty())
+			return;
+		const QRect rect = _screensWithWidgets[0].screenInfo.rect;
+		const size_t rowBytes = static_cast<size_t>(rect.width()) * 4u;
+		const size_t totalBytes = rowBytes * static_cast<size_t>(rect.height());
+		m_frame.resize(totalBytes);
+		// BufferFormatArgb stores bytes in little-endian BGRA order (B=0, G=1, R=2, A=3).
+		for (size_t i = 0; i < totalBytes; i += 4u) {
+			m_frame[i + 0] = b;
+			m_frame[i + 1] = g;
+			m_frame[i + 2] = r;
+			m_frame[i + 3] = 255u;
+		}
+		_screensWithWidgets[0].imgData = m_frame.data();
+		_screensWithWidgets[0].imgDataSize = m_frame.size();
+		_screensWithWidgets[0].bytesPerRow = rowBytes;
+		_screensWithWidgets[0].imgFormat = BufferFormatArgb;
+	}
+
+	bool useEmptyStub = false;
+	bool inited = true;
+	bool started = false;
+	int reallocateCount = 0;
+	int grabScreensCount = 0;
+
+protected:
+	QList<ScreenInfo> * screensWithWidgets(QList<ScreenInfo> *result, const QList<GrabWidget *> &grabWidgets) override
+	{
+		Q_UNUSED(grabWidgets);
+		if (useEmptyStub) {
+			if (result)
+				result->clear();
+			return result;
+		}
+		D3D10GrabberPolicy::populatePrimaryScreenForGrab(result, _screensWithWidgets);
+		return result;
+	}
+
+	bool reallocate(const QList<ScreenInfo> &grabScreens) override
+	{
+		Q_UNUSED(grabScreens);
+		++reallocateCount;
+		return true;
+	}
+
+	GrabResult grabScreens() override
+	{
+		++grabScreensCount;
+		if (started)
+			return GrabResultOk;
+		if (inited) {
+			emit grabberStateChangeRequested(true);
+			return GrabResultFrameNotReady;
+		}
+		return GrabResultFrameNotReady;
+	}
+
+private:
+	std::vector<unsigned char> m_frame;
+};
+
+class BlockingDetachTestWorker : public QObject
+{
+public:
+	BlockingDetachTestWorker(std::atomic<bool> &gate, std::atomic<bool> &entered, std::atomic<int> &destroyed)
+		: m_gate(gate)
+		, m_entered(entered)
+		, m_destroyed(destroyed)
+	{}
+
+	~BlockingDetachTestWorker() override
+	{
+		m_destroyed.fetch_add(1, std::memory_order_relaxed);
+	}
+
+	void blockUntilReleased()
+	{
+		m_entered.store(true, std::memory_order_release);
+		while (!m_gate.load(std::memory_order_acquire)) {
+			QThread::msleep(2);
+		}
+	}
+
+private:
+	std::atomic<bool> &m_gate;
+	std::atomic<bool> &m_entered;
+	std::atomic<int> &m_destroyed;
+};
+
+} // namespace
+
+void GrabManagerRecoveryTest::testGrabberBaseGrabDispatchAndD3d10ScreensWithWidgets()
+{
+	// Verify populatePrimaryScreenForGrab() directly for null/empty/invalid/valid inputs.
+	{
+		QList<GrabbedScreen> screens;
+		QList<ScreenInfo> out;
+		ScreenInfo stale;
+		stale.rect = QRect(1, 2, 3, 4);
+		out.append(stale);
+
+		D3D10GrabberPolicy::populatePrimaryScreenForGrab<GrabbedScreen, ScreenInfo>(nullptr, screens);
+
+		D3D10GrabberPolicy::populatePrimaryScreenForGrab(&out, screens);
+		QCOMPARE(out.size(), 0);
+
+		GrabbedScreen invalidScreen;
+		invalidScreen.screenInfo.rect = QRect();
+		screens.append(invalidScreen);
+		out.append(stale);
+		D3D10GrabberPolicy::populatePrimaryScreenForGrab(&out, screens);
+		QCOMPARE(out.size(), 0);
+
+		screens[0].screenInfo.rect = QRect(0, 0, 1920, 1080);
+		D3D10GrabberPolicy::populatePrimaryScreenForGrab(&out, screens);
+		QCOMPARE(out.size(), 1);
+		QCOMPARE(out[0].rect, QRect(0, 0, 1920, 1080));
+	}
+
+	// Exercise real GrabberBase::grab() -> screensWithWidgets() -> grabScreens() dispatch.
+	GrabWidget widget(0, AllowMove);
+	widget.setGeometry(10, 10, 20, 20);
+	widget.show();
+
+	QList<GrabWidget *> widgets;
+	widgets.append(&widget);
+	QList<QRgb> grabResult;
+
+	GrabberContext ctx;
+	ctx.grabWidgets = &widgets;
+	ctx.grabResult = &grabResult;
+
+	D3d10DispatchTestGrabber grabber(nullptr, &ctx);
+	const QRect wRect = widget.deviceFrameGeometry();
+	const QRect screenRect(wRect.left() - 4, wRect.top() - 4, wRect.width() + 16, wRect.height() + 16);
+	grabber.setPrimaryScreenRect(screenRect);
+
+	QList<GrabResult> attemptedResults;
+	QList<bool> stateChangeRequests;
+	QObject::connect(&grabber, &GrabberBase::frameGrabAttempted, this, [&](GrabResult r) {
+		attemptedResults.append(r);
+	});
+	QObject::connect(&grabber, &GrabberBase::grabberStateChangeRequested, this, [&](bool req) {
+		stateChangeRequests.append(req);
+	});
+
+	// 1. Regression check: empty screensWithWidgets() short-circuits in GrabberBase::grab()
+	//    with GrabResultError and never reaches grabScreens().
+	grabber.useEmptyStub = true;
+	grabber.grab();
+	QCOMPARE(grabber.grabScreensCount, 0);
+	QCOMPARE(attemptedResults.size(), 1);
+	QCOMPARE(attemptedResults.last(), GrabResultError);
+	QCOMPARE(stateChangeRequests.size(), 0);
+
+	// 2. Populated primary screen skips unnecessary reallocate(), reaches grabScreens(),
+	//    and emits grabberStateChangeRequested(true) when inited but not yet started.
+	grabber.useEmptyStub = false;
+	grabber.grab();
+	QCOMPARE(grabber.reallocateCount, 0);
+	QCOMPARE(grabber.grabScreensCount, 1);
+	QCOMPARE(stateChangeRequests.size(), 1);
+	QCOMPARE(stateChangeRequests.last(), true);
+	QCOMPARE(attemptedResults.last(), GrabResultFrameNotReady);
+
+	// 3. Once started, grab() reaches grabScreens(), averages pixels, and emits GrabResultOk.
+	grabber.started = true;
+	grabber.setSolidArgbFrame(200u, 100u, 50u);
+	grabber.grab();
+	QCOMPARE(grabber.reallocateCount, 0);
+	QCOMPARE(grabber.grabScreensCount, 2);
+	QCOMPARE(attemptedResults.last(), GrabResultOk);
+	QCOMPARE(grabResult.size(), 1);
+	QCOMPARE(qRed(grabResult[0]), 200);
+	QCOMPARE(qGreen(grabResult[0]), 100);
+	QCOMPARE(qBlue(grabResult[0]), 50);
+}
+
+void GrabManagerRecoveryTest::testPreArmedThreadCleanupNormalAndDetached()
+{
+	// 1. Normal shutdown before timeout: worker & thread destroyed cleanly with no double-delete.
+	{
+		std::atomic<bool> gate{ true };
+		std::atomic<bool> entered{ false };
+		std::atomic<int> destroyed{ 0 };
+
+		auto thread = std::make_unique<QThread>();
+		auto worker = std::make_unique<BlockingDetachTestWorker>(gate, entered, destroyed);
+		worker->moveToThread(thread.get());
+		auto detachState = D3D10GrabberPolicy::armThreadCleanup<BlockingDetachTestWorker>(thread.get());
+		thread->start();
+
+		thread->quit();
+		QVERIFY(thread->wait(2000));
+		worker.reset();
+		thread.reset();
+		detachState.reset();
+		QCoreApplication::processEvents();
+		QCOMPARE(destroyed.load(), 1);
+	}
+
+	// 2. Timeout detach while thread is still blocked: queued finished() cleans up after exit.
+	{
+		std::atomic<bool> gate{ false };
+		std::atomic<bool> entered{ false };
+		std::atomic<int> destroyed{ 0 };
+
+		auto thread = std::make_unique<QThread>();
+		auto worker = std::make_unique<BlockingDetachTestWorker>(gate, entered, destroyed);
+		worker->moveToThread(thread.get());
+		auto detachState = D3D10GrabberPolicy::armThreadCleanup<BlockingDetachTestWorker>(thread.get());
+		thread->start();
+
+		QMetaObject::invokeMethod(worker.get(), [w = worker.get()]() {
+			w->blockUntilReleased();
+		}, Qt::QueuedConnection);
+		QTRY_VERIFY(entered.load(std::memory_order_acquire));
+
+		thread->quit();
+		QCOMPARE(thread->wait(1), false);
+		D3D10GrabberPolicy::detachThreadCleanup(thread, worker, detachState);
+		QVERIFY(thread == nullptr);
+		QVERIFY(worker == nullptr);
+		QVERIFY(detachState == nullptr);
+		QCOMPARE(destroyed.load(), 0);
+
+		gate.store(true, std::memory_order_release);
+		QTRY_COMPARE(destroyed.load(), 1);
+		QCoreApplication::processEvents();
+	}
+
+	// 3. TOCTOU edge: finished() queued slot already ran before detachThreadCleanup() is called.
+	{
+		std::atomic<bool> gate{ true };
+		std::atomic<bool> entered{ false };
+		std::atomic<int> destroyed{ 0 };
+
+		auto thread = std::make_unique<QThread>();
+		auto worker = std::make_unique<BlockingDetachTestWorker>(gate, entered, destroyed);
+		worker->moveToThread(thread.get());
+		auto detachState = D3D10GrabberPolicy::armThreadCleanup<BlockingDetachTestWorker>(thread.get());
+		thread->start();
+
+		thread->quit();
+		QTRY_VERIFY(detachState->finishedObserved);
+		QCOMPARE(destroyed.load(), 0);
+
+		D3D10GrabberPolicy::detachThreadCleanup(thread, worker, detachState);
+		QCOMPARE(destroyed.load(), 1);
+		QCoreApplication::processEvents();
 	}
 }
