@@ -32,6 +32,7 @@ private slots:
 	void testGrabWidgetDestroyMidDragEmitsCompletedOnce();
 	void testGrabWidgetDeactivateFocusAndUngrabMidDrag();
 	void testGrabWidgetLostReleaseAndChordedButtonCancelDrag();
+	void testGrabWidgetSetIdMidDragCancelsCleanly();
 	void testGrabWidgetNonDraggableAndRightClickDoNotPause();
 	void testGrabWidgetWithAndWithoutConfigWidgetLifecycle();
 	void testDragPauseTrackerSingleMultiAndReset();

@@ -226,6 +226,36 @@ void GrabManagerRecoveryTest::testGrabWidgetLostReleaseAndChordedButtonCancelDra
 	QCOMPARE(completedSpy.count(), 2);
 }
 
+void GrabManagerRecoveryTest::testGrabWidgetSetIdMidDragCancelsCleanly()
+{
+	GrabWidget widget(6, AllowMove | AllowResize);
+	widget.resize(120, 120);
+	widget.show();
+
+	QSignalSpy startedSpy(&widget, &GrabWidget::resizeOrMoveStarted);
+	QSignalSpy completedSpy(&widget, &GrabWidget::resizeOrMoveCompleted);
+	const QPoint center = widget.rect().center();
+
+	sendMousePress(widget, center, Qt::LeftButton, Qt::LeftButton);
+	QCOMPARE(startedSpy.count(), 1);
+	QCOMPARE(startedSpy.at(0).at(0).toInt(), 6);
+
+	// Reassigning the same ID must not cancel an active drag.
+	widget.setId(6);
+	QCOMPARE(completedSpy.count(), 0);
+
+	// Changing ID mid-drag must emit resizeOrMoveCompleted with the previous ID once and reset cmd.
+	widget.setId(9);
+	QCOMPARE(widget.getId(), 9);
+	QCOMPARE(completedSpy.count(), 1);
+	QCOMPARE(completedSpy.at(0).at(0).toInt(), 6);
+
+	// Subsequent hide/release must not double-emit.
+	widget.hide();
+	sendMouseRelease(widget, center, Qt::LeftButton, Qt::NoButton);
+	QCOMPARE(completedSpy.count(), 1);
+}
+
 void GrabManagerRecoveryTest::testGrabWidgetNonDraggableAndRightClickDoNotPause()
 {
 	GrabWidget staticWidget(1, 0);

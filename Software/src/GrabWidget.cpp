@@ -219,8 +219,7 @@ void GrabWidget::settingsProfileChanged()
 		move(ledPos);
 		resize(ledSize);
 
-		cmd = NOP;
-		emit resizeOrMoveCompleted(m_selfId);
+		cancelResizeOrMove();
 	}
 }
 
@@ -618,9 +617,9 @@ void GrabWidget::cancelResizeOrMove()
 	cmd = NOP;
 	if (m_features & AllowMove)
 		setCursorOnAll(Qt::OpenHandCursor);
-	emit resizeOrMoveCompleted(m_selfId);
 	if (isVisible())
 		update();
+	emit resizeOrMoveCompleted(m_selfId);
 }
 
 void GrabWidget::hideEvent(QHideEvent *event)

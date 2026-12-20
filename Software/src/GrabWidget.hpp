@@ -92,7 +92,7 @@ private slots:
 	void onBlueCoef_ValueChanged(double value);
 
 private:
-	virtual void closeEvent(QCloseEvent *event);
+	virtual void closeEvent(QCloseEvent *event) override;
 	void setCursorOnAll(Qt::CursorShape cursor);
 	void checkAndSetCursors(QMouseEvent *pe);
 	void setBackgroundColor(const QColor& color);
@@ -155,14 +155,14 @@ private:
 	QList<GrabWidget*> *m_fellows{ nullptr };
 
 protected:
-	virtual void mousePressEvent(QMouseEvent *pe);
-	virtual void mouseMoveEvent(QMouseEvent *pe);
-	virtual void mouseReleaseEvent(QMouseEvent *pe);
+	virtual void mousePressEvent(QMouseEvent *pe) override;
+	virtual void mouseMoveEvent(QMouseEvent *pe) override;
+	virtual void mouseReleaseEvent(QMouseEvent *pe) override;
 	virtual void hideEvent(QHideEvent *event) override;
 	virtual void focusOutEvent(QFocusEvent *event) override;
 	virtual bool event(QEvent *event) override;
-	virtual void wheelEvent(QWheelEvent *);
-	virtual void resizeEvent(QResizeEvent *);
-	virtual void paintEvent(QPaintEvent *);
+	virtual void wheelEvent(QWheelEvent *) override;
+	virtual void resizeEvent(QResizeEvent *) override;
+	virtual void paintEvent(QPaintEvent *) override;
 };
 

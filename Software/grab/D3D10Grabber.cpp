@@ -40,6 +40,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
 #include <new>
 #include <stdio.h>
 #include <vector>
@@ -78,9 +79,13 @@ namespace {
 		ScopedMutexLock(HANDLE mutex, DWORD timeoutMs)
 			: m_mutex(mutex)
 			, m_outcome(D3D10GrabberPolicy::MutexWaitOutcome::Failed)
+			, m_lastError(ERROR_SUCCESS)
 		{
 			if (m_mutex != NULL) {
 				const DWORD waitRc = WaitForSingleObject(m_mutex, timeoutMs);
+				if (waitRc == WAIT_FAILED) {
+					m_lastError = GetLastError();
+				}
 				m_outcome = D3D10GrabberPolicy::classifyMutexWaitResult(static_cast<std::uint32_t>(waitRc));
 			}
 		}
@@ -96,10 +101,12 @@ namespace {
 
 		D3D10GrabberPolicy::MutexWaitOutcome outcome() const { return m_outcome; }
 		bool ownsLock() const { return D3D10GrabberPolicy::ownsMutex(m_outcome); }
+		DWORD lastError() const { return m_lastError; }
 
 	private:
 		HANDLE m_mutex;
 		D3D10GrabberPolicy::MutexWaitOutcome m_outcome;
+		DWORD m_lastError;
 	};
 
 	bool isExistingHighIlAdminObject(HANDLE hObj, PSECURITY_DESCRIPTOR pDesiredSD) {
@@ -253,7 +260,8 @@ namespace {
 					qCritical() << Q_FUNC_INFO << "couldn't reset frameGrabbedEvent";
 				}
 			} else if (WAIT_FAILED == waitRc) {
-				qCritical() << Q_FUNC_INFO << "WaitForSingleObject on frameGrabbedEvent failed, error:" << GetLastError();
+				const DWORD waitErr = GetLastError();
+				qCritical() << Q_FUNC_INFO << "WaitForSingleObject on frameGrabbedEvent failed, error:" << waitErr;
 				break;
 			}
 		}
@@ -387,18 +395,33 @@ namespace {
 	}
 
 	template <typename WorkerT>
+	void detachThreadCleanup(QThread *rawThread, WorkerT *rawWorker)
+	{
+		auto cleaned = std::make_shared<bool>(false);
+		QObject::connect(rawThread, &QThread::finished, rawThread, [rawThread, rawWorker, cleaned]() {
+			if (*cleaned)
+				return;
+			*cleaned = true;
+			rawThread->wait();
+			delete rawWorker;
+			rawThread->deleteLater();
+		});
+		if (rawThread->isFinished() && !*cleaned) {
+			*cleaned = true;
+			rawThread->wait();
+			delete rawWorker;
+			delete rawThread;
+		}
+	}
+
+	template <typename WorkerT>
 	void stopAndReleaseThread(QScopedPointer<QThread> &thread, QScopedPointer<WorkerT> &worker)
 	{
 		if (thread) {
 			thread->quit();
 			if (!thread->wait(D3D10GrabberPolicy::kShutdownThreadWaitMs)) {
 				qWarning() << Q_FUNC_INFO << "D3D10Grabber helper thread did not exit within timeout; detaching cleanup";
-				QThread *rawThread = thread.take();
-				WorkerT *rawWorker = worker.take();
-				QObject::connect(rawThread, &QThread::finished, rawThread, [rawThread, rawWorker]() {
-					delete rawWorker;
-					rawThread->deleteLater();
-				});
+				detachThreadCleanup(thread.take(), worker.take());
 				return;
 			}
 		}
@@ -420,7 +443,7 @@ public:
 			m_mutex(NULL),
 			m_isStarted(false),
 			m_memMap(NULL),
-			m_lastFrameId(0),
+			m_lastFrameId(HOOKSGRABBER_BLANK_FRAME_ID),
 			m_grabDelay(50),
 			m_isInited(false),
 			m_isFrameGrabbedDuringLastSecond(false),
@@ -716,12 +739,13 @@ public:
 				blankDesc.frameId = HOOKSGRABBER_BLANK_FRAME_ID;
 				memcpy(m_memMap, &blankDesc, sizeof(blankDesc));
 				m_memDesc = blankDesc;
+				m_lastFrameId = HOOKSGRABBER_BLANK_FRAME_ID;
 				return GrabResultFrameNotReady;
 			}
 
 			if (!D3D10GrabberPolicy::canReadSharedFrame(waitOutcome)) {
 				if (waitOutcome == D3D10GrabberPolicy::MutexWaitOutcome::Failed) {
-					qWarning() << Q_FUNC_INFO << "WaitForSingleObject on shared memory mutex failed, error:" << GetLastError();
+					qWarning() << Q_FUNC_INFO << "WaitForSingleObject on shared memory mutex failed, error:" << lock.lastError();
 					return GrabResultError;
 				}
 				return GrabResultFrameNotReady;
@@ -956,10 +980,14 @@ private:
 
 		stop();
 
-		if (m_processesScanAndInfectTimer)
+		if (m_processesScanAndInfectTimer) {
 			m_processesScanAndInfectTimer->stop();
-		if (m_checkIfFrameGrabbedTimer)
+			m_processesScanAndInfectTimer->disconnect();
+		}
+		if (m_checkIfFrameGrabbedTimer) {
 			m_checkIfFrameGrabbedTimer->stop();
+			m_checkIfFrameGrabbedTimer->disconnect();
+		}
 
 		if (m_worker) {
 			disconnect(m_worker.data(), nullptr, this, nullptr);
@@ -977,12 +1005,7 @@ private:
 				m_injectorThread.reset();
 			} else {
 				qWarning() << Q_FUNC_INFO << "D3D10GrabberInjector thread did not exit within timeout; detaching cleanup";
-				QThread *rawThread = m_injectorThread.take();
-				D3D10GrabberInjector *rawInjector = m_injector.take();
-				QObject::connect(rawThread, &QThread::finished, rawThread, [rawThread, rawInjector]() {
-					delete rawInjector;
-					rawThread->deleteLater();
-				});
+				detachThreadCleanup(m_injectorThread.take(), m_injector.take());
 			}
 		} else if (m_injector) {
 			m_injector->sanitizeProcesses();
