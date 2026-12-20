@@ -68,8 +68,10 @@ namespace
 
 		QVERIFY2(fft[targetBin + 3] < 0.03f * expectedAmplitude,
 			qPrintable(QStringLiteral("Expected fft[%1] < %2, got %3").arg(targetBin + 3).arg(0.03f * expectedAmplitude).arg(fft[targetBin + 3])));
-		QVERIFY2(fft[targetBin - 3] < 0.03f * expectedAmplitude,
-			qPrintable(QStringLiteral("Expected fft[%1] < %2, got %3").arg(targetBin - 3).arg(0.03f * expectedAmplitude).arg(fft[targetBin - 3])));
+		if (targetBin >= 3) {
+			QVERIFY2(fft[targetBin - 3] < 0.03f * expectedAmplitude,
+				qPrintable(QStringLiteral("Expected fft[%1] < %2, got %3").arg(targetBin - 3).arg(0.03f * expectedAmplitude).arg(fft[targetBin - 3])));
+		}
 
 		for (size_t i = 0; i < fftSize; ++i) {
 			const size_t dist = (i > targetBin) ? (i - targetBin) : (targetBin - i);
