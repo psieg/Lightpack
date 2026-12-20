@@ -148,7 +148,60 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
-      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Setup MSVC environment
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
+          if (-not $vsPath) {
+            throw "Visual Studio with VC++ x86/x64 tools not found"
+          }
+          $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvarsall.bat'
+          if (-not (Test-Path $vcvars)) {
+            throw "vcvarsall.bat not found at $vcvars"
+          }
+          Write-Host "Using $vcvars"
+
+          $before = [hashtable]::new([StringComparer]::OrdinalIgnoreCase)
+          Get-ChildItem env: | ForEach-Object { $before[$_.Name] = $_.Value }
+
+          $marker = '__VSCMD_ENV_START__'
+          $output = & cmd.exe /d /s /c "call `"$vcvars`" x64 && echo $marker&& set"
+          $rc = $LASTEXITCODE
+
+          $inEnv = $false
+          $envLines = [System.Collections.Generic.List[string]]::new()
+          $exportedNames = [System.Collections.Generic.List[string]]::new()
+          foreach ($line in $output) {
+            if (-not $inEnv) {
+              if ($line.Trim() -eq $marker) {
+                $inEnv = $true
+              } else {
+                Write-Host $line
+              }
+              continue
+            }
+            $idx = $line.IndexOf('=')
+            if ($idx -le 0) { continue }
+            $name = $line.Substring(0, $idx)
+            $value = $line.Substring($idx + 1)
+            if ($name -ieq 'PROMPT') { continue }
+            if (-not $before.ContainsKey($name) -or $before[$name] -cne $value) {
+              $delim = "EOF_$([guid]::NewGuid().ToString('N'))"
+              $envLines.Add("$name<<$delim")
+              $envLines.Add($value)
+              $envLines.Add($delim)
+              $exportedNames.Add($name)
+            }
+          }
+
+          if ($rc -ne 0 -or -not $inEnv) {
+            throw "vcvarsall.bat failed (exit code $rc)"
+          }
+          if ($envLines.Count -gt 0) {
+            Add-Content -Path $env:GITHUB_ENV -Value $envLines -Encoding utf8NoBOM
+          }
+          Write-Host "Exported $($exportedNames.Count) MSVC environment variables: $($exportedNames -join ', ')"
       - name: Install Qt
         uses: jurplel/install-qt-action@v4
         with:
