@@ -143,14 +143,6 @@ win32 {
     contains(DEFINES,WASAPI_SOUND_SUPPORT) {
         DEFINES += SOUNDVIZ_SUPPORT
     }
-
-    contains(DEFINES,NIGHTLIGHT_SUPPORT) {
-        contains(QMAKE_TARGET.arch, x86_64) {
-            Release:LIBS += -L$${NIGHTLIGHT_DIR}/Release/
-            Debug:LIBS += -L$${NIGHTLIGHT_DIR}/Debug/
-            LIBS += -lNightLightLibrary
-        }
-    }
 }
 
 unix:!macx{

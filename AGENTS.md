@@ -8,6 +8,7 @@
 | **Qt SDK (Qt 6.x)** | MSVC 64-bit kit (with `SerialPort`) | Qt base, tools, and `SerialPort` dev packages / frameworks |
 | **TLS / Crypto** *(for update check)* | Built-in Windows Schannel & CNG (no OpenSSL required) | System OpenSSL package / library |
 | **Sound Visualizer** *(optional)* | Built-in Windows WASAPI + Prismatik FFT (no external libraries) | Platform audio/FFT libs (e.g. PulseAudio + FFTW3 on Linux; built-in on macOS) |
+| **Night Light** *(optional)* | Built-in Windows CloudStore reader (no external libraries) | Built-in CoreBrightness on macOS |
 | **Platform Libraries** | Included in Windows SDK | USB / device headers as required by OS (e.g. `libusb`, `libudev` on Linux) |
 
 ## Environment

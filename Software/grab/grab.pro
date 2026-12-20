@@ -88,6 +88,7 @@ HEADERS += \
     include/BlueLightReduction.hpp \
     include/DDuplRecoveryPolicy.hpp \
     include/HdrToneMapping.hpp \
+    include/WinNightLightParser.hpp \
     $${GRABBERS_HEADERS}
 
 SOURCES += \
@@ -96,6 +97,7 @@ SOURCES += \
     include/ColorProvider.cpp \
     BlueLightReduction.cpp \
     HdrToneMapping.cpp \
+    WinNightLightParser.cpp \
     $${GRABBERS_SOURCES}
 
 win32 {
@@ -110,13 +112,6 @@ win32 {
         QMAKE_CXXFLAGS += /permissive-
         # Create "fake" project dependencies of the libraries used dynamically
         LIBS += -lprismatik-hooks -llibraryinjector -lprismatik-unhook
-    }
-
-    contains(DEFINES,NIGHTLIGHT_SUPPORT) {
-      contains(QMAKE_TARGET.arch, x86_64) {
-        Release:INCLUDEPATH += $${NIGHTLIGHT_DIR}/Release/
-        Debug:INCLUDEPATH += $${NIGHTLIGHT_DIR}/Debug/
-      }
     }
 
     HEADERS += \

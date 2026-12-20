@@ -26,8 +26,12 @@
 #include "WinUtils.hpp"
 
 #ifdef NIGHTLIGHT_SUPPORT
-#include "NightLightLibrary.h"
+#include "WinNightLightParser.hpp"
 #include "PrismatikMath.hpp"
+#include <chrono>
+#include <cstdint>
+#include <mutex>
+#include <thread>
 #endif // NIGHTLIGHT_SUPPORT
 
 #include <psapi.h>
@@ -373,25 +377,347 @@ VOID FreeHookObjectSD(PSECURITY_DESCRIPTOR pSD) {
 }
 
 #if defined(NIGHTLIGHT_SUPPORT)
-	NightLight::NightLight() : _client(new NightLightLibrary::NightLightWrapper())
+namespace
+{
+	struct NightLightKeyPaths
 	{
-		_client->startWatching();
+		const wchar_t* stateSubKey;
+		const wchar_t* settingsSubKey;
+		bool allowLegacyHeader;
+	};
+
+	const NightLightKeyPaths kActiveNightLightKeys = {
+		L"Software\\Microsoft\\Windows\\CurrentVersion\\CloudStore\\Store\\DefaultAccount\\Current\\default$windows.data.bluelightreduction.bluelightreductionstate\\windows.data.bluelightreduction.bluelightreductionstate",
+		L"Software\\Microsoft\\Windows\\CurrentVersion\\CloudStore\\Store\\DefaultAccount\\Current\\default$windows.data.bluelightreduction.settings\\windows.data.bluelightreduction.settings",
+		false
+	};
+
+	const NightLightKeyPaths kLegacyNightLightKeys = {
+		L"Software\\Microsoft\\Windows\\CurrentVersion\\CloudStore\\Store\\Cache\\DefaultAccount\\$$windows.data.bluelightreduction.bluelightreductionstate\\Current",
+		L"Software\\Microsoft\\Windows\\CurrentVersion\\CloudStore\\Store\\Cache\\DefaultAccount\\$$windows.data.bluelightreduction.settings\\Current",
+		true
+	};
+
+	constexpr DWORD kMaxNightLightBlobBytes = 65536;
+	constexpr DWORD kNightLightReopenDelayMs = 5000;
+	constexpr int kMaxRegistryReadAttempts = 4;
+
+	std::int64_t steadyNowMs()
+	{
+		return std::chrono::duration_cast<std::chrono::milliseconds>(
+			std::chrono::steady_clock::now().time_since_epoch()).count();
+	}
+
+	bool readRegistryBinary(const wchar_t* subKey, std::vector<std::uint8_t>& out)
+	{
+		out.clear();
+		HKEY hKey = NULL;
+		if (RegOpenKeyExW(HKEY_CURRENT_USER, subKey, 0, KEY_READ, &hKey) != ERROR_SUCCESS)
+			return false;
+
+		DWORD type = 0;
+		DWORD size = 0;
+		LONG rc = RegQueryValueExW(hKey, L"Data", NULL, &type, NULL, &size);
+		bool ok = false;
+		if (rc == ERROR_SUCCESS && type == REG_BINARY)
+		{
+			for (int attempt = 0; attempt < kMaxRegistryReadAttempts && size > 0 && size <= kMaxNightLightBlobBytes; ++attempt)
+			{
+				out.resize(size);
+				rc = RegQueryValueExW(hKey, L"Data", NULL, &type, out.data(), &size);
+				if (rc == ERROR_SUCCESS)
+				{
+					if (type == REG_BINARY && size > 0 && size <= out.size())
+					{
+						out.resize(size);
+						ok = true;
+					}
+					break;
+				}
+				if (rc != ERROR_MORE_DATA || type != REG_BINARY)
+					break;
+			}
+		}
+
+		if (!ok)
+			out.clear();
+		RegCloseKey(hKey);
+		return ok;
+	}
+
+	bool readStateFromKey(const NightLightKeyPaths& paths, Grab::WinNightLight::State& out)
+	{
+		std::vector<std::uint8_t> bytes;
+		return readRegistryBinary(paths.stateSubKey, bytes) &&
+			Grab::WinNightLight::parseStateBlob(bytes.data(), bytes.size(), out, paths.allowLegacyHeader);
+	}
+
+	bool readSettingsFromKey(const NightLightKeyPaths& paths, Grab::WinNightLight::Settings& out)
+	{
+		std::vector<std::uint8_t> bytes;
+		return readRegistryBinary(paths.settingsSubKey, bytes) &&
+			Grab::WinNightLight::parseSettingsBlob(bytes.data(), bytes.size(), out, paths.allowLegacyHeader);
+	}
+
+	const NightLightKeyPaths* detectNightLightKeyPaths()
+	{
+		Grab::WinNightLight::State state;
+		Grab::WinNightLight::Settings settings;
+		if (readStateFromKey(kActiveNightLightKeys, state) && readSettingsFromKey(kActiveNightLightKeys, settings))
+			return &kActiveNightLightKeys;
+		if (readStateFromKey(kLegacyNightLightKeys, state) && readSettingsFromKey(kLegacyNightLightKeys, settings))
+			return &kLegacyNightLightKeys;
+		return nullptr;
+	}
+} // namespace
+
+	struct NightLight::Impl
+	{
+		struct WatchEntry
+		{
+			const wchar_t* subKey = nullptr;
+			HKEY keyHandle = NULL;
+			HANDLE eventHandle = NULL;
+			bool armed = false;
+		};
+
+		explicit Impl(const NightLightKeyPaths& keyPaths) : paths(keyPaths)
+		{
+			const bool hasState = readStateFromKey(paths, lastState);
+			const bool hasSettings = readSettingsFromKey(paths, lastSettings);
+			if (hasState || hasSettings)
+			{
+				smoother.reset(
+					lastState.active && lastState.usable,
+					lastSettings.previewing,
+					lastSettings.colorTemperature,
+					steadyNowMs());
+			}
+		}
+
+		~Impl()
+		{
+			stopWatching();
+		}
+
+		void startWatching()
+		{
+			if (watchThread.joinable())
+				return;
+
+			stopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+			entries[0].subKey = paths.stateSubKey;
+			entries[1].subKey = paths.settingsSubKey;
+			entries[0].eventHandle = CreateEventW(NULL, FALSE, FALSE, NULL);
+			entries[1].eventHandle = CreateEventW(NULL, FALSE, FALSE, NULL);
+
+			if (!stopEvent || !entries[0].eventHandle || !entries[1].eventHandle)
+			{
+				closeHandles();
+				qWarning() << Q_FUNC_INFO << "Unable to create Night Light watcher events:" << GetLastError();
+				return;
+			}
+
+			watchThread = std::thread([this]() { watchLoop(); });
+		}
+
+		void stopWatching()
+		{
+			if (stopEvent)
+				SetEvent(stopEvent);
+			if (watchThread.joinable())
+				watchThread.join();
+			closeHandles();
+		}
+
+		bool sample(std::uint16_t& colorTemperatureOut)
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			const std::int64_t nowMs = steadyNowMs();
+			if (!smoother.isEngaged(nowMs))
+			{
+				colorTemperatureOut = Grab::WinNightLight::kMaxColorTemperature;
+				return false;
+			}
+			colorTemperatureOut = smoother.colorTemperature(nowMs);
+			return true;
+		}
+
+	private:
+		void closeHandles()
+		{
+			for (WatchEntry& entry : entries)
+			{
+				if (entry.keyHandle)
+				{
+					RegCloseKey(entry.keyHandle);
+					entry.keyHandle = NULL;
+				}
+				if (entry.eventHandle)
+				{
+					CloseHandle(entry.eventHandle);
+					entry.eventHandle = NULL;
+				}
+				entry.armed = false;
+			}
+			if (stopEvent)
+			{
+				CloseHandle(stopEvent);
+				stopEvent = NULL;
+			}
+		}
+
+		static void armEntry(WatchEntry& entry)
+		{
+			if (!entry.keyHandle)
+			{
+				HKEY hKey = NULL;
+				if (RegOpenKeyExW(HKEY_CURRENT_USER, entry.subKey, 0, KEY_READ | KEY_NOTIFY, &hKey) != ERROR_SUCCESS)
+					return;
+				entry.keyHandle = hKey;
+			}
+			if (!entry.armed)
+			{
+				const LONG rc = RegNotifyChangeKeyValue(
+					entry.keyHandle, FALSE, REG_NOTIFY_CHANGE_LAST_SET, entry.eventHandle, TRUE);
+				if (rc == ERROR_SUCCESS)
+				{
+					entry.armed = true;
+				}
+				else if (rc == ERROR_KEY_DELETED)
+				{
+					RegCloseKey(entry.keyHandle);
+					entry.keyHandle = NULL;
+				}
+			}
+		}
+
+		void refreshSnapshot(bool readState, bool readSettings)
+		{
+			Grab::WinNightLight::State nextState;
+			Grab::WinNightLight::Settings nextSettings;
+			bool stateOk = false;
+			bool settingsOk = false;
+
+			if (readState)
+				stateOk = readStateFromKey(paths, nextState);
+			if (readSettings)
+				settingsOk = readSettingsFromKey(paths, nextSettings);
+			if (!stateOk && !settingsOk)
+				return;
+
+			std::lock_guard<std::mutex> lock(mutex);
+			if (stateOk)
+				lastState = nextState;
+			if (settingsOk)
+				lastSettings = nextSettings;
+			smoother.update(
+				lastState.active && lastState.usable,
+				lastSettings.previewing,
+				lastState.trigger,
+				lastSettings.colorTemperature,
+				steadyNowMs());
+		}
+
+		void watchLoop()
+		{
+			// Arm before reading so updates occurring during startup are not missed.
+			armEntry(entries[0]);
+			armEntry(entries[1]);
+			refreshSnapshot(true, true);
+
+			for (;;)
+			{
+				HANDLE waitHandles[3] = { stopEvent, NULL, NULL };
+				int handleToEntry[3] = { -1, -1, -1 };
+				DWORD handleCount = 1;
+				bool allArmed = true;
+				bool newlyArmed[2] = { false, false };
+
+				for (int i = 0; i < 2; ++i)
+				{
+					if (!entries[i].armed)
+					{
+						armEntry(entries[i]);
+						newlyArmed[i] = entries[i].armed;
+					}
+					if (entries[i].armed)
+					{
+						handleToEntry[handleCount] = i;
+						waitHandles[handleCount] = entries[i].eventHandle;
+						++handleCount;
+					}
+					else
+					{
+						allArmed = false;
+					}
+				}
+
+				if (newlyArmed[0] || newlyArmed[1])
+					refreshSnapshot(newlyArmed[0], newlyArmed[1]);
+
+				const DWORD timeoutMs = allArmed ? INFINITE : kNightLightReopenDelayMs;
+				const DWORD waitResult = WaitForMultipleObjects(handleCount, waitHandles, FALSE, timeoutMs);
+				if (waitResult == WAIT_OBJECT_0 || waitResult == WAIT_FAILED)
+					break;
+
+				if (waitResult == WAIT_TIMEOUT)
+					continue;
+
+				const DWORD signaledIndex = waitResult - WAIT_OBJECT_0;
+				if (signaledIndex > 0 && signaledIndex < handleCount)
+				{
+					const int entryIndex = handleToEntry[signaledIndex];
+					if (entryIndex >= 0 && entryIndex < 2)
+					{
+						entries[entryIndex].armed = false;
+						// Re-arm immediately before reading to avoid missing rapid slider updates.
+						armEntry(entries[entryIndex]);
+						refreshSnapshot(entryIndex == 0, entryIndex == 1);
+					}
+				}
+			}
+		}
+
+		const NightLightKeyPaths& paths;
+		HANDLE stopEvent = NULL;
+		WatchEntry entries[2];
+		std::thread watchThread;
+		std::mutex mutex;
+		Grab::WinNightLight::State lastState;
+		Grab::WinNightLight::Settings lastSettings;
+		Grab::WinNightLight::TransitionSmoother smoother;
+	};
+
+	NightLight::NightLight() : _client(nullptr)
+	{
+		if (const NightLightKeyPaths* paths = detectNightLightKeyPaths())
+		{
+			_client = new Impl(*paths);
+			_client->startWatching();
+		}
 	}
 
 	NightLight::~NightLight()
 	{
-		_client->stopWatching();
 		delete _client;
+		_client = nullptr;
 	}
 
 	bool NightLight::isSupported()
 	{
-		return NightLightLibrary::NightLightWrapper::isSupported(true);
+		return detectNightLightKeyPaths() != nullptr;
 	}
 
 	void NightLight::apply(QList<QRgb>& colors, const double gamma)
 	{
-		PrismatikMath::applyColorTemperature(colors, _client->getSmoothenedColorTemperature(), gamma);
+		std::uint16_t colorTemp = Grab::WinNightLight::kMaxColorTemperature;
+		if (_client && _client->sample(colorTemp))
+		{
+			PrismatikMath::applyColorTemperature(colors, colorTemp, gamma);
+			return;
+		}
+		_gammaRamp.apply(colors, gamma);
 	}
 #endif // NIGHTLIGHT_SUPPORT
 
@@ -399,10 +725,13 @@ VOID FreeHookObjectSD(PSECURITY_DESCRIPTOR pSD) {
 	{
 		HDC dc = NULL;
 		WORD GammaArray[3][256];
-		return loadGamma(&GammaArray, &dc);
+		const bool supported = loadGamma(&GammaArray, &dc);
+		if (dc != NULL)
+			DeleteDC(dc);
+		return supported;
 	}
 
-	bool GammaRamp::loadGamma(LPVOID gamma, HDC* dc)
+	bool GammaRamp::loadGamma(LPVOID gamma, HDC* dc, bool logFailure)
 	{
 		POINT p;
 		MONITORINFOEX monInfo;
@@ -412,13 +741,22 @@ VOID FreeHookObjectSD(PSECURITY_DESCRIPTOR pSD) {
 
 		HMONITOR mon = MonitorFromPoint(p, MONITOR_DEFAULTTOPRIMARY);
 		if (!GetMonitorInfo(mon, &monInfo)) {
-			qWarning() << Q_FUNC_INFO << "Unable to get monitor info:" << GetLastError();
+			if (logFailure)
+				qWarning() << Q_FUNC_INFO << "Unable to get monitor info:" << GetLastError();
 			return false;
 		}
 
 		*dc = CreateDC(TEXT("DISPLAY"), monInfo.szDevice, NULL, NULL);
+		if (*dc == NULL) {
+			if (logFailure)
+				qWarning() << Q_FUNC_INFO << "Unable to create DC:" << GetLastError();
+			return false;
+		}
 		if (!GetDeviceGammaRamp(*dc, gamma)) {
-			qWarning() << Q_FUNC_INFO << "Unable to create DC:" << GetLastError();
+			if (logFailure)
+				qWarning() << Q_FUNC_INFO << "Unable to get device gamma ramp:" << GetLastError();
+			DeleteDC(*dc);
+			*dc = NULL;
 			return false;
 		}
 
@@ -427,16 +765,21 @@ VOID FreeHookObjectSD(PSECURITY_DESCRIPTOR pSD) {
 
 	void GammaRamp::apply(QList<QRgb>& colors, const double/*gamma*/)
 	{
-		HDC dc = NULL;
-
 		// Reload the gamma ramp every 15 seconds only.
 		// There seems to be a memory leak somewhere in the API and we don't
 		// expect the ramp to change every frame.
-		if (time(nullptr) - _gammaAge > 15) {
-			if (!loadGamma(&_gammaArray, &dc))
-				return;
-			_gammaAge = time(nullptr);
+		const time_t now = time(nullptr);
+		if (now - _gammaAge > 15) {
+			HDC dc = NULL;
+			_gammaAge = now;
+			_hasGamma = loadGamma(&_gammaArray, &dc, !_loadFailed);
+			_loadFailed = !_hasGamma;
+			if (dc != NULL)
+				DeleteDC(dc);
 		}
+
+		if (!_hasGamma)
+			return;
 
 		for (QRgb& color : colors) {
 			int red = qRed(color);
@@ -449,8 +792,6 @@ VOID FreeHookObjectSD(PSECURITY_DESCRIPTOR pSD) {
 
 			color = qRgb(red, green, blue);
 		}
-
-		DeleteObject(dc);
 	}
 
 } // namespace WinUtils
