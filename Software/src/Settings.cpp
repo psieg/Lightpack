@@ -100,8 +100,12 @@ SynchronizedSettings *createSynchronizedSettings(const QString &fileName, QMutex
 	settings->setIniCodec("UTF-8");
 	#endif
 
-	if (migrateCoordinates)
+	if (migrateCoordinates) {
 		SettingsScope::Settings::migrateProfileCoordinates(settings);
+#ifdef Q_OS_WIN
+		SettingsScope::Settings::migrateProfileSoundVisualizerDevice(settings);
+#endif
+	}
 
 	if (ownerThread != nullptr && settings->thread() != ownerThread)
 		settings->moveToThread(ownerThread);
@@ -338,6 +342,7 @@ static const QString Lamp = QStringLiteral("MoodLamp/Lamp");
 namespace SoundVisualizer
 {
 static const QString Device = QStringLiteral("SoundVisualizer/Device");
+static const QString DeviceId = QStringLiteral("SoundVisualizer/DeviceId");
 static const QString Visualizer = QStringLiteral("SoundVisualizer/Visualizer");
 static const QString MinColor = QStringLiteral("SoundVisualizer/MinColor");
 static const QString MaxColor = QStringLiteral("SoundVisualizer/MaxColor");
@@ -2028,6 +2033,20 @@ void Settings::setSoundVisualizerDevice(int value)
 	emit m_this->soundVisualizerDeviceChanged(value);
 }
 
+QString Settings::getSoundVisualizerDeviceId()
+{
+	const QString id = value(Profile::Key::SoundVisualizer::DeviceId).toString().trimmed();
+	return id.isEmpty() ? Profile::SoundVisualizer::DeviceIdDefault : id;
+}
+
+void Settings::setSoundVisualizerDeviceId(const QString &value)
+{
+	const QString normalized = value.trimmed().isEmpty() ? Profile::SoundVisualizer::DeviceIdDefault : value.trimmed();
+	DEBUG_LOW_LEVEL << Q_FUNC_INFO << normalized;
+	setValue(Profile::Key::SoundVisualizer::DeviceId, normalized);
+	emit m_this->soundVisualizerDeviceIdChanged(normalized);
+}
+
 int Settings::getSoundVisualizerVisualizer()
 {
 	return value(Profile::Key::SoundVisualizer::Visualizer).toInt();
@@ -2399,6 +2418,9 @@ void Settings::initCurrentProfile(bool isResetDefault)
 #ifdef SOUNDVIZ_SUPPORT
 	// [SoundVisualizer]
 	setNewOption(Profile::Key::SoundVisualizer::Device,				Profile::SoundVisualizer::DeviceDefault, isResetDefault);
+#ifdef Q_OS_WIN
+	setNewOption(Profile::Key::SoundVisualizer::DeviceId,			Profile::SoundVisualizer::DeviceIdDefault, isResetDefault);
+#endif
 	setNewOption(Profile::Key::SoundVisualizer::Visualizer,			Profile::SoundVisualizer::VisualizerDefault, isResetDefault);
 	setNewOption(Profile::Key::SoundVisualizer::MinColor,			Profile::SoundVisualizer::MinColorDefault, isResetDefault);
 	setNewOption(Profile::Key::SoundVisualizer::MaxColor,			Profile::SoundVisualizer::MaxColorDefault, isResetDefault);
@@ -2747,5 +2769,33 @@ void Settings::migrateProfileCoordinates(QSettings *profile)
 #else
 	Q_UNUSED(profile)
 #endif
+}
+
+void Settings::migrateProfileSoundVisualizerDevice(QSettings *profile)
+{
+	if (!profile)
+		return;
+
+	const QString existingId = profile->value(Profile::Key::SoundVisualizer::DeviceId).toString().trimmed();
+	if (!existingId.isEmpty())
+		return;
+
+	QString migratedId = Profile::SoundVisualizer::DeviceIdDefault;
+	if (profile->contains(Profile::Key::SoundVisualizer::Device)) {
+		bool ok = false;
+		const QVariant legacyValue = profile->value(Profile::Key::SoundVisualizer::Device);
+		const int legacyDevice = legacyValue.toInt(&ok);
+		if (ok && legacyDevice == -2) {
+			migratedId = QStringLiteral("default_input");
+		} else if (ok && legacyDevice == -1) {
+			migratedId = QStringLiteral("default_output");
+		} else {
+			qWarning() << Q_FUNC_INFO << "Legacy SoundVisualizer/Device value" << legacyValue
+					   << "cannot be mapped to a stable WASAPI device ID; falling back to default_output";
+		}
+	}
+
+	profile->setValue(Profile::Key::SoundVisualizer::DeviceId, migratedId);
+	profile->sync();
 }
 } /*SettingsScope*/

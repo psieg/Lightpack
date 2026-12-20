@@ -146,11 +146,26 @@ void SoundManagerBase::requestDeviceList()
 void SoundManagerBase::setDevice(int value)
 {
 	DEBUG_MID_LEVEL << Q_FUNC_INFO << value;
+	if (m_device == value)
+		return;
 
-	bool enabled = m_isEnabled;
-	if (enabled) start(false);
+	const bool restart = m_isEnabled && !usesStableDeviceId();
+	if (restart) start(false);
 	m_device = value;
-	if (enabled) start(true);
+	if (restart) start(true);
+}
+
+void SoundManagerBase::setDeviceId(const QString &value)
+{
+	const QString normalized = value.trimmed().isEmpty() ? SoundManagerDeviceInfo::defaultOutputKey() : value.trimmed();
+	DEBUG_MID_LEVEL << Q_FUNC_INFO << normalized;
+	if (m_deviceId == normalized)
+		return;
+
+	const bool restart = m_isEnabled && usesStableDeviceId();
+	if (restart) start(false);
+	m_deviceId = normalized;
+	if (restart) start(true);
 }
 
 void SoundManagerBase::setMinColor(QColor color)
@@ -211,6 +226,8 @@ void SoundManagerBase::initFromSettings()
 {
 	if (const int device = Settings::getSoundVisualizerDevice(); m_device != device)
 		setDevice(device);
+	if (const QString deviceId = Settings::getSoundVisualizerDeviceId(); m_deviceId != deviceId)
+		setDeviceId(deviceId);
 
 	setVisualizer(Settings::getSoundVisualizerVisualizer());
 

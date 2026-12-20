@@ -47,6 +47,7 @@ public:
 
 protected:
 	virtual bool init();
+	virtual bool usesStableDeviceId() const override { return true; }
 	virtual void populateDeviceList(QList<SoundManagerDeviceInfo>& devices, int& recommended);
 	virtual void updateFft();
 
@@ -64,12 +65,11 @@ private:
 		bool isLoopback{false};
 	};
 
-	void enumerateDevices();
+	std::vector<WasapiDevice> enumerateDevices() const;
 	void stopCapture();
 	void captureThreadMain(std::wstring endpointId, bool isLoopback, bool useDefault, std::promise<CaptureStartResult> readyPromise);
 
 	QTimer m_timer;
-	std::vector<WasapiDevice> m_devices;
 	std::mutex m_bufferMutex;
 	PrismatikMath::RealFftAnalyzer m_fftAnalyzer;
 	PrismatikMath::AudioRingBuffer m_ringBuffer;

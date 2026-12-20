@@ -136,6 +136,10 @@ win32 {
         warning("unsupported setup - update src.pro to copy dependencies")
     }
 
+    contains(DEFINES,BASS_SOUND_SUPPORT) {
+        warning("BASS_SOUND_SUPPORT is deprecated; use WASAPI_SOUND_SUPPORT instead (aliasing automatically)")
+        DEFINES += WASAPI_SOUND_SUPPORT
+    }
     contains(DEFINES,WASAPI_SOUND_SUPPORT) {
         DEFINES += SOUNDVIZ_SUPPORT
     }

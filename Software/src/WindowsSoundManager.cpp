@@ -211,21 +211,21 @@ WindowsSoundManager::~WindowsSoundManager()
 	m_isEnabled = false;
 }
 
-void WindowsSoundManager::enumerateDevices()
+std::vector<WindowsSoundManager::WasapiDevice> WindowsSoundManager::enumerateDevices() const
 {
-	m_devices.clear();
+	std::vector<WasapiDevice> devices;
 
 	ScopedComInit com(COINIT_APARTMENTTHREADED);
 	if (!com.ok()) {
 		qCritical() << Q_FUNC_INFO << "CoInitializeEx failed:" << Qt::hex << com.hr;
-		return;
+		return devices;
 	}
 
 	ComPtr<IMMDeviceEnumerator> enumerator = createEnumerator();
 	if (!enumerator)
-		return;
+		return devices;
 
-	auto collectFlow = [this, &enumerator](EDataFlow flow, bool isLoopback) {
+	auto collectFlow = [&devices, &enumerator](EDataFlow flow, bool isLoopback) {
 		IMMDeviceCollection* rawCollection = nullptr;
 		HRESULT hr = enumerator->EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, &rawCollection);
 		if (FAILED(hr) || !rawCollection) {
@@ -265,35 +265,48 @@ void WindowsSoundManager::enumerateDevices()
 			if (isLoopback)
 				name.append(tr(" (loopback)"));
 
-			m_devices.push_back({ std::wstring(id.get()), name, isLoopback });
+			devices.push_back({ std::wstring(id.get()), name, isLoopback });
 		}
 	};
 
 	collectFlow(eRender, true);
 	collectFlow(eCapture, false);
+	return devices;
 }
 
 bool WindowsSoundManager::init()
 {
-	enumerateDevices();
 	m_isInited = true;
 	return true;
 }
 
 void WindowsSoundManager::populateDeviceList(QList<SoundManagerDeviceInfo>& devices, int& recommended)
 {
-	enumerateDevices();
+	const std::vector<WasapiDevice> enumerated = enumerateDevices();
 
-	devices.append(SoundManagerDeviceInfo(defaultOutputDeviceName(), SoundManagerDeviceInfo::DefaultOutputId, SoundManagerDeviceInfo::Default));
-	devices.append(SoundManagerDeviceInfo(defaultInputDeviceName(), SoundManagerDeviceInfo::DefaultInputId, SoundManagerDeviceInfo::Default));
+	devices.append(SoundManagerDeviceInfo(
+		defaultOutputDeviceName(),
+		SoundManagerDeviceInfo::DefaultOutputId,
+		SoundManagerDeviceInfo::Default,
+		true,
+		SoundManagerDeviceInfo::defaultOutputKey()));
+	devices.append(SoundManagerDeviceInfo(
+		defaultInputDeviceName(),
+		SoundManagerDeviceInfo::DefaultInputId,
+		SoundManagerDeviceInfo::Default,
+		true,
+		SoundManagerDeviceInfo::defaultInputKey()));
 	recommended = SoundManagerDeviceInfo::DefaultOutputId;
 
-	for (size_t i = 0; i < m_devices.size(); ++i) {
-		const WasapiDevice& dev = m_devices[i];
+	for (size_t i = 0; i < enumerated.size(); ++i) {
+		const WasapiDevice& dev = enumerated[i];
+		const QString prefix = dev.isLoopback ? QStringLiteral("loopback:") : QStringLiteral("input:");
 		devices.append(SoundManagerDeviceInfo(
 			dev.name,
 			static_cast<int>(i),
-			dev.isLoopback ? SoundManagerDeviceInfo::Loopback : SoundManagerDeviceInfo::Input));
+			dev.isLoopback ? SoundManagerDeviceInfo::Loopback : SoundManagerDeviceInfo::Input,
+			true,
+			prefix + QString::fromStdWString(dev.endpointId)));
 	}
 }
 
@@ -354,6 +367,31 @@ void WindowsSoundManager::captureThreadMain(std::wstring endpointId, bool isLoop
 		if (FAILED(hr) || !rawDevice)
 			return false;
 		ComPtr<IMMDevice> device(rawDevice);
+
+		if (!useDef) {
+			DWORD state = 0;
+			hr = device->GetState(&state);
+			if (FAILED(hr) || state != DEVICE_STATE_ACTIVE) {
+				qWarning() << Q_FUNC_INFO << "Selected WASAPI device is not active (state:" << Qt::hex << state << "hr:" << hr << ")";
+				return false;
+			}
+
+			IMMEndpoint* rawEndpoint = nullptr;
+			hr = device->QueryInterface(__uuidof(IMMEndpoint), reinterpret_cast<void**>(&rawEndpoint));
+			if (FAILED(hr) || !rawEndpoint) {
+				qWarning() << Q_FUNC_INFO << "QueryInterface(IMMEndpoint) failed:" << Qt::hex << hr;
+				return false;
+			}
+			ComPtr<IMMEndpoint> endpoint(rawEndpoint);
+
+			EDataFlow flow = eAll;
+			hr = endpoint->GetDataFlow(&flow);
+			const EDataFlow expectedFlow = loopback ? eRender : eCapture;
+			if (FAILED(hr) || flow != expectedFlow) {
+				qWarning() << Q_FUNC_INFO << "Selected WASAPI endpoint flow mismatch (expected:" << expectedFlow << "actual:" << flow << "hr:" << Qt::hex << hr << ")";
+				return false;
+			}
+		}
 
 		IAudioClient* rawClient = nullptr;
 		hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&rawClient));
@@ -513,20 +551,24 @@ void WindowsSoundManager::start(bool isEnabled)
 		bool isLoopback = true;
 		bool useDefault = true;
 
-		if (m_device == SoundManagerDeviceInfo::DefaultOutputId) {
+		const QString loopbackPrefix = QStringLiteral("loopback:");
+		const QString inputPrefix = QStringLiteral("input:");
+		if (m_deviceId.isEmpty() || m_deviceId == SoundManagerDeviceInfo::defaultOutputKey()) {
 			useDefault = true;
 			isLoopback = true;
-		} else if (m_device == SoundManagerDeviceInfo::DefaultInputId) {
+		} else if (m_deviceId == SoundManagerDeviceInfo::defaultInputKey()) {
 			useDefault = true;
 			isLoopback = false;
-		} else if (m_device >= 0 && static_cast<size_t>(m_device) < m_devices.size()) {
-			const WasapiDevice& dev = m_devices[static_cast<size_t>(m_device)];
-			endpointId = dev.endpointId;
-			isLoopback = dev.isLoopback;
+		} else if (m_deviceId.startsWith(loopbackPrefix) && m_deviceId.size() > loopbackPrefix.size()) {
+			endpointId = m_deviceId.mid(loopbackPrefix.size()).toStdWString();
+			isLoopback = true;
+			useDefault = false;
+		} else if (m_deviceId.startsWith(inputPrefix) && m_deviceId.size() > inputPrefix.size()) {
+			endpointId = m_deviceId.mid(inputPrefix.size()).toStdWString();
+			isLoopback = false;
 			useDefault = false;
 		} else {
-			if (m_device != 0)
-				qWarning() << Q_FUNC_INFO << "Saved device index" << m_device << "out of range - falling back to default output (loopback)";
+			qWarning() << Q_FUNC_INFO << "Unrecognized saved WASAPI device ID" << m_deviceId << "- falling back to default output (loopback)";
 			useDefault = true;
 			isLoopback = true;
 		}

@@ -63,14 +63,43 @@ const QString BaudrateWarningSign = QStringLiteral(" ⚠️");
 #endif
 
 #ifdef SOUNDVIZ_SUPPORT
+constexpr int SoundVizDeviceIdRole = Qt::UserRole + 1;
+
 int findSoundVizDeviceIndex(const QComboBox *comboBox, int recommendedId)
 {
+	const QAbstractItemModel *model = comboBox->model();
+	bool usesStableIds = false;
+	for (int i = 0; i < comboBox->count(); i++) {
+		if (model && !(model->index(i, 0).flags() & Qt::ItemIsEnabled))
+			continue;
+		if (!comboBox->itemData(i, SoundVizDeviceIdRole).toString().isEmpty()) {
+			usesStableIds = true;
+			break;
+		}
+	}
+
+	if (usesStableIds) {
+		const QString selectedDeviceId = Settings::getSoundVisualizerDeviceId();
+		int selectIndex = -1;
+		int recommendedIndex = -1;
+		for (int i = 0; i < comboBox->count(); i++) {
+			if (model && !(model->index(i, 0).flags() & Qt::ItemIsEnabled))
+				continue;
+			const QString itemDeviceId = comboBox->itemData(i, SoundVizDeviceIdRole).toString();
+			if (!itemDeviceId.isEmpty() && itemDeviceId == selectedDeviceId)
+				selectIndex = i;
+			const QVariant itemData = comboBox->itemData(i);
+			if (itemData.isValid() && itemData.toInt() == recommendedId)
+				recommendedIndex = i;
+		}
+		return selectIndex != -1 ? selectIndex : recommendedIndex;
+	}
+
 	int selectedDevice = Settings::getSoundVisualizerDevice();
 	if (selectedDevice == -1)
 		selectedDevice = recommendedId;
 	int selectIndex = -1;
 	int recommendedIndex = -1;
-	const QAbstractItemModel *model = comboBox->model();
 	for (int i = 0; i < comboBox->count(); i++) {
 		if (model && !(model->index(i, 0).flags() & Qt::ItemIsEnabled))
 			continue;
@@ -1033,6 +1062,8 @@ void SettingsWindow::updateAvailableSoundVizDevices(const QList<SoundManagerDevi
 			ui->comboBox_SoundVizDevice->insertSeparator(ui->comboBox_SoundVizDevice->count());
 		const int itemIndex = ui->comboBox_SoundVizDevice->count();
 		ui->comboBox_SoundVizDevice->addItem(devices[i].name, devices[i].id);
+		if (!devices[i].deviceId.isEmpty())
+			ui->comboBox_SoundVizDevice->setItemData(itemIndex, devices[i].deviceId, SoundVizDeviceIdRole);
 		if (!devices[i].supported && model) {
 			if (QStandardItem *item = model->item(itemIndex))
 				item->setFlags(item->flags() & ~(Qt::ItemIsEnabled | Qt::ItemIsSelectable));
@@ -1549,6 +1580,12 @@ void SettingsWindow::onSoundVizDevice_currentIndexChanged(int index)
 	if (!updatingFromSettings) {
 		if (index < 0 || !(ui->comboBox_SoundVizDevice->model()->index(index, 0).flags() & Qt::ItemIsEnabled))
 			return;
+		const QString deviceId = ui->comboBox_SoundVizDevice->itemData(index, SoundVizDeviceIdRole).toString();
+		if (!deviceId.isEmpty()) {
+			DEBUG_MID_LEVEL << Q_FUNC_INFO << index << deviceId;
+			Settings::setSoundVisualizerDeviceId(deviceId);
+			return;
+		}
 		const QVariant data = ui->comboBox_SoundVizDevice->itemData(index);
 		if (!data.isValid())
 			return;

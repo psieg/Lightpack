@@ -230,6 +230,8 @@ public:
 #ifdef SOUNDVIZ_SUPPORT
 	static int getSoundVisualizerDevice();
 	static void setSoundVisualizerDevice(int value);
+	static QString getSoundVisualizerDeviceId();
+	static void setSoundVisualizerDeviceId(const QString &value);
 	static int getSoundVisualizerVisualizer();
 	static void setSoundVisualizerVisualizer(int value);
 	static QColor getSoundVisualizerMinColor();
@@ -290,6 +292,7 @@ private:
 
 public:
 	static void migrateProfileCoordinates(QSettings *profile);
+	static void migrateProfileSoundVisualizerDevice(QSettings *profile);
 	static void setNewOption(const QString & name, const QVariant & value,
 							bool isForceSetOption = false, QSettings * settings = nullptr);
 	static void setNewOptionMain(const QString & name, const QVariant & value,
@@ -385,6 +388,7 @@ signals:
 	void moodLampLampChanged(int value);
 #ifdef SOUNDVIZ_SUPPORT
 	void soundVisualizerDeviceChanged(int value);
+	void soundVisualizerDeviceIdChanged(const QString &value);
 	void soundVisualizerVisualizerChanged(int value);
 	void soundVisualizerMinColorChanged(const QColor color);
 	void soundVisualizerMaxColorChanged(const QColor color);

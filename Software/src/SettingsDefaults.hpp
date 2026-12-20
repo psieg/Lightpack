@@ -205,6 +205,7 @@ static const bool IsLiquidModeDefault = true;
 namespace SoundVisualizer
 {
 static const int DeviceDefault = -1;
+static const QString DeviceIdDefault = QStringLiteral("default_output");
 static const int VisualizerDefault = 0;
 static const QString MinColorDefault = QStringLiteral("#301000");
 static const QString MaxColorDefault = QStringLiteral("#0000FF");

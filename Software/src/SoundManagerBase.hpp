@@ -39,16 +39,19 @@ struct SoundManagerDeviceInfo {
 
 	static constexpr int DefaultOutputId = -1;
 	static constexpr int DefaultInputId = -2;
+	static QString defaultOutputKey() { return QStringLiteral("default_output"); }
+	static QString defaultInputKey() { return QStringLiteral("default_input"); }
 
 	SoundManagerDeviceInfo()
 		: name(QLatin1String("")), id(DefaultOutputId), kind(Input), supported(true) {}
-	SoundManagerDeviceInfo(const QString& name, int id, Kind kind = Input, bool supported = true)
-		: name(name), id(id), kind(kind), supported(supported) {}
+	SoundManagerDeviceInfo(const QString& name, int id, Kind kind = Input, bool supported = true, const QString& deviceId = QString())
+		: name(name), id(id), kind(kind), supported(supported), deviceId(deviceId) {}
 
 	QString name;
 	int id;
 	Kind kind;
 	bool supported;
+	QString deviceId;
 };
 Q_DECLARE_METATYPE(SoundManagerDeviceInfo);
 
@@ -82,6 +85,7 @@ public slots:
 	void settingsProfileChanged(const QString &profileName);
 	void setNumberOfLeds(int value);
 	void setDevice(int value);
+	void setDeviceId(const QString &value);
 	void setVisualizer(int value);
 	void setMinColor(QColor color);
 	void setMaxColor(QColor color);
@@ -96,6 +100,7 @@ protected:
 	static QString defaultOutputDeviceName();
 	static QString defaultInputDeviceName();
 	virtual bool init() = 0;
+	virtual bool usesStableDeviceId() const { return false; }
 	void initColors(int numberOfLeds);
 	virtual void populateDeviceList(QList<SoundManagerDeviceInfo>& devices, int& recommended) = 0;
 	virtual void updateFft() {};
@@ -108,6 +113,7 @@ protected:
 	bool	m_isEnabled{false};
 	bool	m_isInited{false};
 	int		m_device{-1};
+	QString	m_deviceId{ SoundManagerDeviceInfo::defaultOutputKey() };
 	bool	m_isSendDataOnlyIfColorsChanged{false};
 
 	float*	m_fft{nullptr};
