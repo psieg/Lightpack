@@ -74,8 +74,8 @@ GrabWidget::GrabWidget(int id, int features, QList<GrabWidget*> *fellows, QWidge
 	// Setting minimumSize instead does not respect the aspect ratio, leaving at 16 for now
 	ui->button_OpenConfig->setFixedSize(16, 16);
 
-	setId(id);
 	cmd = NOP;
+	setId(id);
 	m_features = features;
 	setFellows(fellows);
 	m_backgroundColor = Qt::white;
@@ -118,6 +118,12 @@ GrabWidget::~GrabWidget()
 {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << m_selfId;
 
+	if (cmd != NOP) {
+		cmd = NOP;
+		emit resizeOrMoveCompleted(m_selfId);
+	}
+
+	delete m_configWidget;
 	delete ui;
 }
 
@@ -196,10 +202,12 @@ void GrabWidget::settingsProfileChanged()
 		m_coefs.green = Settings::getLedCoefGreen(m_selfId);
 		m_coefs.blue = Settings::getLedCoefBlue(m_selfId);
 
-		m_isUpdatingFromSettings = true;
-		m_configWidget->setIsAreaEnabled(Settings::isLedEnabled(m_selfId));
-		m_isUpdatingFromSettings = false;
-		m_configWidget->setCoefs(m_coefs.red, m_coefs.green, m_coefs.blue);
+		if (m_configWidget) {
+			m_isUpdatingFromSettings = true;
+			m_configWidget->setIsAreaEnabled(Settings::isLedEnabled(m_selfId));
+			m_isUpdatingFromSettings = false;
+			m_configWidget->setCoefs(m_coefs.red, m_coefs.green, m_coefs.blue);
+		}
 
 		const QPoint ledPos = Settings::getLedPosition(m_selfId);
 		const QSize ledSize = Settings::getLedSize(m_selfId);
@@ -211,6 +219,7 @@ void GrabWidget::settingsProfileChanged()
 		move(ledPos);
 		resize(ledSize);
 
+		cmd = NOP;
 		emit resizeOrMoveCompleted(m_selfId);
 	}
 }
@@ -241,11 +250,14 @@ void GrabWidget::mousePressEvent(QMouseEvent *pe)
 
 	if (pe->buttons() == Qt::RightButton)
 	{
+		cancelResizeOrMove();
 		// Send signal RightButtonClicked to main window for grouping widgets
 		emit mouseRightButtonClicked(m_selfId);
 	}
 	else if (pe->buttons() == Qt::LeftButton)
 	{
+		const bool wasDragging = (cmd != NOP);
+		cmd = NOP;
 		const bool resizable = m_features & AllowResize;
 		// First check corners
 		if (resizable && eventPosition.x() < BorderWidth && eventPosition.y() < BorderWidth)
@@ -295,11 +307,14 @@ void GrabWidget::mousePressEvent(QMouseEvent *pe)
 			cmd = MOVE;
 			setCursorOnAll(Qt::ClosedHandCursor);
 		}
-		emit resizeOrMoveStarted(m_selfId);
+		if (cmd != NOP && !wasDragging)
+			emit resizeOrMoveStarted(m_selfId);
+		else if (cmd == NOP && wasDragging)
+			emit resizeOrMoveCompleted(m_selfId);
 	}
 	else
 	{
-		cmd = NOP;
+		cancelResizeOrMove();
 	}
 	repaint();
 }
@@ -471,6 +486,13 @@ void GrabWidget::mouseMoveEvent(QMouseEvent *pe)
 {
 	DEBUG_HIGH_LEVEL << Q_FUNC_INFO << "pe->pos() =" << pe->pos();
 
+	if (cmd != NOP && !(pe->buttons() & Qt::LeftButton)) {
+		cancelResizeOrMove();
+		checkAndSetCursors(pe);
+		repaint();
+		return;
+	}
+
 #if (QT_VERSION >= QT_VERSION_CHECK(5, 10, 0))
 	const QScreen* screen = QGuiApplication::screenAt(this->geometry().center());
 	if (screen == nullptr) return;
@@ -576,12 +598,59 @@ void GrabWidget::mouseReleaseEvent(QMouseEvent *pe)
 
 	checkAndSetCursors(pe);
 
+	const bool wasDragging = (cmd != NOP);
 	cmd = NOP;
 
-	saveSizeAndPosition();
-
-	emit resizeOrMoveCompleted(m_selfId);
+	if (wasDragging) {
+		saveSizeAndPosition();
+		emit resizeOrMoveCompleted(m_selfId);
+	}
 	repaint();
+}
+
+void GrabWidget::cancelResizeOrMove()
+{
+	if (cmd == NOP)
+		return;
+
+	DEBUG_MID_LEVEL << Q_FUNC_INFO << m_selfId;
+
+	cmd = NOP;
+	if (m_features & AllowMove)
+		setCursorOnAll(Qt::OpenHandCursor);
+	emit resizeOrMoveCompleted(m_selfId);
+	if (isVisible())
+		update();
+}
+
+void GrabWidget::hideEvent(QHideEvent *event)
+{
+	cancelResizeOrMove();
+	QWidget::hideEvent(event);
+}
+
+void GrabWidget::focusOutEvent(QFocusEvent *event)
+{
+	cancelResizeOrMove();
+	QWidget::focusOutEvent(event);
+}
+
+bool GrabWidget::event(QEvent *event)
+{
+	switch (event->type()) {
+	case QEvent::UngrabMouse:
+	case QEvent::WindowDeactivate:
+	case QEvent::ApplicationDeactivate:
+		cancelResizeOrMove();
+		break;
+	case QEvent::EnabledChange:
+		if (!isEnabled())
+			cancelResizeOrMove();
+		break;
+	default:
+		break;
+	}
+	return QWidget::event(event);
 }
 
 
@@ -731,6 +800,9 @@ void GrabWidget::setId(const int id)
 {
 	DEBUG_HIGH_LEVEL << Q_FUNC_INFO;
 
+	if (cmd != NOP && id != m_selfId)
+		cancelResizeOrMove();
+
 	m_selfId = id;
 	m_selfIdString = QString::number(m_selfId + 1);
 }
@@ -850,6 +922,9 @@ void GrabWidget::onIsAreaEnabled_Toggled(const bool state)
 void GrabWidget::onOpenConfigButton_Clicked()
 {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO;
+
+	if (!m_configWidget)
+		return;
 
 	// Find y-coordinate for center of the button
 	int buttonCenter = ui->button_OpenConfig->pos().y() + ui->button_OpenConfig->height() / 2;

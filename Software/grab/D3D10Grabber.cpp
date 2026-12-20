@@ -37,9 +37,14 @@
 #include <QScreen>
 #include <QGuiApplication>
 #include <QMessageBox>
+#include <atomic>
+#include <cstdint>
 #include <cstdlib>
+#include <new>
 #include <stdio.h>
+#include <vector>
 #include "calculations.hpp"
+#include "D3D10GrabberPolicy.hpp"
 #include "WinUtils.hpp"
 #include "../common/WinDXUtils.hpp"
 #include "../../common/D3D10GrabberDefs.hpp"
@@ -62,6 +67,40 @@ namespace {
 #ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
 #define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
 #endif
+
+	static_assert(D3D10GrabberPolicy::kWaitObject0 == static_cast<std::uint32_t>(WAIT_OBJECT_0), "WAIT_OBJECT_0 mismatch");
+	static_assert(D3D10GrabberPolicy::kWaitAbandoned == static_cast<std::uint32_t>(WAIT_ABANDONED), "WAIT_ABANDONED mismatch");
+	static_assert(D3D10GrabberPolicy::kWaitTimeout == static_cast<std::uint32_t>(WAIT_TIMEOUT), "WAIT_TIMEOUT mismatch");
+	static_assert(D3D10GrabberPolicy::kWaitFailed == static_cast<std::uint32_t>(WAIT_FAILED), "WAIT_FAILED mismatch");
+
+	class ScopedMutexLock {
+	public:
+		ScopedMutexLock(HANDLE mutex, DWORD timeoutMs)
+			: m_mutex(mutex)
+			, m_outcome(D3D10GrabberPolicy::MutexWaitOutcome::Failed)
+		{
+			if (m_mutex != NULL) {
+				const DWORD waitRc = WaitForSingleObject(m_mutex, timeoutMs);
+				m_outcome = D3D10GrabberPolicy::classifyMutexWaitResult(static_cast<std::uint32_t>(waitRc));
+			}
+		}
+
+		~ScopedMutexLock() {
+			if (m_mutex != NULL && D3D10GrabberPolicy::ownsMutex(m_outcome)) {
+				ReleaseMutex(m_mutex);
+			}
+		}
+
+		ScopedMutexLock(const ScopedMutexLock &) = delete;
+		ScopedMutexLock &operator=(const ScopedMutexLock &) = delete;
+
+		D3D10GrabberPolicy::MutexWaitOutcome outcome() const { return m_outcome; }
+		bool ownsLock() const { return D3D10GrabberPolicy::ownsMutex(m_outcome); }
+
+	private:
+		HANDLE m_mutex;
+		D3D10GrabberPolicy::MutexWaitOutcome m_outcome;
+	};
 
 	bool isExistingHighIlAdminObject(HANDLE hObj, PSECURITY_DESCRIPTOR pDesiredSD) {
 		if (!hObj || !IsUserAdmin())
@@ -148,6 +187,7 @@ namespace {
 	public:
 		D3D10GrabberWorker(QObject *parent, LPSECURITY_ATTRIBUTES lpsa);
 		bool init();
+		void wake();
 		~D3D10GrabberWorker();
 	private:
 		HANDLE m_frameGrabbedEvent;
@@ -157,7 +197,7 @@ namespace {
 		void runLoop();
 
 	public:
-		bool stop = false;
+		std::atomic<bool> stop{ false };
 	private:
 		LPSECURITY_ATTRIBUTES m_lpsa;
 	};
@@ -166,6 +206,7 @@ namespace {
 
 	D3D10GrabberWorker::D3D10GrabberWorker(QObject *parent, LPSECURITY_ATTRIBUTES lpsa) :
 		QObject(parent),
+		m_frameGrabbedEvent(NULL),
 		m_lpsa(lpsa)
 	{
 	}
@@ -185,7 +226,14 @@ namespace {
 			return false;
 		}
 
+		m_lpsa = NULL;
 		return true;
+	}
+
+	void D3D10GrabberWorker::wake() {
+		if (m_frameGrabbedEvent) {
+			SetEvent(m_frameGrabbedEvent);
+		}
 	}
 
 	D3D10GrabberWorker::~D3D10GrabberWorker() {
@@ -194,12 +242,19 @@ namespace {
 	}
 
 	void D3D10GrabberWorker::runLoop() {
-		while (!stop) {
-			if (WAIT_OBJECT_0 == WaitForSingleObject(m_frameGrabbedEvent, 50)) {
+		while (!stop.load(std::memory_order_acquire)) {
+			const DWORD waitRc = WaitForSingleObject(m_frameGrabbedEvent, 50);
+			if (stop.load(std::memory_order_acquire)) {
+				break;
+			}
+			if (WAIT_OBJECT_0 == waitRc) {
 				emit frameGrabbed();
 				if (!ResetEvent(m_frameGrabbedEvent)) {
 					qCritical() << Q_FUNC_INFO << "couldn't reset frameGrabbedEvent";
 				}
+			} else if (WAIT_FAILED == waitRc) {
+				qCritical() << Q_FUNC_INFO << "WaitForSingleObject on frameGrabbedEvent failed, error:" << GetLastError();
+				break;
 			}
 		}
 	}
@@ -331,6 +386,26 @@ namespace {
 		}
 	}
 
+	template <typename WorkerT>
+	void stopAndReleaseThread(QScopedPointer<QThread> &thread, QScopedPointer<WorkerT> &worker)
+	{
+		if (thread) {
+			thread->quit();
+			if (!thread->wait(D3D10GrabberPolicy::kShutdownThreadWaitMs)) {
+				qWarning() << Q_FUNC_INFO << "D3D10Grabber helper thread did not exit within timeout; detaching cleanup";
+				QThread *rawThread = thread.take();
+				WorkerT *rawWorker = worker.take();
+				QObject::connect(rawThread, &QThread::finished, rawThread, [rawThread, rawWorker]() {
+					delete rawWorker;
+					rawThread->deleteLater();
+				});
+				return;
+			}
+		}
+		worker.reset();
+		thread.reset();
+	}
+
 } // namespace
 
 class D3D10GrabberImpl: public QObject
@@ -346,6 +421,7 @@ public:
 			m_isStarted(false),
 			m_memMap(NULL),
 			m_lastFrameId(0),
+			m_grabDelay(50),
 			m_isInited(false),
 			m_isFrameGrabbedDuringLastSecond(false),
 			m_context(context),
@@ -527,10 +603,7 @@ public:
 
 		PSECURITY_DESCRIPTOR pEventSD = BuildHookObjectSD(SYNCHRONIZE | EVENT_MODIFY_STATE | READ_CONTROL, false);
 		if (!pEventSD) {
-			m_injector.reset();
-			m_injectorThread->quit();
-			m_injectorThread->wait();
-			m_injectorThread.reset();
+			stopAndReleaseThread(m_injectorThread, m_injector);
 			freeIPC();
 			return false;
 		}
@@ -543,10 +616,8 @@ public:
 		if (!workerOk) {
 			qCritical(Q_FUNC_INFO " Init D3D10GrabberWorker failed. D3D10Grabber wasn't initialised.");
 			m_worker.reset();
-			m_injector.reset();
-			m_injectorThread->quit();
-			m_injectorThread->wait();
-			m_injectorThread.reset();
+			m_workerThread.reset();
+			stopAndReleaseThread(m_injectorThread, m_injector);
 			freeIPC();
 			return false;
 		}
@@ -574,10 +645,13 @@ public:
 	void start()
 	{
 		if (!m_isInited) {
-			emit m_owner.grabberStateChangeRequested(false);
+			qWarning() << Q_FUNC_INFO << "cannot start D3D10Grabber before initialization succeeded";
 			return;
 		}
 		m_isStarted = true;
+		m_isFrameGrabbedDuringLastSecond = false;
+		if (m_checkIfFrameGrabbedTimer)
+			m_checkIfFrameGrabbedTimer->start();
 		if (m_configMap) {
 			m_configDesc.grabbingStarted = TRUE;
 			InterlockedExchange(
@@ -597,13 +671,16 @@ public:
 		}
 	}
 
+	bool isInited() const { return m_isInited; }
+
 	bool isStarted() const { return m_isStarted; }
 
 	void setGrabInterval(int msec) {
 		if (msec < 0)
 			msec = 0;
+		m_grabDelay = static_cast<UINT>(msec);
+		m_configDesc.grabDelay = m_grabDelay;
 		if (m_configMap) {
-			m_configDesc.grabDelay = static_cast<UINT>(msec);
 			InterlockedExchange(
 				reinterpret_cast<volatile LONG *>(&static_cast<HOOKSGRABBER_CONFIG_DESC *>(m_configMap)->grabDelay),
 				static_cast<LONG>(m_configDesc.grabDelay));
@@ -620,56 +697,96 @@ public:
 
 	GrabResult grabScreens(QList<GrabbedScreen> &grabbedScreens)
 	{
-		if (!m_isInited || !m_memMap || grabbedScreens.isEmpty()) {
+		if (!m_isInited || !m_memMap || !m_mutex || grabbedScreens.isEmpty()) {
 			return GrabResultFrameNotReady;
 		}
 
 		HOOKSGRABBER_SHARED_MEM_DESC localDesc;
-		bool lockedMutex = false;
-		if (m_mutex) {
-			const DWORD waitRc = WaitForSingleObject(m_mutex, 5);
-			lockedMutex = (waitRc == WAIT_OBJECT_0 || waitRc == WAIT_ABANDONED);
-		}
-		memcpy(&localDesc, m_memMap, sizeof(localDesc));
-		if (lockedMutex) {
-			ReleaseMutex(m_mutex);
-		}
-		m_memDesc = localDesc;
+		size_t frameBytes = 0;
+		UINT expectedRowBytes = 0;
 
-		if (localDesc.frameId == HOOKSGRABBER_BLANK_FRAME_ID || localDesc.frameId == m_lastFrameId) {
-			return GrabResultFrameNotReady;
-		}
-		m_lastFrameId = localDesc.frameId;
-
-		const UINT expectedRowBytes = localDesc.width * kBytesPerPixel;
-		if (!hooksGrabberValidateFrameSize(localDesc.width, localDesc.height, expectedRowBytes)) {
-			qCritical() << Q_FUNC_INFO << "rejected invalid frame dimensions from shared memory:" << localDesc.width << "x" << localDesc.height;
-			return GrabResultError;
-		}
-
-		switch (localDesc.format) {
-		case BufferFormatArgb:
-		case BufferFormatAbgr:
-		case BufferFormatRgba:
-		case BufferFormatBgra:
-		case BufferFormatRgbg:
-			break;
-		default:
-			qWarning() << Q_FUNC_INFO << "unsupported buffer format in shared memory:" << localDesc.format;
-			return GrabResultError;
-		}
-
-		if (static_cast<int>(localDesc.width) != grabbedScreens[0].screenInfo.rect.width() ||
-			static_cast<int>(localDesc.height) != grabbedScreens[0].screenInfo.rect.height())
 		{
-			qCritical() << Q_FUNC_INFO << "illegal state, screens don't match: qt " <<
-							grabbedScreens[0].screenInfo.rect << ", remote proc's " <<
-							localDesc.width << "x" << localDesc.height;
-			return GrabResultError;
+			ScopedMutexLock lock(m_mutex, static_cast<DWORD>(D3D10GrabberPolicy::kMutexWaitTimeoutMs));
+			const D3D10GrabberPolicy::MutexWaitOutcome waitOutcome = lock.outcome();
+
+			if (D3D10GrabberPolicy::shouldRecoverAbandonedSharedFrame(waitOutcome)) {
+				qWarning() << Q_FUNC_INFO << "shared memory mutex was abandoned by a remote process; resetting frame header";
+				HOOKSGRABBER_SHARED_MEM_DESC blankDesc;
+				memset(&blankDesc, 0, sizeof(blankDesc));
+				blankDesc.frameId = HOOKSGRABBER_BLANK_FRAME_ID;
+				memcpy(m_memMap, &blankDesc, sizeof(blankDesc));
+				m_memDesc = blankDesc;
+				return GrabResultFrameNotReady;
+			}
+
+			if (!D3D10GrabberPolicy::canReadSharedFrame(waitOutcome)) {
+				if (waitOutcome == D3D10GrabberPolicy::MutexWaitOutcome::Failed) {
+					qWarning() << Q_FUNC_INFO << "WaitForSingleObject on shared memory mutex failed, error:" << GetLastError();
+					return GrabResultError;
+				}
+				return GrabResultFrameNotReady;
+			}
+
+			memcpy(&localDesc, m_memMap, sizeof(localDesc));
+			m_memDesc = localDesc;
+
+			if (localDesc.frameId == HOOKSGRABBER_BLANK_FRAME_ID || localDesc.frameId == m_lastFrameId) {
+				return GrabResultFrameNotReady;
+			}
+
+			if (localDesc.width > HOOKSGRABBER_MAX_FRAME_DIM || localDesc.height > HOOKSGRABBER_MAX_FRAME_DIM) {
+				m_lastFrameId = localDesc.frameId;
+				qCritical() << Q_FUNC_INFO << "rejected invalid frame dimensions from shared memory:" << localDesc.width << "x" << localDesc.height;
+				return GrabResultError;
+			}
+
+			expectedRowBytes = localDesc.width * kBytesPerPixel;
+			if (!hooksGrabberValidateFrameSize(localDesc.width, localDesc.height, expectedRowBytes)) {
+				m_lastFrameId = localDesc.frameId;
+				qCritical() << Q_FUNC_INFO << "rejected invalid frame dimensions from shared memory:" << localDesc.width << "x" << localDesc.height;
+				return GrabResultError;
+			}
+
+			switch (localDesc.format) {
+			case BufferFormatArgb:
+			case BufferFormatAbgr:
+			case BufferFormatRgba:
+			case BufferFormatBgra:
+			case BufferFormatRgbg:
+				break;
+			default:
+				m_lastFrameId = localDesc.frameId;
+				qWarning() << Q_FUNC_INFO << "unsupported buffer format in shared memory:" << localDesc.format;
+				return GrabResultError;
+			}
+
+			if (static_cast<int>(localDesc.width) != grabbedScreens[0].screenInfo.rect.width() ||
+				static_cast<int>(localDesc.height) != grabbedScreens[0].screenInfo.rect.height())
+			{
+				m_lastFrameId = localDesc.frameId;
+				qCritical() << Q_FUNC_INFO << "illegal state, screens don't match: qt " <<
+								grabbedScreens[0].screenInfo.rect << ", remote proc's " <<
+								localDesc.width << "x" << localDesc.height;
+				return GrabResultError;
+			}
+
+			frameBytes = static_cast<size_t>(localDesc.height) * static_cast<size_t>(localDesc.width) * kBytesPerPixel;
+			try {
+				if (m_frameBuffer.size() != frameBytes) {
+					m_frameBuffer.resize(frameBytes);
+				}
+			} catch (const std::bad_alloc &) {
+				qCritical() << Q_FUNC_INFO << "failed to allocate frame copy buffer of size" << frameBytes;
+				return GrabResultError;
+			}
+			memcpy(m_frameBuffer.data(),
+				reinterpret_cast<const unsigned char *>(m_memMap) + sizeof(HOOKSGRABBER_SHARED_MEM_DESC),
+				frameBytes);
+			m_lastFrameId = localDesc.frameId;
 		}
 
-		grabbedScreens[0].imgData = reinterpret_cast<unsigned char *>(m_memMap) + sizeof(HOOKSGRABBER_SHARED_MEM_DESC);
-		grabbedScreens[0].imgDataSize = static_cast<size_t>(localDesc.height) * static_cast<size_t>(localDesc.width) * kBytesPerPixel;
+		grabbedScreens[0].imgData = m_frameBuffer.data();
+		grabbedScreens[0].imgDataSize = frameBytes;
 		grabbedScreens[0].bytesPerRow = expectedRowBytes;
 		grabbedScreens[0].imgFormat = localDesc.format;
 		m_isFrameGrabbedDuringLastSecond = true;
@@ -717,6 +834,9 @@ private:
 			CloseHandle(m_mutex);
 			m_mutex = NULL;
 		}
+
+		m_frameBuffer.clear();
+		m_frameBuffer.shrink_to_fit();
 	}
 
 	bool initConfigMemory(LPSECURITY_ATTRIBUTES lpsa)
@@ -805,7 +925,7 @@ private:
 
 		//converting logLevel from our app's level to EventLog's level
 		configDesc->logLevel = Debug::HighLevel - g_debugLevel;
-		configDesc->grabDelay = 50; // will be overriden by setGrabInterval
+		configDesc->grabDelay = m_grabDelay;
 		configDesc->grabbingStarted = FALSE;
 		return true;
 	}
@@ -834,16 +954,40 @@ private:
 		if (!m_isInited)
 			return;
 
-		disconnect(m_worker.data());
-		m_worker->stop = true;
+		stop();
 
-		m_injector->sanitizeProcesses();
+		if (m_processesScanAndInfectTimer)
+			m_processesScanAndInfectTimer->stop();
+		if (m_checkIfFrameGrabbedTimer)
+			m_checkIfFrameGrabbedTimer->stop();
 
-		m_workerThread->quit();
-		m_injectorThread->quit();
-		m_workerThread->wait();
-		m_injectorThread->wait();
+		if (m_worker) {
+			disconnect(m_worker.data(), nullptr, this, nullptr);
+			m_worker->stop.store(true, std::memory_order_release);
+			m_worker->wake();
+		}
+		stopAndReleaseThread(m_workerThread, m_worker);
 
+		if (m_injectorThread) {
+			m_injectorThread->quit();
+			if (m_injectorThread->wait(D3D10GrabberPolicy::kShutdownThreadWaitMs)) {
+				if (m_injector)
+					m_injector->sanitizeProcesses();
+				m_injector.reset();
+				m_injectorThread.reset();
+			} else {
+				qWarning() << Q_FUNC_INFO << "D3D10GrabberInjector thread did not exit within timeout; detaching cleanup";
+				QThread *rawThread = m_injectorThread.take();
+				D3D10GrabberInjector *rawInjector = m_injector.take();
+				QObject::connect(rawThread, &QThread::finished, rawThread, [rawThread, rawInjector]() {
+					delete rawInjector;
+					rawThread->deleteLater();
+				});
+			}
+		} else if (m_injector) {
+			m_injector->sanitizeProcesses();
+			m_injector.reset();
+		}
 
 		disconnect(this, &D3D10GrabberImpl::handleIfFrameGrabbed, nullptr, nullptr);
 		freeIPC();
@@ -858,6 +1002,8 @@ private:
 	bool m_isStarted;
 	PVOID m_memMap;
 	UINT m_lastFrameId;
+	UINT m_grabDelay;
+	std::vector<unsigned char> m_frameBuffer;
 	MONITORINFO m_monitorInfo;
 	QScopedPointer<QTimer> m_processesScanAndInfectTimer;
 	bool m_isInited;
@@ -885,7 +1031,7 @@ D3D10Grabber::D3D10Grabber(QObject *parent, GrabberContext *context, GetHwndCall
 
 void D3D10Grabber::init() {
 	m_impl->init();
-	connect(m_impl.data(), &D3D10GrabberImpl::frameGrabbed, this, &D3D10Grabber::grab);
+	connect(m_impl.data(), &D3D10GrabberImpl::frameGrabbed, this, &D3D10Grabber::grab, Qt::UniqueConnection);
 	_screensWithWidgets.clear();
 	GrabbedScreen grabbedScreen;
 	HMONITOR hPrimaryMon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
@@ -968,8 +1114,10 @@ GrabResult D3D10Grabber::grabScreens()
 	if (m_impl && m_impl->isStarted()) {
 		GrabResult result = m_impl->grabScreens(_screensWithWidgets);
 		return result;
-	} else {
+	} else if (m_impl && m_impl->isInited()) {
 		emit grabberStateChangeRequested(true);
+		return GrabResultFrameNotReady;
+	} else {
 		return GrabResultFrameNotReady;
 	}
 }

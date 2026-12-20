@@ -90,6 +90,7 @@ HEADERS += \
     include/X11RecoveryPolicy.hpp \
     include/MacOSAVRecoveryPolicy.hpp \
     include/WinAPIRecoveryPolicy.hpp \
+    include/D3D10GrabberPolicy.hpp \
     include/HdrToneMapping.hpp \
     include/WinNightLightParser.hpp \
     $${GRABBERS_HEADERS}

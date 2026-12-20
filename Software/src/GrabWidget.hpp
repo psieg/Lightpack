@@ -70,6 +70,7 @@ public:
 	void setAreaEnabled(const bool);
 	void fillBackgroundWhite();
 	void fillBackgroundColored();
+	void cancelResizeOrMove();
 
 private:
 	void fillBackground(int index);
@@ -120,7 +121,7 @@ private:
 		RESIZE_RIGHT_UP,
 		RESIZE_LEFT_DOWN,
 		RESIZE_LEFT_UP
-	} cmd;
+	} cmd{ NOP };
 
 	QPoint mousePressPosition;
 	QPoint mousePressGlobalPosition;
@@ -134,29 +135,32 @@ private:
 	static const int ColorsCount = 12;
 
 	static const QColor m_colors[ColorsCount][2]; // background and text colors
-	int m_colorIndex; // index of color which using now
+	int m_colorIndex{ 0 }; // index of color which using now
 
-	int m_selfId; // ID of this object
+	int m_selfId{ 0 }; // ID of this object
 
 	WBAdjustment m_coefs;
 
 	Ui::GrabWidget *ui;
 
-	GrabConfigWidget *m_configWidget;
+	GrabConfigWidget *m_configWidget{ nullptr };
 
 	QColor m_textColor;
 	QColor m_backgroundColor;
 	QString m_selfIdString;
 	QString m_widthHeight;
 
-	int m_features;
+	int m_features{ 0 };
 	bool m_isUpdatingFromSettings{ false };
-	QList<GrabWidget*> *m_fellows;
+	QList<GrabWidget*> *m_fellows{ nullptr };
 
 protected:
 	virtual void mousePressEvent(QMouseEvent *pe);
 	virtual void mouseMoveEvent(QMouseEvent *pe);
 	virtual void mouseReleaseEvent(QMouseEvent *pe);
+	virtual void hideEvent(QHideEvent *event) override;
+	virtual void focusOutEvent(QFocusEvent *event) override;
+	virtual bool event(QEvent *event) override;
 	virtual void wheelEvent(QWheelEvent *);
 	virtual void resizeEvent(QResizeEvent *);
 	virtual void paintEvent(QPaintEvent *);
