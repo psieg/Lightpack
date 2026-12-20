@@ -434,9 +434,9 @@ bool X11Grabber::reallocate(const QList<ScreenInfo> &screens)
             attachStatus = XShmAttach(_display, &d->shminfo);
             if (attachStatus != False) {
                 XSync(_display, False);
-                attachXError = errorGuard.hadError();
-                attachErrorCode = errorGuard.errorCode();
             }
+            attachXError = errorGuard.hadError();
+            attachErrorCode = errorGuard.errorCode();
         }
 
         // Mark segment for automatic kernel removal once both X server and Prismatik detach.

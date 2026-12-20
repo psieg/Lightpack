@@ -189,7 +189,9 @@ public:
 		const HandlerType prev = Traits::setHandler(&ScopedErrorHandlerGuard::handleError);
 		m_previousHandler = prev;
 		if (wasEmpty) {
-			s_baseHandler = prev;
+			if (prev != &ScopedErrorHandlerGuard::handleError) {
+				s_baseHandler = prev;
+			}
 			m_restoresInterveningHandler = false;
 		} else {
 			m_restoresInterveningHandler = (prev != &ScopedErrorHandlerGuard::handleError);
@@ -206,6 +208,8 @@ public:
 	~ScopedErrorHandlerGuard()
 	{
 		std::lock_guard<std::mutex> lock(mutex());
+		const bool wasHead = (s_head == this);
+		ScopedErrorHandlerGuard *const newerGuard = m_prev;
 		if (m_prev != nullptr) {
 			m_prev->m_next = m_next;
 		} else if (s_head == this) {
@@ -218,7 +222,14 @@ public:
 		m_next = nullptr;
 
 		if (m_restoresInterveningHandler) {
-			Traits::setHandler(m_previousHandler);
+			if (wasHead) {
+				Traits::setHandler(m_previousHandler);
+			} else if (newerGuard != nullptr && !newerGuard->m_restoresInterveningHandler) {
+				newerGuard->m_previousHandler = m_previousHandler;
+				newerGuard->m_restoresInterveningHandler = true;
+			} else if (s_head == nullptr) {
+				Traits::setHandler(m_previousHandler);
+			}
 		} else if (s_head == nullptr) {
 			Traits::setHandler(s_baseHandler);
 		}
@@ -260,6 +271,24 @@ private:
 
 	static int handleError(DisplayType *display, EventType *event)
 	{
+		struct ActiveFallbackScope
+		{
+			HandlerType &slot;
+			HandlerType prev;
+			ActiveFallbackScope(HandlerType &s, HandlerType next)
+				: slot(s)
+				, prev(s)
+			{
+				slot = next;
+			}
+			~ActiveFallbackScope()
+			{
+				slot = prev;
+			}
+		};
+
+		thread_local HandlerType activeFallback = nullptr;
+
 		HandlerType fallback = nullptr;
 		bool hasFallback = false;
 		{
@@ -274,17 +303,24 @@ private:
 					}
 					return 0;
 				}
-				if (!hasFallback && cur->m_previousHandler != &ScopedErrorHandlerGuard::handleError) {
+				if (!hasFallback
+					&& cur->m_previousHandler != &ScopedErrorHandlerGuard::handleError
+					&& cur->m_previousHandler != activeFallback)
+				{
 					fallback = cur->m_previousHandler;
 					hasFallback = true;
 				}
 			}
-			if (!hasFallback) {
+			if (!hasFallback
+				&& s_baseHandler != &ScopedErrorHandlerGuard::handleError
+				&& s_baseHandler != activeFallback)
+			{
 				fallback = s_baseHandler;
 			}
 		}
 
-		if (fallback && fallback != &ScopedErrorHandlerGuard::handleError) {
+		if (fallback && fallback != &ScopedErrorHandlerGuard::handleError && fallback != activeFallback) {
+			ActiveFallbackScope scope(activeFallback, fallback);
 			return fallback(display, event);
 		}
 		return 0;

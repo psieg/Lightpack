@@ -62,6 +62,8 @@ struct FakeErrorHandlerEnv
 	static inline std::atomic<FakeDisplay *> lastCustomDisplay{ nullptr };
 	static inline std::atomic<unsigned char> lastCustomErrorCode{ 0 };
 	static inline std::atomic<bool> customHandlerInstallNestedGuard{ false };
+	static inline std::atomic<FakeXErrorHandler> chainingNextHandler{ nullptr };
+	static inline std::atomic<int> chainingHandlerCalls{ 0 };
 
 	static int defaultFallbackHandler(FakeDisplay *display, FakeXErrorEvent *event)
 	{
@@ -73,6 +75,16 @@ struct FakeErrorHandlerEnv
 
 	static int interveningCustomHandler(FakeDisplay *display, FakeXErrorEvent *event);
 
+	static int chainingInterveningHandler(FakeDisplay *display, FakeXErrorEvent *event)
+	{
+		chainingHandlerCalls.fetch_add(1);
+		FakeXErrorHandler next = chainingNextHandler.load();
+		if (next) {
+			return next(display, event);
+		}
+		return 0;
+	}
+
 	static void reset()
 	{
 		currentHandler.store(&defaultFallbackHandler);
@@ -83,6 +95,8 @@ struct FakeErrorHandlerEnv
 		lastCustomDisplay.store(nullptr);
 		lastCustomErrorCode.store(0);
 		customHandlerInstallNestedGuard.store(false);
+		chainingNextHandler.store(nullptr);
+		chainingHandlerCalls.store(0);
 	}
 
 	static FakeXErrorHandler setHandler(FakeXErrorHandler handler)
@@ -556,6 +570,48 @@ void X11GrabberRecoveryTest::testScopedErrorHandlerInterveningAndConcurrent()
 
 	QCOMPARE(thread1Ok.load(), true);
 	QCOMPARE(thread2Ok.load(), true);
+	QVERIFY(FakeErrorHandlerEnv::currentHandler.load() == &FakeErrorHandlerEnv::defaultFallbackHandler);
+
+	// 4. Chaining intervening custom handler (calls prev == &handleError) must NOT recurse
+	//    infinitely; re-entry must skip the active fallback and chain through to defaultFallbackHandler.
+	FakeErrorHandlerEnv::reset();
+	{
+		FakeScopedErrorHandler outer(&dpyA);
+		FakeXErrorHandler prev = FakeErrorHandlerEnv::setHandler(&FakeErrorHandlerEnv::chainingInterveningHandler);
+		FakeErrorHandlerEnv::chainingNextHandler.store(prev);
+		{
+			FakeScopedErrorHandler inner(&dpyB);
+			FakeErrorHandlerEnv::dispatchError(&dpyOther, /*BadDrawable*/ 9, 130, 4);
+			QCOMPARE(FakeErrorHandlerEnv::chainingHandlerCalls.load(), 1);
+			QCOMPARE(FakeErrorHandlerEnv::fallbackCalls.load(), 1);
+			QCOMPARE(FakeErrorHandlerEnv::lastFallbackDisplay.load(), &dpyOther);
+			QCOMPARE(FakeErrorHandlerEnv::lastFallbackErrorCode.load(), static_cast<unsigned char>(9));
+		}
+		QVERIFY(FakeErrorHandlerEnv::currentHandler.load() == &FakeErrorHandlerEnv::chainingInterveningHandler);
+		FakeErrorHandlerEnv::setHandler(prev);
+	}
+	QVERIFY(FakeErrorHandlerEnv::currentHandler.load() == &FakeErrorHandlerEnv::defaultFallbackHandler);
+
+	// 5. Out-of-order teardown with a concurrent 3rd guard outliving an inner guard that
+	//    replaced an intervening handler must keep guard handling active until the 3rd guard exits.
+	FakeErrorHandlerEnv::reset();
+	FakeDisplay dpyC{ 3 };
+	{
+		FakeScopedErrorHandler outer(&dpyA);
+		FakeXErrorHandler beforeCustom = FakeErrorHandlerEnv::setHandler(&FakeErrorHandlerEnv::interveningCustomHandler);
+		auto inner = std::make_unique<FakeScopedErrorHandler>(&dpyB);
+		auto concurrent = std::make_unique<FakeScopedErrorHandler>(&dpyC);
+
+		inner.reset();
+		QVERIFY(FakeErrorHandlerEnv::currentHandler.load() != &FakeErrorHandlerEnv::interveningCustomHandler);
+		FakeErrorHandlerEnv::dispatchError(&dpyC, /*BadMatch*/ 8, 130, 4);
+		QCOMPARE(concurrent->hadError(), true);
+		QCOMPARE(concurrent->errorCode(), static_cast<unsigned char>(8));
+
+		concurrent.reset();
+		QVERIFY(FakeErrorHandlerEnv::currentHandler.load() == &FakeErrorHandlerEnv::interveningCustomHandler);
+		FakeErrorHandlerEnv::setHandler(beforeCustom);
+	}
 	QVERIFY(FakeErrorHandlerEnv::currentHandler.load() == &FakeErrorHandlerEnv::defaultFallbackHandler);
 }
 
