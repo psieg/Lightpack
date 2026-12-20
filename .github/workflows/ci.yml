@@ -274,8 +274,8 @@ jobs:
             'dist_windows/content/prismatik-unhook32.dll',
             'dist_windows/content/libraryinjector.dll',
             'dist_windows/content/offsetfinder.exe'
-          ) | ForEach-Object { [pscustomobject]@{ Path = $_; CheckLanguage = $true } }
-          $targets = $binaries + @([pscustomobject]@{ Path = $installers[0].FullName; CheckLanguage = $false })
+          ) | ForEach-Object { [pscustomobject]@{ Path = $_; IsInstaller = $false } }
+          $targets = $binaries + @([pscustomobject]@{ Path = $installers[0].FullName; IsInstaller = $true })
 
           $errors = @()
           foreach ($target in $targets) {
@@ -288,10 +288,14 @@ jobs:
             Write-Host ("{0} | ProductName='{1}' | ProductVersion='{2}' | Numeric={3} | FileVersion='{4}' | CompanyName='{5}' | Language='{6}'" -f `
               (Split-Path -Path $target.Path -Leaf), $info.ProductName, $info.ProductVersion, $numeric, $info.FileVersion, $info.CompanyName, $info.Language)
 
-            if ($info.ProductName -cne 'Prismatik') {
+            # Inno Setup patches fixed-width fields in Setup.e32 with trailing spaces and uses Language Neutral (000004B0).
+            $productName = if ($target.IsInstaller) { "$($info.ProductName)".TrimEnd(' ') } else { $info.ProductName }
+            $productVersion = if ($target.IsInstaller) { "$($info.ProductVersion)".TrimEnd(' ') } else { $info.ProductVersion }
+
+            if ($productName -cne 'Prismatik') {
               $errors += "$($target.Path): ProductName expected 'Prismatik', got '$($info.ProductName)'"
             }
-            if ($info.ProductVersion -cne $expectedVersion) {
+            if ($productVersion -cne $expectedVersion) {
               $errors += "$($target.Path): ProductVersion expected '$expectedVersion', got '$($info.ProductVersion)'"
             }
             if ($info.ProductMajorPart -ne $expMajor -or
@@ -300,7 +304,7 @@ jobs:
                 $info.ProductPrivatePart -ne $expPrivate) {
               $errors += "$($target.Path): numeric ProductVersion expected '$expectedVersion', got '$numeric'"
             }
-            if ($target.CheckLanguage -and $info.Language -cne 'English (United States)') {
+            if (-not $target.IsInstaller -and $info.Language -cne 'English (United States)') {
               $errors += "$($target.Path): Language expected 'English (United States)', got '$($info.Language)'"
             }
           }
