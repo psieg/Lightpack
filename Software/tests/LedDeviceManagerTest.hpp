@@ -118,6 +118,8 @@ private Q_SLOTS:
 	void testOpenTimeoutRetriesCleanly();
 	void testSwitchOffLedsSyncFlushesWithInFlightSetColors();
 	void testSwitchOffLedsSyncBoundedTimeoutWhenStalled();
+	void testPrepareForSleepSyncFlushesOffAndCloseBeforeReturn();
+	void testPrepareForSleepSyncBoundedTimeoutWhenStalled();
 	void testRealDevicesSingleAckAndCleanDestructor();
 	void testDisabledLedsExcludedFromColorModifications();
 	void testDisabledLedsSkippedInDithering();

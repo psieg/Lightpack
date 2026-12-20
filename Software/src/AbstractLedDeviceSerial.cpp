@@ -80,7 +80,9 @@ void AbstractLedDeviceSerial::closeSerialPort(bool sendLastWill)
 	disconnect(m_serialDevice, nullptr, this, nullptr);
 
 	if (m_serialDevice->isOpen()) {
-		if (!sendLastWill)
+		if (sendLastWill)
+			flushSerialOutput(m_serialDevice, kDefaultFlushTimeoutMs);
+		else
 			clearSerialOutput(m_serialDevice);
 		m_serialDevice->close();
 	}
@@ -162,15 +164,8 @@ void AbstractLedDeviceSerial::switchOffLeds()
 	}
 
 	const bool ok = writeBuffer(m_writeBuffer, true);
-	if (ok && m_serialDevice != nullptr && m_serialDevice->isOpen()) {
-		QElapsedTimer flushTimer;
-		flushTimer.start();
-		while (m_serialDevice != nullptr && m_serialDevice->isOpen() && m_serialDevice->bytesToWrite() > 0) {
-			const qint64 remaining = 250 - flushTimer.elapsed();
-			if (remaining <= 0 || !m_serialDevice->waitForBytesWritten(static_cast<int>(remaining)))
-				break;
-		}
-	}
+	if (ok)
+		flushSerialOutput(m_serialDevice, kDefaultFlushTimeoutMs);
 	ack(ok);
 }
 
@@ -301,9 +296,33 @@ void AbstractLedDeviceSerial::clearSerialOutput(QSerialPort *port)
 	port->clear(QSerialPort::Output);
 }
 
+bool AbstractLedDeviceSerial::waitForSerialBytesWritten(QSerialPort *port, int msecs)
+{
+	return port != nullptr && port->waitForBytesWritten(msecs);
+}
+
+void AbstractLedDeviceSerial::flushSerialOutput(QSerialPort *port, int timeoutMs)
+{
+	if (port == nullptr || !port->isOpen() || timeoutMs <= 0)
+		return;
+
+	QElapsedTimer flushTimer;
+	flushTimer.start();
+	while (m_serialDevice == port && port->isOpen() && port->bytesToWrite() > 0) {
+		const qint64 remaining = timeoutMs - flushTimer.elapsed();
+		if (remaining <= 0)
+			break;
+		if (!waitForSerialBytesWritten(port, static_cast<int>(remaining))) {
+			if (port->error() == QSerialPort::TimeoutError)
+				port->clearError();
+			break;
+		}
+	}
+}
+
 void AbstractLedDeviceSerial::onSerialError(quint64 generation, QSerialPort::SerialPortError error)
 {
-	if (error == QSerialPort::NoError)
+	if (error == QSerialPort::NoError || error == QSerialPort::TimeoutError)
 		return;
 
 	if (generation != m_portGeneration || m_serialDevice == nullptr)

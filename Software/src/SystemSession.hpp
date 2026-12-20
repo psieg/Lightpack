@@ -8,6 +8,7 @@
 #ifndef SYSTEM_SESSION_HPP
 #define SYSTEM_SESSION_HPP
 
+#include <QMetaType>
 #include "QObject"
 #include "QAbstractNativeEventFilter"
 
@@ -40,5 +41,7 @@ namespace SystemSession {
         void sessionChangeDetected(Status status);
     };
 }
+
+Q_DECLARE_METATYPE(SystemSession::Status)
 
 #endif /* SYSTEM_SESSION_HPP */
