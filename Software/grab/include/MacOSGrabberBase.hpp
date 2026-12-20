@@ -51,13 +51,13 @@ protected slots:
 protected:
 	static bool allocateScreenBuffer(const ScreenInfo& screen, GrabbedScreen& grabScreen);
 	static bool getScreenInfoFromRect(const CGDirectDisplayID display, const QList<GrabWidget *>& grabWidgets, ScreenInfo& screenInfo);
+	void freeScreens();
+	virtual void freeScreenImageData(GrabbedScreen& screen);
 #ifndef QT_NO_DEBUG
 	static void saveGrabbedScreenToBMP(const GrabbedScreen& screen);
 #endif // QT_NO_DEBUG
 private:
-	void freeScreens();
 	virtual GrabResult grabDisplay(CGDirectDisplayID display, GrabbedScreen& screen) = 0;
-	virtual void freeScreenImageData(GrabbedScreen& screen);
 };
 
 #endif // MAC_OS_XX_GRAB_SUPPORT

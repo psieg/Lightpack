@@ -39,6 +39,12 @@ private Q_SLOTS:
 	void testInterruptionGracePeriodTimeoutAndResume();
 	void testWakeDisplayChangeAndRestartResetBackoff();
 	void testMultiMonitorIsolationDuringSingleDisplayFailure();
+	void testDisplayReorderKeepsHealthyCapturesWithoutRecreation();
+	void testRectChangeOverridesNeedsRecoveryAndInterrupted();
+	void testExistingCapturesWithMissingAndDuplicates();
+	void testStaggeredMultiMonitorBackoff();
+	void testWakeThenInterruptedSelfResumeClearsStaleForceRecreate();
+	void testAggregateGrabResultsMultiMonitor();
 };
 
 #endif // MACOSAVRECOVERYTEST_HPP

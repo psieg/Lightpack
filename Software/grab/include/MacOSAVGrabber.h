@@ -40,6 +40,7 @@ public:
 	static std::uint64_t monotonicNowMs();
 
 protected slots:
+	GrabResult grabScreens() override;
 	bool reallocate(const QList<ScreenInfo> &grabScreens) override;
 	bool isReallocationNeeded(const QList<ScreenInfo> &grabScreens) const override;
 	GrabResult grabDisplay(const CGDirectDisplayID display, GrabbedScreen& screen) override;

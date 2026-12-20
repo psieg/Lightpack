@@ -15,7 +15,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
-#include <type_traits>
+#include <unordered_set>
 #include <vector>
 #import <Foundation/Foundation.h>
 #import <Cocoa/Cocoa.h>
@@ -328,7 +328,7 @@ namespace {
 	if (_captureDataOutput) {
 		[_captureDataOutput setSampleBufferDelegate:nil queue:nil];
 	}
-	if (_captureSession && [_captureSession isRunning]) {
+	if (_captureSession) {
 		[_captureSession stopRunning];
 	}
 	[self drainVideoPipeline];
@@ -364,25 +364,53 @@ namespace {
 					if ([notificationName isEqualToString:AVCaptureSessionWasInterruptedNotification])
 					{
 						DEBUG_LOW_LEVEL << Q_FUNC_INFO << "session interrupted for display" << _display;
+						if (!_shouldRun) {
+							return;
+						}
 						[self drainVideoPipeline];
-						[self setHealth:MacOSAVRecovery::CaptureHealth::Interrupted errorMessage:nil];
+						@synchronized (self) {
+							if (_health == MacOSAVRecovery::CaptureHealth::NeedsRecovery) {
+								return;
+							}
+							// Only refresh timestamp on transition into Interrupted so repeated
+							// interruption notifications cannot starve the recovery timeout.
+							if (_health != MacOSAVRecovery::CaptureHealth::Interrupted) {
+								_health = MacOSAVRecovery::CaptureHealth::Interrupted;
+								_stateTimestampMs = MacOSAVGrabber::monotonicNowMs();
+								[_lastErrorDescription release];
+								_lastErrorDescription = nil;
+							}
+						}
 						return;
 					}
 					if ([notificationName isEqualToString:AVCaptureSessionInterruptionEndedNotification])
 					{
 						DEBUG_LOW_LEVEL << Q_FUNC_INFO << "session interruption ended for display" << _display;
-						if (_shouldRun) {
-							if (![_captureSession isRunning]) {
-								[_captureSession startRunning];
+						if (!_shouldRun) {
+							return;
+						}
+						BOOL isInterrupted = NO;
+						@synchronized (self) {
+							isInterrupted = (_health == MacOSAVRecovery::CaptureHealth::Interrupted);
+						}
+						if (!isInterrupted) {
+							return;
+						}
+						if (![_captureSession isRunning]) {
+							[_captureSession startRunning];
+						}
+						if ([_captureSession isRunning]) {
+							[self setHealth:MacOSAVRecovery::CaptureHealth::Running errorMessage:nil];
+						} else {
+							qWarning() << Q_FUNC_INFO << "session failed to resume after interruption for display" << _display;
+							_shouldRun = NO;
+							if (_captureDataOutput) {
+								[_captureDataOutput setSampleBufferDelegate:nil queue:nil];
 							}
-							if ([_captureSession isRunning]) {
-								[self setHealth:MacOSAVRecovery::CaptureHealth::Running errorMessage:nil];
-							} else {
-								qWarning() << Q_FUNC_INFO << "session failed to resume after interruption for display" << _display;
-								[self drainVideoPipeline];
-								[self setHealth:MacOSAVRecovery::CaptureHealth::NeedsRecovery
-								   errorMessage:@"AVCaptureSession failed to resume after interruption"];
-							}
+							[_captureSession stopRunning];
+							[self drainVideoPipeline];
+							[self setHealth:MacOSAVRecovery::CaptureHealth::NeedsRecovery
+							   errorMessage:@"AVCaptureSession failed to resume after interruption"];
 						}
 						return;
 					}
@@ -406,19 +434,22 @@ namespace {
 				else if ([notificationName isEqualToString:AVCaptureSessionDidStopRunningNotification])
 				{
 					DEBUG_LOW_LEVEL << Q_FUNC_INFO << "session stopped running for display" << _display;
-					[self drainVideoPipeline];
 					if (_shouldRun) {
-						NSString *stoppedMsg = [@"AVCaptureSession stopped unexpectedly" copy];
+						BOOL transitionToRecovery = NO;
 						@synchronized (self) {
-							if (_health == MacOSAVRecovery::CaptureHealth::Running) {
-								_health = MacOSAVRecovery::CaptureHealth::NeedsRecovery;
-								_stateTimestampMs = MacOSAVGrabber::monotonicNowMs();
-								[_lastErrorDescription release];
-								_lastErrorDescription = stoppedMsg;
-								stoppedMsg = nil;
-							}
+							transitionToRecovery = (_health == MacOSAVRecovery::CaptureHealth::Running);
 						}
-						[stoppedMsg release];
+						if (transitionToRecovery) {
+							_shouldRun = NO;
+							if (_captureDataOutput) {
+								[_captureDataOutput setSampleBufferDelegate:nil queue:nil];
+							}
+							[self drainVideoPipeline];
+							[self setHealth:MacOSAVRecovery::CaptureHealth::NeedsRecovery
+							   errorMessage:@"AVCaptureSession stopped unexpectedly"];
+						} else {
+							[self drainVideoPipeline];
+						}
 					}
 				}
 				else if ([notificationName isEqualToString:AVCaptureSessionRuntimeErrorNotification])
@@ -428,14 +459,16 @@ namespace {
 					qWarning() << Q_FUNC_INFO << "session runtime error for display" << _display
 							   << "code:" << (error ? static_cast<long>(error.code) : -1L)
 							   << "desc:" << (desc.UTF8String ? desc.UTF8String : "");
-					[self drainVideoPipeline];
 					if (_shouldRun) {
-						// Stop the errored session and let MacOSAVGrabber perform backed-off
-						// recreation instead of permanently latching an error or hot-looping
-						// startRunning inside the notification callback.
-						if ([_captureSession isRunning]) {
-							[_captureSession stopRunning];
+						// Treat NeedsRecovery as terminal for this capture instance: stop accepting
+						// callbacks, stop the session BEFORE draining _videoDataOutputQueue, and
+						// let MacOSAVGrabber recreate a fresh capture instance after backoff.
+						_shouldRun = NO;
+						if (_captureDataOutput) {
+							[_captureDataOutput setSampleBufferDelegate:nil queue:nil];
 						}
+						[_captureSession stopRunning];
+						[self drainVideoPipeline];
 						[self setHealth:MacOSAVRecovery::CaptureHealth::NeedsRecovery errorMessage:desc];
 					}
 				}
@@ -472,6 +505,7 @@ namespace {
 				[self setHealth:MacOSAVRecovery::CaptureHealth::Running errorMessage:nil];
 				started = YES;
 			} else {
+				_shouldRun = NO;
 				[self setHealth:MacOSAVRecovery::CaptureHealth::NeedsRecovery
 				   errorMessage:@"AVCaptureSession failed to start running"];
 				started = NO;
@@ -615,9 +649,19 @@ namespace {
 	{
 		if (!screen.associatedData)
 			screen.associatedData = new MacOSAVScreenData;
-		if (!static_cast<MacOSAVScreenData*>(screen.associatedData)->setImageRef(imageRef)) {
+		MacOSAVScreenData* screenData = static_cast<MacOSAVScreenData*>(screen.associatedData);
+		if (!screenData->setImageRef(imageRef)) {
 			screen.imgData = nullptr;
 			screen.imgDataSize = 0;
+			screen.bytesPerRow = 0;
+			return false;
+		}
+		void* baseAddress = CVPixelBufferGetBaseAddress(imageRef);
+		if (!baseAddress) {
+			screenData->setImageRef(nullptr);
+			screen.imgData = nullptr;
+			screen.imgDataSize = 0;
+			screen.bytesPerRow = 0;
 			return false;
 		}
 		screen.bytesPerRow = CVPixelBufferGetBytesPerRow(imageRef);
@@ -625,9 +669,9 @@ namespace {
 		screen.scale = logicalWidth > 0
 			? static_cast<double>(CVPixelBufferGetWidth(imageRef)) / logicalWidth
 			: kScaleFactor;
-		screen.imgData = static_cast<unsigned char*>(CVPixelBufferGetBaseAddress(imageRef));
+		screen.imgData = static_cast<unsigned char*>(baseAddress);
 		screen.imgDataSize = CVPixelBufferGetHeight(imageRef) * screen.bytesPerRow;
-		return screen.imgData != nullptr;
+		return true;
 	}
 }
 
@@ -644,6 +688,7 @@ MacOSAVGrabber::~MacOSAVGrabber()
 	_grabbingActive = false;
 	if (m_timer)
 		m_timer->stop();
+	freeScreens();
 	clearAllCaptures();
 }
 
@@ -750,6 +795,8 @@ void MacOSAVGrabber::setGrabInterval(int msec)
 
 void MacOSAVGrabber::onSessionChange(SystemSession::Status change)
 {
+	if (!_grabbingActive)
+		return;
 	if (MacOSAVRecovery::shouldResetBackoffOnSession(change)) {
 		DEBUG_LOW_LEVEL << Q_FUNC_INFO << "resetting AV capture recovery backoff after session change" << change;
 		_recoveryTracker.onWakeOrDisplayChange(buildExistingCaptureInfos());
@@ -758,6 +805,8 @@ void MacOSAVGrabber::onSessionChange(SystemSession::Status change)
 
 void MacOSAVGrabber::onDisplayChange()
 {
+	if (!_grabbingActive)
+		return;
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << "resetting AV capture recovery backoff after display change";
 	_recoveryTracker.onWakeOrDisplayChange(buildExistingCaptureInfos());
 }
@@ -787,10 +836,49 @@ bool MacOSAVGrabber::reallocate(const QList<ScreenInfo> &grabScreens)
 	const auto plan = _recoveryTracker.planReconciliation(
 		previousScreens, desiredScreens, existingCaptures, nowMs);
 
+	// Preserve last valid pixel buffers for healthy displays kept across partial
+	// reallocations so static healthy monitors do not flash black while a sibling recovers.
+	std::unordered_set<MacOSAVRecovery::DisplayId> keepSet(
+		plan.displaysToKeep.begin(), plan.displaysToKeep.end());
+	QMap<CGDirectDisplayID, CVPixelBufferRef> preservedFrames;
+	if (_grabbingActive && !keepSet.empty()) {
+		for (const GrabbedScreen& oldScreen : _screensWithWidgets)
+		{
+			const CGDirectDisplayID cgDisplay = displayIdFromHandle(oldScreen.screenInfo.handle);
+			if (keepSet.find(static_cast<MacOSAVRecovery::DisplayId>(cgDisplay)) != keepSet.end()
+				&& oldScreen.associatedData != nullptr)
+			{
+				CVPixelBufferRef ref = static_cast<MacOSAVScreenData*>(oldScreen.associatedData)->displayImageRef;
+				if (ref && !preservedFrames.contains(cgDisplay)) {
+					CVPixelBufferRetain(ref);
+					preservedFrames.insert(cgDisplay, ref);
+				}
+			}
+		}
+	}
+
 	if (!MacOSGrabberBase::reallocate(grabScreens)) {
+		for (auto it = preservedFrames.begin(); it != preservedFrames.end(); ++it) {
+			CVPixelBufferRelease(it.value());
+		}
 		clearAllCaptures();
 		return false;
 	}
+
+	if (_grabbingActive && !preservedFrames.isEmpty()) {
+		for (GrabbedScreen& newScreen : _screensWithWidgets)
+		{
+			const CGDirectDisplayID cgDisplay = displayIdFromHandle(newScreen.screenInfo.handle);
+			auto it = preservedFrames.find(cgDisplay);
+			if (it != preservedFrames.end()) {
+				toGrabbedScreen(it.value(), newScreen);
+			}
+		}
+	}
+	for (auto it = preservedFrames.begin(); it != preservedFrames.end(); ++it) {
+		CVPixelBufferRelease(it.value());
+	}
+	preservedFrames.clear();
 
 	// Stop and remove captures for displays that are no longer active.
 	for (const auto displayId : plan.displaysToRemove)
@@ -825,7 +913,7 @@ bool MacOSAVGrabber::reallocate(const QList<ScreenInfo> &grabScreens)
 					   << "for backed-off recovery:" << status.errorDescription;
 		}
 		teardownCapture(cgDisplay);
-		_recoveryTracker.recordFailure(displayId, nowMs);
+		_recoveryTracker.recordFailure(displayId, monotonicNowMs());
 		hadFailure = true;
 	}
 
@@ -843,7 +931,9 @@ bool MacOSAVGrabber::reallocate(const QList<ScreenInfo> &grabScreens)
 		}
 	}
 
-	return !hadFailure;
+	// Allow grabbing to proceed when healthy sibling captures remain active so a
+	// single display in recovery backoff does not stall or log allocation errors for all monitors.
+	return !hadFailure || !_captures.isEmpty();
 }
 
 void MacOSAVGrabber::startGrabbing()
@@ -853,6 +943,7 @@ void MacOSAVGrabber::startGrabbing()
 	m_loggedNoScreensWithWidgets = false;
 	_grabbingActive = true;
 
+	freeScreens();
 	clearAllCaptures();
 	_recoveryTracker.resetAll();
 
@@ -870,8 +961,54 @@ void MacOSAVGrabber::stopGrabbing()
 	_grabbingActive = false;
 	m_timer->stop();
 
+	freeScreens();
 	clearAllCaptures();
 	_recoveryTracker.resetAll();
+}
+
+GrabResult MacOSAVGrabber::grabScreens()
+{
+	std::size_t errorCount = 0;
+	bool anyNewFrame = false;
+	bool anyBufferCleared = false;
+	bool anyValidBuffer = false;
+
+	for (GrabbedScreen& grabScreen : _screensWithWidgets)
+	{
+		const bool hadValidBuffer = (grabScreen.imgData != nullptr);
+		const CGDirectDisplayID display = displayIdFromHandle(grabScreen.screenInfo.handle);
+
+		const GrabResult result = grabDisplay(display, grabScreen);
+		if (result == GrabResultOk) {
+			anyNewFrame = true;
+		} else if (result == GrabResultError) {
+			++errorCount;
+		}
+
+		if (grabScreen.imgData != nullptr) {
+			anyValidBuffer = true;
+		} else if (hadValidBuffer) {
+			anyBufferCleared = true;
+		}
+	}
+
+	const auto outcome = MacOSAVRecovery::aggregateGrabResults(
+		static_cast<std::size_t>(_screensWithWidgets.size()),
+		errorCount,
+		anyNewFrame,
+		anyBufferCleared,
+		anyValidBuffer);
+
+	switch (outcome)
+	{
+	case MacOSAVRecovery::GrabOutcome::Ok:
+		return GrabResultOk;
+	case MacOSAVRecovery::GrabOutcome::Error:
+		return GrabResultError;
+	case MacOSAVRecovery::GrabOutcome::FrameNotReady:
+	default:
+		return GrabResultFrameNotReady;
+	}
 }
 
 GrabResult MacOSAVGrabber::grabDisplay(const CGDirectDisplayID display, GrabbedScreen& screen)
@@ -880,6 +1017,7 @@ GrabResult MacOSAVGrabber::grabDisplay(const CGDirectDisplayID display, GrabbedS
 	MacOSNativeAVCapture* capture = _captures.value(display, nullptr);
 	if (capture == nullptr)
 	{
+		freeScreenImageData(screen);
 		if (_recoveryTracker.hasPendingRetry(displayId)) {
 			// Waiting for recovery backoff window before recreating capture session.
 			return GrabResultFrameNotReady;
@@ -894,6 +1032,7 @@ GrabResult MacOSAVGrabber::grabDisplay(const CGDirectDisplayID display, GrabbedS
 	if (status.health == MacOSAVRecovery::CaptureHealth::NeedsRecovery) {
 		if (imageRef)
 			CVPixelBufferRelease(imageRef);
+		freeScreenImageData(screen);
 		qWarning() << Q_FUNC_INFO << "capture needs recovery for display" << display
 				   << ":" << status.errorDescription;
 		return GrabResultError;
@@ -902,10 +1041,13 @@ GrabResult MacOSAVGrabber::grabDisplay(const CGDirectDisplayID display, GrabbedS
 	if (status.health == MacOSAVRecovery::CaptureHealth::Interrupted) {
 		if (imageRef)
 			CVPixelBufferRelease(imageRef);
+		freeScreenImageData(screen);
 		return GrabResultFrameNotReady;
 	}
 
 	if (!imageRef) {
+		// Healthy Running capture with no new frame this tick: preserve previous
+		// screen buffer so static monitors do not flash black when siblings update.
 		return GrabResultFrameNotReady;
 	}
 

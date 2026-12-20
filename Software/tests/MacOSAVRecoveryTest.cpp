@@ -471,3 +471,209 @@ void MacOSAVRecoveryTest::testMultiMonitorIsolationDuringSingleDisplayFailure()
 		QCOMPARE(plan.displaysToKeep, (std::vector<DisplayId>{ 1u, 2u }));
 	}
 }
+
+void MacOSAVRecoveryTest::testDisplayReorderKeepsHealthyCapturesWithoutRecreation()
+{
+	RecoveryTracker tracker;
+	const std::vector<ScreenDescriptor> previous = {
+		{ 1u, 0, 0, 1440, 900 },
+		{ 2u, 1440, 0, 1920, 1080 }
+	};
+	const std::vector<ScreenDescriptor> reordered = {
+		{ 2u, 1440, 0, 1920, 1080 },
+		{ 1u, 0, 0, 1440, 900 }
+	};
+	const std::vector<ExistingCaptureInfo> existing = {
+		{ 1u, CaptureHealth::Running, 1000ULL },
+		{ 2u, CaptureHealth::Running, 1000ULL }
+	};
+
+	const auto plan = tracker.planReconciliation(previous, reordered, existing, 2000ULL);
+	QCOMPARE(plan.screenLayoutChanged, true);
+	QCOMPARE(plan.needsReallocation(), true);
+	QCOMPARE(plan.displaysToKeep, (std::vector<DisplayId>{ 2u, 1u }));
+	QVERIFY(plan.displaysToRemove.empty());
+	QVERIFY(plan.displaysToTeardownForBackoff.empty());
+	QVERIFY(plan.displaysToCreateOrRecreate.empty());
+	QVERIFY(plan.displaysWithRectChange.empty());
+	QVERIFY(plan.displaysDeferredByBackoff.empty());
+}
+
+void MacOSAVRecoveryTest::testRectChangeOverridesNeedsRecoveryAndInterrupted()
+{
+	RecoveryTracker tracker;
+	const std::vector<ScreenDescriptor> previous = {
+		{ 1u, 0, 0, 1440, 900 },
+		{ 2u, 1440, 0, 1920, 1080 }
+	};
+	const std::vector<ScreenDescriptor> resized = {
+		{ 1u, 0, 0, 1680, 1050 },
+		{ 2u, 1680, 0, 2560, 1440 }
+	};
+	const std::vector<ExistingCaptureInfo> existing = {
+		{ 1u, CaptureHealth::NeedsRecovery, 1000ULL },
+		{ 2u, CaptureHealth::Interrupted, 1000ULL }
+	};
+
+	// Both displays have changed geometry -> recreate immediately rather than deferring/backing off
+	const auto plan = tracker.planReconciliation(previous, resized, existing, 1016ULL);
+	QCOMPARE(plan.screenLayoutChanged, true);
+	QCOMPARE(plan.needsReallocation(), true);
+	QCOMPARE(plan.displaysWithRectChange, (std::vector<DisplayId>{ 1u, 2u }));
+	QCOMPARE(plan.displaysToCreateOrRecreate, (std::vector<DisplayId>{ 1u, 2u }));
+	QVERIFY(plan.displaysToTeardownForBackoff.empty());
+	QVERIFY(plan.displaysDeferredByBackoff.empty());
+	QVERIFY(plan.displaysToKeep.empty());
+}
+
+void MacOSAVRecoveryTest::testExistingCapturesWithMissingAndDuplicates()
+{
+	RecoveryTracker tracker;
+	const std::vector<ScreenDescriptor> screens = {
+		{ 1u, 0, 0, 1920, 1080 },
+		{ 2u, 1920, 0, 1920, 1080 }
+	};
+
+	// Display 1 explicitly reported as Missing (no backoff) -> created;
+	// duplicate inactive display 9 -> removed only once; duplicate active display 2 -> kept once.
+	{
+		const std::vector<ExistingCaptureInfo> existing = {
+			{ 1u, CaptureHealth::Missing, 0ULL },
+			{ 2u, CaptureHealth::Running, 1000ULL },
+			{ 2u, CaptureHealth::Running, 1000ULL },
+			{ 9u, CaptureHealth::Running, 1000ULL },
+			{ 9u, CaptureHealth::NeedsRecovery, 1000ULL }
+		};
+		const auto plan = tracker.planReconciliation(screens, screens, existing, 2000ULL);
+		QCOMPARE(plan.needsReallocation(), true);
+		QCOMPARE(plan.displaysToRemove, (std::vector<DisplayId>{ 9u }));
+		QCOMPARE(plan.displaysToCreateOrRecreate, (std::vector<DisplayId>{ 1u }));
+		QCOMPARE(plan.displaysToKeep, (std::vector<DisplayId>{ 2u }));
+		QVERIFY(plan.displaysDeferredByBackoff.empty());
+	}
+
+	// Display 1 reported as Missing while in active backoff -> deferred until backoff elapses
+	tracker.recordFailure(1u, 2000ULL);
+	{
+		const std::vector<ExistingCaptureInfo> existing = {
+			{ 1u, CaptureHealth::Missing, 0ULL },
+			{ 2u, CaptureHealth::Running, 1000ULL }
+		};
+		const auto deferredPlan = tracker.planReconciliation(screens, screens, existing, 2100ULL);
+		QCOMPARE(deferredPlan.needsReallocation(), false);
+		QCOMPARE(deferredPlan.displaysDeferredByBackoff, (std::vector<DisplayId>{ 1u }));
+		QCOMPARE(deferredPlan.displaysToKeep, (std::vector<DisplayId>{ 2u }));
+
+		const auto duePlan = tracker.planReconciliation(screens, screens, existing, 2250ULL);
+		QCOMPARE(duePlan.needsReallocation(), true);
+		QCOMPARE(duePlan.displaysToCreateOrRecreate, (std::vector<DisplayId>{ 1u }));
+		QCOMPARE(duePlan.displaysToKeep, (std::vector<DisplayId>{ 2u }));
+	}
+}
+
+void MacOSAVRecoveryTest::testStaggeredMultiMonitorBackoff()
+{
+	RecoveryTracker tracker;
+	const std::vector<ScreenDescriptor> screens = {
+		{ 1u, 0, 0, 1440, 900 },
+		{ 2u, 1440, 0, 1920, 1080 }
+	};
+
+	// Display 1 fails at T=1000 (250ms -> due at 1250); Display 2 fails at T=1100 (250ms -> due at 1350)
+	tracker.recordFailure(1u, 1000ULL);
+	tracker.recordFailure(2u, 1100ULL);
+
+	// T=1200: both deferred
+	{
+		const auto plan = tracker.planReconciliation(screens, screens, {}, 1200ULL);
+		QCOMPARE(plan.needsReallocation(), false);
+		QCOMPARE(plan.displaysDeferredByBackoff, (std::vector<DisplayId>{ 1u, 2u }));
+		QVERIFY(plan.displaysToCreateOrRecreate.empty());
+	}
+
+	// T=1250: Display 1 due while Display 2 stays deferred
+	{
+		const auto plan = tracker.planReconciliation(screens, screens, {}, 1250ULL);
+		QCOMPARE(plan.needsReallocation(), true);
+		QCOMPARE(plan.displaysToCreateOrRecreate, (std::vector<DisplayId>{ 1u }));
+		QCOMPARE(plan.displaysDeferredByBackoff, (std::vector<DisplayId>{ 2u }));
+	}
+	tracker.recordCaptureStarted(1u);
+
+	// T=1349: Display 1 running, Display 2 still 1ms shy of retry
+	{
+		const std::vector<ExistingCaptureInfo> existing = { { 1u, CaptureHealth::Running, 1250ULL } };
+		const auto plan = tracker.planReconciliation(screens, screens, existing, 1349ULL);
+		QCOMPARE(plan.needsReallocation(), false);
+		QCOMPARE(plan.displaysToKeep, (std::vector<DisplayId>{ 1u }));
+		QCOMPARE(plan.displaysDeferredByBackoff, (std::vector<DisplayId>{ 2u }));
+	}
+
+	// T=1350: Display 2 becomes due while Display 1 stays untouched
+	{
+		const std::vector<ExistingCaptureInfo> existing = { { 1u, CaptureHealth::Running, 1250ULL } };
+		const auto plan = tracker.planReconciliation(screens, screens, existing, 1350ULL);
+		QCOMPARE(plan.needsReallocation(), true);
+		QCOMPARE(plan.displaysToKeep, (std::vector<DisplayId>{ 1u }));
+		QCOMPARE(plan.displaysToCreateOrRecreate, (std::vector<DisplayId>{ 2u }));
+	}
+}
+
+void MacOSAVRecoveryTest::testWakeThenInterruptedSelfResumeClearsStaleForceRecreate()
+{
+	RecoveryTracker tracker;
+	const std::vector<ScreenDescriptor> screens = { { 1u, 0, 0, 1920, 1080 } };
+
+	// Display 1 is Interrupted when a wake/display-change notification arrives
+	const std::vector<ExistingCaptureInfo> interrupted = { { 1u, CaptureHealth::Interrupted, 1000ULL } };
+	tracker.onWakeOrDisplayChange(interrupted);
+
+	// Before the next grab tick, AVCaptureSessionInterruptionEndedNotification resumes it to Running
+	const std::vector<ExistingCaptureInfo> resumed = { { 1u, CaptureHealth::Running, 1050ULL } };
+	{
+		const auto plan = tracker.planReconciliation(screens, screens, resumed, 1066ULL);
+		QCOMPARE(plan.needsReallocation(), false);
+		QCOMPARE(plan.displaysToKeep, (std::vector<DisplayId>{ 1u }));
+		QVERIFY(plan.displaysToCreateOrRecreate.empty());
+	}
+
+	// Much later, Display 1 hits an unrelated runtime error: stale forceRecreate MUST have been
+	// cleared so it routes through backed-off teardown rather than immediate forced recreation.
+	const std::vector<ExistingCaptureInfo> laterError = { { 1u, CaptureHealth::NeedsRecovery, 5000ULL } };
+	{
+		const auto plan = tracker.planReconciliation(screens, screens, laterError, 5016ULL);
+		QCOMPARE(plan.needsReallocation(), true);
+		QCOMPARE(plan.displaysToTeardownForBackoff, (std::vector<DisplayId>{ 1u }));
+		QVERIFY(plan.displaysToCreateOrRecreate.empty());
+	}
+}
+
+void MacOSAVRecoveryTest::testAggregateGrabResultsMultiMonitor()
+{
+	using MacOSAVRecovery::GrabOutcome;
+
+	// Empty screen list
+	QCOMPARE(MacOSAVRecovery::aggregateGrabResults(0, 0, false, false, false), GrabOutcome::FrameNotReady);
+
+	// Single monitor: fresh frame, static, interrupted/backoff, error
+	QCOMPARE(MacOSAVRecovery::aggregateGrabResults(1, 0, true, false, true), GrabOutcome::Ok);
+	QCOMPARE(MacOSAVRecovery::aggregateGrabResults(1, 0, false, false, true), GrabOutcome::FrameNotReady);
+	QCOMPARE(MacOSAVRecovery::aggregateGrabResults(1, 0, false, false, false), GrabOutcome::FrameNotReady);
+	QCOMPARE(MacOSAVRecovery::aggregateGrabResults(1, 0, false, true, false), GrabOutcome::FrameNotReady);
+	QCOMPARE(MacOSAVRecovery::aggregateGrabResults(1, 1, false, false, false), GrabOutcome::Error);
+	QCOMPARE(MacOSAVRecovery::aggregateGrabResults(1, 1, false, true, false), GrabOutcome::Error);
+
+	// Multi-monitor: one display in backoff/interrupted + healthy sibling produces fresh frame -> Ok
+	QCOMPARE(MacOSAVRecovery::aggregateGrabResults(2, 0, true, false, true), GrabOutcome::Ok);
+	// Multi-monitor: one display errors + healthy sibling produces fresh frame -> Ok
+	QCOMPARE(MacOSAVRecovery::aggregateGrabResults(2, 1, true, false, true), GrabOutcome::Ok);
+	// Multi-monitor: both static with preserved buffers -> FrameNotReady (no busy spin)
+	QCOMPARE(MacOSAVRecovery::aggregateGrabResults(2, 0, false, false, true), GrabOutcome::FrameNotReady);
+	// Multi-monitor: healthy sibling static (valid buffer) + other display just lost its buffer -> Ok once
+	QCOMPARE(MacOSAVRecovery::aggregateGrabResults(2, 0, false, true, true), GrabOutcome::Ok);
+	QCOMPARE(MacOSAVRecovery::aggregateGrabResults(2, 1, false, true, true), GrabOutcome::Ok);
+	// Multi-monitor: healthy sibling static + other display errored (already null) -> FrameNotReady
+	QCOMPARE(MacOSAVRecovery::aggregateGrabResults(2, 1, false, false, true), GrabOutcome::FrameNotReady);
+	// Multi-monitor: all displays errored -> Error
+	QCOMPARE(MacOSAVRecovery::aggregateGrabResults(2, 2, false, false, false), GrabOutcome::Error);
+}

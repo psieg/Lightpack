@@ -49,6 +49,29 @@ enum class CaptureHealth : std::uint8_t
 	NeedsRecovery
 };
 
+enum class GrabOutcome : std::uint8_t
+{
+	Ok,
+	FrameNotReady,
+	Error
+};
+
+inline GrabOutcome aggregateGrabResults(
+	std::size_t totalScreens,
+	std::size_t errorCount,
+	bool anyNewFrame,
+	bool anyBufferCleared,
+	bool anyValidBuffer)
+{
+	if (anyNewFrame)
+		return GrabOutcome::Ok;
+	if (anyBufferCleared && anyValidBuffer)
+		return GrabOutcome::Ok;
+	if (totalScreens > 0 && errorCount >= totalScreens)
+		return GrabOutcome::Error;
+	return GrabOutcome::FrameNotReady;
+}
+
 struct ScreenDescriptor
 {
 	DisplayId displayId = 0;
@@ -246,9 +269,19 @@ public:
 			{
 			case CaptureHealth::Running:
 				if (rectChanged)
+				{
 					plan.displaysToCreateOrRecreate.push_back(displayId);
+				}
 				else
+				{
+					if (stateIt != m_states.end() && stateIt->second.forceRecreate)
+					{
+						stateIt->second.forceRecreate = false;
+						if (stateIt->second.consecutiveFailures == 0 && !stateIt->second.hasPendingRetry)
+							m_states.erase(stateIt);
+					}
 					plan.displaysToKeep.push_back(displayId);
+				}
 				break;
 
 			case CaptureHealth::Interrupted:
@@ -399,7 +432,9 @@ public:
 	}
 
 private:
-	std::unordered_map<DisplayId, DisplayRecoveryState> m_states;
+	// Mutable solely so planReconciliation() can clear stale forceRecreate
+	// flags when an Interrupted session self-resumes to Running.
+	mutable std::unordered_map<DisplayId, DisplayRecoveryState> m_states;
 };
 
 } // namespace MacOSAVRecovery
