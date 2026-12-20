@@ -400,6 +400,7 @@ namespace
 
 	constexpr DWORD kMaxNightLightBlobBytes = 65536;
 	constexpr DWORD kNightLightReopenDelayMs = 5000;
+	constexpr int kMaxRegistryReadAttempts = 4;
 
 	std::int64_t steadyNowMs()
 	{
@@ -418,21 +419,28 @@ namespace
 		DWORD size = 0;
 		LONG rc = RegQueryValueExW(hKey, L"Data", NULL, &type, NULL, &size);
 		bool ok = false;
-		if (rc == ERROR_SUCCESS && type == REG_BINARY && size > 0 && size <= kMaxNightLightBlobBytes)
+		if (rc == ERROR_SUCCESS && type == REG_BINARY)
 		{
-			out.resize(size);
-			rc = RegQueryValueExW(hKey, L"Data", NULL, &type, out.data(), &size);
-			if (rc == ERROR_SUCCESS && type == REG_BINARY && size <= out.size())
+			for (int attempt = 0; attempt < kMaxRegistryReadAttempts && size > 0 && size <= kMaxNightLightBlobBytes; ++attempt)
 			{
 				out.resize(size);
-				ok = true;
-			}
-			else
-			{
-				out.clear();
+				rc = RegQueryValueExW(hKey, L"Data", NULL, &type, out.data(), &size);
+				if (rc == ERROR_SUCCESS)
+				{
+					if (type == REG_BINARY && size > 0 && size <= out.size())
+					{
+						out.resize(size);
+						ok = true;
+					}
+					break;
+				}
+				if (rc != ERROR_MORE_DATA || type != REG_BINARY)
+					break;
 			}
 		}
 
+		if (!ok)
+			out.clear();
 		RegCloseKey(hKey);
 		return ok;
 	}
@@ -624,11 +632,15 @@ namespace
 				int handleToEntry[3] = { -1, -1, -1 };
 				DWORD handleCount = 1;
 				bool allArmed = true;
+				bool newlyArmed[2] = { false, false };
 
 				for (int i = 0; i < 2; ++i)
 				{
 					if (!entries[i].armed)
+					{
 						armEntry(entries[i]);
+						newlyArmed[i] = entries[i].armed;
+					}
 					if (entries[i].armed)
 					{
 						handleToEntry[handleCount] = i;
@@ -641,29 +653,16 @@ namespace
 					}
 				}
 
+				if (newlyArmed[0] || newlyArmed[1])
+					refreshSnapshot(newlyArmed[0], newlyArmed[1]);
+
 				const DWORD timeoutMs = allArmed ? INFINITE : kNightLightReopenDelayMs;
 				const DWORD waitResult = WaitForMultipleObjects(handleCount, waitHandles, FALSE, timeoutMs);
 				if (waitResult == WAIT_OBJECT_0 || waitResult == WAIT_FAILED)
 					break;
 
 				if (waitResult == WAIT_TIMEOUT)
-				{
-					bool reopenedState = false;
-					bool reopenedSettings = false;
-					if (!entries[0].armed)
-					{
-						armEntry(entries[0]);
-						reopenedState = entries[0].armed;
-					}
-					if (!entries[1].armed)
-					{
-						armEntry(entries[1]);
-						reopenedSettings = entries[1].armed;
-					}
-					if (reopenedState || reopenedSettings)
-						refreshSnapshot(reopenedState, reopenedSettings);
 					continue;
-				}
 
 				const DWORD signaledIndex = waitResult - WAIT_OBJECT_0;
 				if (signaledIndex > 0 && signaledIndex < handleCount)
@@ -732,7 +731,7 @@ namespace
 		return supported;
 	}
 
-	bool GammaRamp::loadGamma(LPVOID gamma, HDC* dc)
+	bool GammaRamp::loadGamma(LPVOID gamma, HDC* dc, bool logFailure)
 	{
 		POINT p;
 		MONITORINFOEX monInfo;
@@ -742,17 +741,20 @@ namespace
 
 		HMONITOR mon = MonitorFromPoint(p, MONITOR_DEFAULTTOPRIMARY);
 		if (!GetMonitorInfo(mon, &monInfo)) {
-			qWarning() << Q_FUNC_INFO << "Unable to get monitor info:" << GetLastError();
+			if (logFailure)
+				qWarning() << Q_FUNC_INFO << "Unable to get monitor info:" << GetLastError();
 			return false;
 		}
 
 		*dc = CreateDC(TEXT("DISPLAY"), monInfo.szDevice, NULL, NULL);
 		if (*dc == NULL) {
-			qWarning() << Q_FUNC_INFO << "Unable to create DC:" << GetLastError();
+			if (logFailure)
+				qWarning() << Q_FUNC_INFO << "Unable to create DC:" << GetLastError();
 			return false;
 		}
 		if (!GetDeviceGammaRamp(*dc, gamma)) {
-			qWarning() << Q_FUNC_INFO << "Unable to get device gamma ramp:" << GetLastError();
+			if (logFailure)
+				qWarning() << Q_FUNC_INFO << "Unable to get device gamma ramp:" << GetLastError();
 			DeleteDC(*dc);
 			*dc = NULL;
 			return false;
@@ -770,7 +772,8 @@ namespace
 		if (now - _gammaAge > 15) {
 			HDC dc = NULL;
 			_gammaAge = now;
-			_hasGamma = loadGamma(&_gammaArray, &dc);
+			_hasGamma = loadGamma(&_gammaArray, &dc, !_loadFailed);
+			_loadFailed = !_hasGamma;
 			if (dc != NULL)
 				DeleteDC(dc);
 		}

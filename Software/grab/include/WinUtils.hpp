@@ -72,8 +72,9 @@ VOID FreeHookObjectSD(PSECURITY_DESCRIPTOR pSD);
 	private:
 		time_t _gammaAge = 0;
 		bool _hasGamma = false;
+		bool _loadFailed = false;
 		WORD _gammaArray[3][256] = {};
-		static bool loadGamma(LPVOID gamma, HDC* dc);
+		static bool loadGamma(LPVOID gamma, HDC* dc, bool logFailure = true);
 	};
 
 #if defined(NIGHTLIGHT_SUPPORT)
