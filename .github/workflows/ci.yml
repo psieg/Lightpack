@@ -246,6 +246,69 @@ jobs:
         run: |
           "C:/Program Files (x86)/Inno Setup 6/ISCC.exe" script_qt6.iss
         working-directory: ./Software/dist_windows
+      - name: Verify Windows PE metadata
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expectedVersion = (Get-Content -Path 'RELEASE_VERSION' -Raw).Trim()
+          $parts = $expectedVersion.Split('.')
+          if ($parts.Count -ne 4 -or ($parts | Where-Object { $_ -notmatch '^\d+$' })) {
+            throw "Expected 4-part numeric RELEASE_VERSION, got '$expectedVersion'"
+          }
+          $expMajor = [int]$parts[0]
+          $expMinor = [int]$parts[1]
+          $expBuild = [int]$parts[2]
+          $expPrivate = [int]$parts[3]
+
+          $installers = @(Get-ChildItem -Path 'dist_windows/Output' -Filter 'Prismatik*.exe' -File)
+          if ($installers.Count -ne 1) {
+            throw "Expected exactly 1 installer matching dist_windows/Output/Prismatik*.exe, found $($installers.Count)"
+          }
+
+          $binaries = @(
+            'dist_windows/content/Prismatik.exe',
+            'dist_windows/content/UpdateElevate.exe',
+            'dist_windows/content/prismatik-hooks.dll',
+            'dist_windows/content/prismatik-hooks32.dll',
+            'dist_windows/content/prismatik-unhook.dll',
+            'dist_windows/content/prismatik-unhook32.dll',
+            'dist_windows/content/libraryinjector.dll',
+            'dist_windows/content/offsetfinder.exe'
+          ) | ForEach-Object { [pscustomobject]@{ Path = $_; CheckLanguage = $true } }
+          $targets = $binaries + @([pscustomobject]@{ Path = $installers[0].FullName; CheckLanguage = $false })
+
+          $errors = @()
+          foreach ($target in $targets) {
+            if (-not (Test-Path -Path $target.Path -PathType Leaf)) {
+              $errors += "$($target.Path): file not found"
+              continue
+            }
+            $info = (Get-Item -Path $target.Path).VersionInfo
+            $numeric = "$($info.ProductMajorPart).$($info.ProductMinorPart).$($info.ProductBuildPart).$($info.ProductPrivatePart)"
+            Write-Host ("{0} | ProductName='{1}' | ProductVersion='{2}' | Numeric={3} | FileVersion='{4}' | CompanyName='{5}' | Language='{6}'" -f `
+              (Split-Path -Path $target.Path -Leaf), $info.ProductName, $info.ProductVersion, $numeric, $info.FileVersion, $info.CompanyName, $info.Language)
+
+            if ($info.ProductName -cne 'Prismatik') {
+              $errors += "$($target.Path): ProductName expected 'Prismatik', got '$($info.ProductName)'"
+            }
+            if ($info.ProductVersion -cne $expectedVersion) {
+              $errors += "$($target.Path): ProductVersion expected '$expectedVersion', got '$($info.ProductVersion)'"
+            }
+            if ($info.ProductMajorPart -ne $expMajor -or
+                $info.ProductMinorPart -ne $expMinor -or
+                $info.ProductBuildPart -ne $expBuild -or
+                $info.ProductPrivatePart -ne $expPrivate) {
+              $errors += "$($target.Path): numeric ProductVersion expected '$expectedVersion', got '$numeric'"
+            }
+            if ($target.CheckLanguage -and $info.Language -cne 'English (United States)') {
+              $errors += "$($target.Path): Language expected 'English (United States)', got '$($info.Language)'"
+            }
+          }
+
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_ -ErrorAction Continue }
+            exit 1
+          }
       - name: Check Package
         shell: bash
         run: |
