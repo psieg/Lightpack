@@ -101,6 +101,19 @@ inline bool isValidScreenIndex(std::intptr_t screenIndex, int screenCount)
 		&& screenIndex < static_cast<std::intptr_t>(screenCount);
 }
 
+inline bool isValidArgbImageLayout(int width, int height, int bitsPerPixel, int bytesPerLine)
+{
+	if (!isValidScreenDimensions(width, height))
+		return false;
+	if (bitsPerPixel != 32)
+		return false;
+	if (bytesPerLine <= 0 || (bytesPerLine % 4) != 0)
+		return false;
+
+	const std::int64_t minBytesPerLine = static_cast<std::int64_t>(width) * 4;
+	return static_cast<std::int64_t>(bytesPerLine) >= minBytesPerLine;
+}
+
 inline bool computeShmImageSize(
 	std::int64_t bytesPerLine,
 	std::int64_t height,
@@ -156,8 +169,10 @@ inline bool shouldAttemptReallocateWhenEmpty(
 }
 
 // RAII guard for process-global Xlib-style error handlers.
-// Supports nesting without deadlocking or recursing infinitely and forwards
-// errors belonging to unrelated displays to the previously installed handler.
+// Uses a short-lived mutex only for guard registration/unregistration and
+// dispatch lookup (never held across blocking X11 calls or fallback callbacks).
+// Supports nesting, out-of-order multi-threaded teardown, and intervening
+// custom handlers without deadlocking or recursing infinitely.
 template <typename Traits>
 class ScopedErrorHandlerGuard
 {
@@ -167,46 +182,89 @@ public:
 	using HandlerType = typename Traits::HandlerType;
 
 	explicit ScopedErrorHandlerGuard(DisplayType *display)
-		: m_lock(mutex())
-		, m_display(display)
-		, m_previousInstance(s_active)
-		, m_previousHandler(nullptr)
+		: m_display(display)
 	{
-		s_active = this;
-		m_previousHandler = Traits::setHandler(&ScopedErrorHandlerGuard::handleError);
-		if (m_previousInstance == nullptr) {
-			s_baseHandler = m_previousHandler;
+		std::lock_guard<std::mutex> lock(mutex());
+		const bool wasEmpty = (s_head == nullptr);
+		const HandlerType prev = Traits::setHandler(&ScopedErrorHandlerGuard::handleError);
+		m_previousHandler = prev;
+		if (wasEmpty) {
+			s_baseHandler = prev;
+			m_restoresInterveningHandler = false;
+		} else {
+			m_restoresInterveningHandler = (prev != &ScopedErrorHandlerGuard::handleError);
 		}
+
+		m_prev = nullptr;
+		m_next = s_head;
+		if (s_head != nullptr) {
+			s_head->m_prev = this;
+		}
+		s_head = this;
 	}
 
 	~ScopedErrorHandlerGuard()
 	{
-		Traits::setHandler(m_previousHandler);
-		s_active = m_previousInstance;
+		std::lock_guard<std::mutex> lock(mutex());
+		if (m_prev != nullptr) {
+			m_prev->m_next = m_next;
+		} else if (s_head == this) {
+			s_head = m_next;
+		}
+		if (m_next != nullptr) {
+			m_next->m_prev = m_prev;
+		}
+		m_prev = nullptr;
+		m_next = nullptr;
+
+		if (m_restoresInterveningHandler) {
+			Traits::setHandler(m_previousHandler);
+		} else if (s_head == nullptr) {
+			Traits::setHandler(s_baseHandler);
+		}
 	}
 
 	ScopedErrorHandlerGuard(const ScopedErrorHandlerGuard &) = delete;
 	ScopedErrorHandlerGuard &operator=(const ScopedErrorHandlerGuard &) = delete;
 
-	bool hadError() const { return m_hadError; }
-	unsigned char errorCode() const { return m_errorCode; }
-	unsigned char requestCode() const { return m_requestCode; }
-	unsigned char minorCode() const { return m_minorCode; }
+	bool hadError() const
+	{
+		std::lock_guard<std::mutex> lock(mutex());
+		return m_hadError;
+	}
+
+	unsigned char errorCode() const
+	{
+		std::lock_guard<std::mutex> lock(mutex());
+		return m_errorCode;
+	}
+
+	unsigned char requestCode() const
+	{
+		std::lock_guard<std::mutex> lock(mutex());
+		return m_requestCode;
+	}
+
+	unsigned char minorCode() const
+	{
+		std::lock_guard<std::mutex> lock(mutex());
+		return m_minorCode;
+	}
 
 private:
-	static std::recursive_mutex &mutex()
+	static std::mutex &mutex()
 	{
-		static std::recursive_mutex m;
+		static std::mutex m;
 		return m;
 	}
 
 	static int handleError(DisplayType *display, EventType *event)
 	{
 		HandlerType fallback = nullptr;
+		bool hasFallback = false;
 		{
-			std::lock_guard<std::recursive_mutex> lock(mutex());
-			ScopedErrorHandlerGuard *cur = s_active;
-			while (cur) {
+			std::lock_guard<std::mutex> lock(mutex());
+			for (ScopedErrorHandlerGuard *cur = s_head; cur != nullptr; cur = cur->m_next) {
 				if (event && cur->m_display && display == cur->m_display) {
 					if (!cur->m_hadError) {
 						cur->m_hadError = true;
@@ -216,10 +274,12 @@ private:
 					}
 					return 0;
 				}
-				fallback = cur->m_previousHandler;
-				cur = cur->m_previousInstance;
+				if (!hasFallback && cur->m_previousHandler != &ScopedErrorHandlerGuard::handleError) {
+					fallback = cur->m_previousHandler;
+					hasFallback = true;
+				}
 			}
-			if (!fallback) {
+			if (!hasFallback) {
 				fallback = s_baseHandler;
 			}
 		}
@@ -230,13 +290,14 @@ private:
 		return 0;
 	}
 
-	static inline ScopedErrorHandlerGuard *s_active = nullptr;
+	static inline ScopedErrorHandlerGuard *s_head = nullptr;
 	static inline HandlerType s_baseHandler = nullptr;
 
-	std::unique_lock<std::recursive_mutex> m_lock;
-	DisplayType *m_display;
-	ScopedErrorHandlerGuard *m_previousInstance;
-	HandlerType m_previousHandler;
+	DisplayType *m_display = nullptr;
+	ScopedErrorHandlerGuard *m_prev = nullptr;
+	ScopedErrorHandlerGuard *m_next = nullptr;
+	HandlerType m_previousHandler = nullptr;
+	bool m_restoresInterveningHandler = false;
 	bool m_hadError = false;
 	unsigned char m_errorCode = 0;
 	unsigned char m_requestCode = 0;

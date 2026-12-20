@@ -31,12 +31,14 @@ public:
 
 private Q_SLOTS:
 	void testShmImageSizeValidationAndOverflow();
+	void testArgbImageLayoutValidation();
 	void testScreenDimensionAndIndexValidation();
 	void testShmIdAndShmAtSentinelValidation();
 	void testXShmOperationResultChecks();
 	void testRetryBackoffPolicy();
 	void testGrabFailureBackoffAndEmptyReallocPolicy();
 	void testScopedErrorHandlerGuard();
+	void testScopedErrorHandlerInterveningAndConcurrent();
 #ifdef X11_GRAB_SUPPORT
 	void testRealX11GrabberWithoutDisplay();
 #endif

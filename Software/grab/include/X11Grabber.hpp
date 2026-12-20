@@ -26,11 +26,11 @@
 #pragma once
 
 #include "GrabberBase.hpp"
-#include "X11RecoveryPolicy.hpp"
 #include "../src/enums.hpp"
 
 #ifdef X11_GRAB_SUPPORT
 
+#include "X11RecoveryPolicy.hpp"
 #include <QElapsedTimer>
 #include <QScopedPointer>
 #include <cstdint>
@@ -50,6 +50,7 @@ public:
     DECLARE_GRABBER_NAME("X11Grabber")
 
     virtual void startGrabbing() override;
+    virtual void stopGrabbing() override;
 
 protected:
     virtual GrabResult grabScreens() override;
@@ -72,5 +73,6 @@ private:
     std::uint32_t _consecutiveGrabFailures;
     bool _loggedDisplayOpenError;
     bool _loggedShmUnsupported;
+    bool _loggedScreenQueryError;
 };
 #endif // X11_GRAB_SUPPORT

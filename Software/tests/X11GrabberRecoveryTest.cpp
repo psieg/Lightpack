@@ -22,8 +22,11 @@
 #include "../grab/include/X11RecoveryPolicy.hpp"
 
 #include <QtTest>
+#include <atomic>
 #include <cstdint>
 #include <limits>
+#include <memory>
+#include <thread>
 
 #ifdef X11_GRAB_SUPPORT
 #include <QScopeGuard>
@@ -50,32 +53,41 @@ using FakeXErrorHandler = int (*)(FakeDisplay *, FakeXErrorEvent *);
 
 struct FakeErrorHandlerEnv
 {
-	static inline FakeXErrorHandler currentHandler = nullptr;
-	static inline int fallbackCalls = 0;
-	static inline FakeDisplay *lastFallbackDisplay = nullptr;
-	static inline unsigned char lastFallbackErrorCode = 0;
+	static inline std::atomic<FakeXErrorHandler> currentHandler{ nullptr };
+	static inline std::atomic<int> fallbackCalls{ 0 };
+	static inline std::atomic<FakeDisplay *> lastFallbackDisplay{ nullptr };
+	static inline std::atomic<unsigned char> lastFallbackErrorCode{ 0 };
+
+	static inline std::atomic<int> customHandlerCalls{ 0 };
+	static inline std::atomic<FakeDisplay *> lastCustomDisplay{ nullptr };
+	static inline std::atomic<unsigned char> lastCustomErrorCode{ 0 };
+	static inline std::atomic<bool> customHandlerInstallNestedGuard{ false };
 
 	static int defaultFallbackHandler(FakeDisplay *display, FakeXErrorEvent *event)
 	{
-		++fallbackCalls;
-		lastFallbackDisplay = display;
-		lastFallbackErrorCode = event ? event->error_code : 0;
+		fallbackCalls.fetch_add(1);
+		lastFallbackDisplay.store(display);
+		lastFallbackErrorCode.store(event ? event->error_code : 0);
 		return 0;
 	}
 
+	static int interveningCustomHandler(FakeDisplay *display, FakeXErrorEvent *event);
+
 	static void reset()
 	{
-		currentHandler = &defaultFallbackHandler;
-		fallbackCalls = 0;
-		lastFallbackDisplay = nullptr;
-		lastFallbackErrorCode = 0;
+		currentHandler.store(&defaultFallbackHandler);
+		fallbackCalls.store(0);
+		lastFallbackDisplay.store(nullptr);
+		lastFallbackErrorCode.store(0);
+		customHandlerCalls.store(0);
+		lastCustomDisplay.store(nullptr);
+		lastCustomErrorCode.store(0);
+		customHandlerInstallNestedGuard.store(false);
 	}
 
 	static FakeXErrorHandler setHandler(FakeXErrorHandler handler)
 	{
-		FakeXErrorHandler prev = currentHandler;
-		currentHandler = handler;
-		return prev;
+		return currentHandler.exchange(handler);
 	}
 
 	static void dispatchError(FakeDisplay *display, unsigned char errorCode, unsigned char requestCode = 0, unsigned char minorCode = 0)
@@ -84,8 +96,9 @@ struct FakeErrorHandlerEnv
 		ev.error_code = errorCode;
 		ev.request_code = requestCode;
 		ev.minor_code = minorCode;
-		if (currentHandler) {
-			currentHandler(display, &ev);
+		FakeXErrorHandler handler = currentHandler.load();
+		if (handler) {
+			handler(display, &ev);
 		}
 	}
 };
@@ -103,6 +116,21 @@ struct FakeErrorHandlerTraits
 };
 
 using FakeScopedErrorHandler = X11Recovery::ScopedErrorHandlerGuard<FakeErrorHandlerTraits>;
+
+int FakeErrorHandlerEnv::interveningCustomHandler(FakeDisplay *display, FakeXErrorEvent *event)
+{
+	customHandlerCalls.fetch_add(1);
+	lastCustomDisplay.store(display);
+	lastCustomErrorCode.store(event ? event->error_code : 0);
+	if (customHandlerInstallNestedGuard.load()) {
+		// Verifies the guard mutex is NOT held when invoking fallback():
+		// constructing another guard inside the callback must not deadlock.
+		FakeDisplay callbackDisplay{ 99 };
+		FakeScopedErrorHandler reentrantGuard(&callbackDisplay);
+		Q_UNUSED(reentrantGuard);
+	}
+	return 0;
+}
 
 #ifdef X11_GRAB_SUPPORT
 class TestableX11Grabber : public X11Grabber
@@ -182,6 +210,39 @@ void X11GrabberRecoveryTest::testShmImageSizeValidationAndOverflow()
 	QCOMPARE(size, static_cast<std::size_t>(0));
 }
 
+void X11GrabberRecoveryTest::testArgbImageLayoutValidation()
+{
+	// Valid 32bpp exact stride and padded 4-byte-aligned stride
+	QCOMPARE(X11Recovery::isValidArgbImageLayout(1920, 1080, 32, 1920 * 4), true);
+	QCOMPARE(X11Recovery::isValidArgbImageLayout(1920, 1080, 32, 1920 * 4 + 64), true);
+	QCOMPARE(X11Recovery::isValidArgbImageLayout(1, 1, 32, 4), true);
+
+	// Invalid dimensions
+	QCOMPARE(X11Recovery::isValidArgbImageLayout(0, 1080, 32, 4), false);
+	QCOMPARE(X11Recovery::isValidArgbImageLayout(1920, 0, 32, 1920 * 4), false);
+	QCOMPARE(X11Recovery::isValidArgbImageLayout(-1920, 1080, 32, 1920 * 4), false);
+
+	// Non-32bpp formats must be rejected for BufferFormatArgb
+	QCOMPARE(X11Recovery::isValidArgbImageLayout(1920, 1080, 16, 1920 * 4), false);
+	QCOMPARE(X11Recovery::isValidArgbImageLayout(1920, 1080, 24, 1920 * 4), false);
+	QCOMPARE(X11Recovery::isValidArgbImageLayout(1920, 1080, 8, 1920 * 4), false);
+	QCOMPARE(X11Recovery::isValidArgbImageLayout(1920, 1080, 0, 1920 * 4), false);
+	QCOMPARE(X11Recovery::isValidArgbImageLayout(1920, 1080, -32, 1920 * 4), false);
+
+	// Unaligned or non-positive bytes_per_line
+	QCOMPARE(X11Recovery::isValidArgbImageLayout(1920, 1080, 32, 0), false);
+	QCOMPARE(X11Recovery::isValidArgbImageLayout(1920, 1080, 32, -7680), false);
+	QCOMPARE(X11Recovery::isValidArgbImageLayout(1920, 1080, 32, 1920 * 4 + 2), false);
+	QCOMPARE(X11Recovery::isValidArgbImageLayout(1, 1, 32, 3), false);
+
+	// Scanline shorter than width * 4
+	QCOMPARE(X11Recovery::isValidArgbImageLayout(1920, 1080, 32, 1920 * 4 - 4), false);
+
+	// Overflow-safe check for width = INT_MAX (width * 4 exceeds INT_MAX)
+	const int maxInt = (std::numeric_limits<int>::max)();
+	QCOMPARE(X11Recovery::isValidArgbImageLayout(maxInt, 1, 32, maxInt - (maxInt % 4)), false);
+}
+
 void X11GrabberRecoveryTest::testScreenDimensionAndIndexValidation()
 {
 	QCOMPARE(X11Recovery::isValidScreenDimensions(1920, 1080), true);
@@ -242,74 +303,74 @@ void X11GrabberRecoveryTest::testRetryBackoffPolicy()
 		X11Recovery::kReallocateInitialBackoffMs,
 		X11Recovery::kReallocateMaxBackoffMs);
 
-	QCOMPARE(reallocBackoff.currentDelayMs(), 0ULL);
-	QCOMPARE(reallocBackoff.canAttempt(0ULL), true);
+	QCOMPARE(reallocBackoff.currentDelayMs(), std::uint64_t{ 0 });
+	QCOMPARE(reallocBackoff.canAttempt(std::uint64_t{ 0 }), true);
 
 	// Failure at timestamp 0 must still engage backoff (no zero-sentinel bug)
-	reallocBackoff.recordFailure(0ULL);
-	QCOMPARE(reallocBackoff.currentDelayMs(), 500ULL);
-	QCOMPARE(reallocBackoff.canAttempt(0ULL), false);
-	QCOMPARE(reallocBackoff.canAttempt(499ULL), false);
-	QCOMPARE(reallocBackoff.canAttempt(500ULL), true);
+	reallocBackoff.recordFailure(std::uint64_t{ 0 });
+	QCOMPARE(reallocBackoff.currentDelayMs(), std::uint64_t{ 500 });
+	QCOMPARE(reallocBackoff.canAttempt(std::uint64_t{ 0 }), false);
+	QCOMPARE(reallocBackoff.canAttempt(std::uint64_t{ 499 }), false);
+	QCOMPARE(reallocBackoff.canAttempt(std::uint64_t{ 500 }), true);
 
 	// 2nd failure -> 1000ms
-	reallocBackoff.recordFailure(500ULL);
-	QCOMPARE(reallocBackoff.currentDelayMs(), 1000ULL);
-	QCOMPARE(reallocBackoff.canAttempt(1499ULL), false);
-	QCOMPARE(reallocBackoff.canAttempt(1500ULL), true);
+	reallocBackoff.recordFailure(std::uint64_t{ 500 });
+	QCOMPARE(reallocBackoff.currentDelayMs(), std::uint64_t{ 1000 });
+	QCOMPARE(reallocBackoff.canAttempt(std::uint64_t{ 1499 }), false);
+	QCOMPARE(reallocBackoff.canAttempt(std::uint64_t{ 1500 }), true);
 
 	// 3rd failure -> 2000ms
-	reallocBackoff.recordFailure(1500ULL);
-	QCOMPARE(reallocBackoff.currentDelayMs(), 2000ULL);
-	QCOMPARE(reallocBackoff.canAttempt(3499ULL), false);
-	QCOMPARE(reallocBackoff.canAttempt(3500ULL), true);
+	reallocBackoff.recordFailure(std::uint64_t{ 1500 });
+	QCOMPARE(reallocBackoff.currentDelayMs(), std::uint64_t{ 2000 });
+	QCOMPARE(reallocBackoff.canAttempt(std::uint64_t{ 3499 }), false);
+	QCOMPARE(reallocBackoff.canAttempt(std::uint64_t{ 3500 }), true);
 
 	// 4th failure -> 4000ms
-	reallocBackoff.recordFailure(3500ULL);
-	QCOMPARE(reallocBackoff.currentDelayMs(), 4000ULL);
+	reallocBackoff.recordFailure(std::uint64_t{ 3500 });
+	QCOMPARE(reallocBackoff.currentDelayMs(), std::uint64_t{ 4000 });
 
 	// 5th+ failure -> capped at 5000ms
-	reallocBackoff.recordFailure(7500ULL);
-	QCOMPARE(reallocBackoff.currentDelayMs(), 5000ULL);
-	QCOMPARE(reallocBackoff.canAttempt(12499ULL), false);
-	QCOMPARE(reallocBackoff.canAttempt(12500ULL), true);
+	reallocBackoff.recordFailure(std::uint64_t{ 7500 });
+	QCOMPARE(reallocBackoff.currentDelayMs(), std::uint64_t{ 5000 });
+	QCOMPARE(reallocBackoff.canAttempt(std::uint64_t{ 12499 }), false);
+	QCOMPARE(reallocBackoff.canAttempt(std::uint64_t{ 12500 }), true);
 
 	// Clock moving backwards must not underflow
-	QCOMPARE(reallocBackoff.canAttempt(100ULL), false);
+	QCOMPARE(reallocBackoff.canAttempt(std::uint64_t{ 100 }), false);
 
 	// Reset restores immediate retry
 	reallocBackoff.reset();
-	QCOMPARE(reallocBackoff.failureCount, 0u);
-	QCOMPARE(reallocBackoff.currentDelayMs(), 0ULL);
-	QCOMPARE(reallocBackoff.canAttempt(0ULL), true);
+	QCOMPARE(reallocBackoff.failureCount, std::uint32_t{ 0 });
+	QCOMPARE(reallocBackoff.currentDelayMs(), std::uint64_t{ 0 });
+	QCOMPARE(reallocBackoff.canAttempt(std::uint64_t{ 0 }), true);
 
 	// Display open backoff: 1000 -> 2000 -> 4000 -> 5000 (capped)
 	X11Recovery::RetryBackoff displayBackoff(
 		X11Recovery::kDisplayOpenInitialBackoffMs,
 		X11Recovery::kDisplayOpenMaxBackoffMs);
-	displayBackoff.recordFailure(100ULL);
-	QCOMPARE(displayBackoff.currentDelayMs(), 1000ULL);
-	displayBackoff.recordFailure(1100ULL);
-	QCOMPARE(displayBackoff.currentDelayMs(), 2000ULL);
-	displayBackoff.recordFailure(3100ULL);
-	QCOMPARE(displayBackoff.currentDelayMs(), 4000ULL);
-	displayBackoff.recordFailure(7100ULL);
-	QCOMPARE(displayBackoff.currentDelayMs(), 5000ULL);
+	displayBackoff.recordFailure(std::uint64_t{ 100 });
+	QCOMPARE(displayBackoff.currentDelayMs(), std::uint64_t{ 1000 });
+	displayBackoff.recordFailure(std::uint64_t{ 1100 });
+	QCOMPARE(displayBackoff.currentDelayMs(), std::uint64_t{ 2000 });
+	displayBackoff.recordFailure(std::uint64_t{ 3100 });
+	QCOMPARE(displayBackoff.currentDelayMs(), std::uint64_t{ 4000 });
+	displayBackoff.recordFailure(std::uint64_t{ 7100 });
+	QCOMPARE(displayBackoff.currentDelayMs(), std::uint64_t{ 5000 });
 
 	// Saturation & degenerate parameter guards
-	X11Recovery::RetryBackoff saturated(500ULL, 5000ULL);
+	X11Recovery::RetryBackoff saturated(std::uint64_t{ 500 }, std::uint64_t{ 5000 });
 	saturated.failureCount = (std::numeric_limits<std::uint32_t>::max)();
-	saturated.recordFailure(1000ULL);
+	saturated.recordFailure(std::uint64_t{ 1000 });
 	QCOMPARE(saturated.failureCount, (std::numeric_limits<std::uint32_t>::max)());
-	QCOMPARE(saturated.currentDelayMs(), 5000ULL);
+	QCOMPARE(saturated.currentDelayMs(), std::uint64_t{ 5000 });
 
-	X11Recovery::RetryBackoff zeroInitial(0ULL, 5000ULL);
+	X11Recovery::RetryBackoff zeroInitial(std::uint64_t{ 0 }, std::uint64_t{ 5000 });
 	zeroInitial.failureCount = (std::numeric_limits<std::uint32_t>::max)();
-	QCOMPARE(zeroInitial.currentDelayMs(), 0ULL);
+	QCOMPARE(zeroInitial.currentDelayMs(), std::uint64_t{ 0 });
 
-	X11Recovery::RetryBackoff clampedInitial(10000ULL, 5000ULL);
-	clampedInitial.recordFailure(10ULL);
-	QCOMPARE(clampedInitial.currentDelayMs(), 5000ULL);
+	X11Recovery::RetryBackoff clampedInitial(std::uint64_t{ 10000 }, std::uint64_t{ 5000 });
+	clampedInitial.recordFailure(std::uint64_t{ 10 });
+	QCOMPARE(clampedInitial.currentDelayMs(), std::uint64_t{ 5000 });
 }
 
 void X11GrabberRecoveryTest::testGrabFailureBackoffAndEmptyReallocPolicy()
@@ -321,14 +382,14 @@ void X11GrabberRecoveryTest::testGrabFailureBackoffAndEmptyReallocPolicy()
 	QCOMPARE(X11Recovery::shouldApplyGrabFailureBackoff(2), true);
 	QCOMPARE(X11Recovery::shouldApplyGrabFailureBackoff(10), true);
 
-	X11Recovery::RetryBackoff backoff(500ULL, 5000ULL);
-	QCOMPARE(X11Recovery::shouldAttemptReallocateWhenEmpty(false, backoff, 1000ULL), false);
-	QCOMPARE(X11Recovery::shouldAttemptReallocateWhenEmpty(true, backoff, 1000ULL), true);
+	X11Recovery::RetryBackoff backoff(std::uint64_t{ 500 }, std::uint64_t{ 5000 });
+	QCOMPARE(X11Recovery::shouldAttemptReallocateWhenEmpty(false, backoff, std::uint64_t{ 1000 }), false);
+	QCOMPARE(X11Recovery::shouldAttemptReallocateWhenEmpty(true, backoff, std::uint64_t{ 1000 }), true);
 
-	backoff.recordFailure(1000ULL);
-	QCOMPARE(X11Recovery::shouldAttemptReallocateWhenEmpty(true, backoff, 1200ULL), false);
-	QCOMPARE(X11Recovery::shouldAttemptReallocateWhenEmpty(true, backoff, 1500ULL), true);
-	QCOMPARE(X11Recovery::shouldAttemptReallocateWhenEmpty(false, backoff, 1500ULL), false);
+	backoff.recordFailure(std::uint64_t{ 1000 });
+	QCOMPARE(X11Recovery::shouldAttemptReallocateWhenEmpty(true, backoff, std::uint64_t{ 1200 }), false);
+	QCOMPARE(X11Recovery::shouldAttemptReallocateWhenEmpty(true, backoff, std::uint64_t{ 1500 }), true);
+	QCOMPARE(X11Recovery::shouldAttemptReallocateWhenEmpty(false, backoff, std::uint64_t{ 1500 }), false);
 }
 
 void X11GrabberRecoveryTest::testScopedErrorHandlerGuard()
@@ -338,7 +399,7 @@ void X11GrabberRecoveryTest::testScopedErrorHandlerGuard()
 	FakeDisplay dpyB{ 2 };
 	FakeDisplay dpyOther{ 3 };
 
-	QVERIFY(FakeErrorHandlerEnv::currentHandler == &FakeErrorHandlerEnv::defaultFallbackHandler);
+	QVERIFY(FakeErrorHandlerEnv::currentHandler.load() == &FakeErrorHandlerEnv::defaultFallbackHandler);
 
 	// Single scope captures error for matching display and restores previous handler on exit
 	{
@@ -350,20 +411,20 @@ void X11GrabberRecoveryTest::testScopedErrorHandlerGuard()
 		QCOMPARE(guard.errorCode(), static_cast<unsigned char>(8));
 		QCOMPARE(guard.requestCode(), static_cast<unsigned char>(130));
 		QCOMPARE(guard.minorCode(), static_cast<unsigned char>(4));
-		QCOMPARE(FakeErrorHandlerEnv::fallbackCalls, 0);
+		QCOMPARE(FakeErrorHandlerEnv::fallbackCalls.load(), 0);
 
 		// First error is preserved if a second error arrives in the same scope
 		FakeErrorHandlerEnv::dispatchError(&dpyA, /*BadDrawable*/ 9, 130, 5);
 		QCOMPARE(guard.errorCode(), static_cast<unsigned char>(8));
-		QCOMPARE(FakeErrorHandlerEnv::fallbackCalls, 0);
+		QCOMPARE(FakeErrorHandlerEnv::fallbackCalls.load(), 0);
 
 		// Errors on an unrelated display are forwarded to the previous handler
 		FakeErrorHandlerEnv::dispatchError(&dpyOther, /*BadWindow*/ 3, 10, 0);
-		QCOMPARE(FakeErrorHandlerEnv::fallbackCalls, 1);
-		QCOMPARE(FakeErrorHandlerEnv::lastFallbackDisplay, &dpyOther);
-		QCOMPARE(FakeErrorHandlerEnv::lastFallbackErrorCode, static_cast<unsigned char>(3));
+		QCOMPARE(FakeErrorHandlerEnv::fallbackCalls.load(), 1);
+		QCOMPARE(FakeErrorHandlerEnv::lastFallbackDisplay.load(), &dpyOther);
+		QCOMPARE(FakeErrorHandlerEnv::lastFallbackErrorCode.load(), static_cast<unsigned char>(3));
 	}
-	QVERIFY(FakeErrorHandlerEnv::currentHandler == &FakeErrorHandlerEnv::defaultFallbackHandler);
+	QVERIFY(FakeErrorHandlerEnv::currentHandler.load() == &FakeErrorHandlerEnv::defaultFallbackHandler);
 
 	// Nested scopes for distinct displays route cleanly without infinite recursion
 	FakeErrorHandlerEnv::reset();
@@ -376,24 +437,126 @@ void X11GrabberRecoveryTest::testScopedErrorHandlerGuard()
 			QCOMPARE(inner.hadError(), true);
 			QCOMPARE(inner.errorCode(), static_cast<unsigned char>(10));
 			QCOMPARE(outer.hadError(), false);
-			QCOMPARE(FakeErrorHandlerEnv::fallbackCalls, 0);
+			QCOMPARE(FakeErrorHandlerEnv::fallbackCalls.load(), 0);
 
 			// Error for outer's display while inner is active routes to outer, not infinite recursion
 			FakeErrorHandlerEnv::dispatchError(&dpyA, /*BadMatch*/ 8, 130, 4);
 			QCOMPARE(outer.hadError(), true);
 			QCOMPARE(outer.errorCode(), static_cast<unsigned char>(8));
-			QCOMPARE(FakeErrorHandlerEnv::fallbackCalls, 0);
+			QCOMPARE(FakeErrorHandlerEnv::fallbackCalls.load(), 0);
 
 			// Error for completely unrelated display still reaches original fallback handler
 			FakeErrorHandlerEnv::dispatchError(&dpyOther, /*BadAlloc*/ 11, 53, 0);
-			QCOMPARE(FakeErrorHandlerEnv::fallbackCalls, 1);
-			QCOMPARE(FakeErrorHandlerEnv::lastFallbackDisplay, &dpyOther);
-			QCOMPARE(FakeErrorHandlerEnv::lastFallbackErrorCode, static_cast<unsigned char>(11));
+			QCOMPARE(FakeErrorHandlerEnv::fallbackCalls.load(), 1);
+			QCOMPARE(FakeErrorHandlerEnv::lastFallbackDisplay.load(), &dpyOther);
+			QCOMPARE(FakeErrorHandlerEnv::lastFallbackErrorCode.load(), static_cast<unsigned char>(11));
 		}
 		QCOMPARE(outer.hadError(), true);
 		QCOMPARE(outer.errorCode(), static_cast<unsigned char>(8));
 	}
-	QVERIFY(FakeErrorHandlerEnv::currentHandler == &FakeErrorHandlerEnv::defaultFallbackHandler);
+	QVERIFY(FakeErrorHandlerEnv::currentHandler.load() == &FakeErrorHandlerEnv::defaultFallbackHandler);
+}
+
+void X11GrabberRecoveryTest::testScopedErrorHandlerInterveningAndConcurrent()
+{
+	FakeDisplay dpyA{ 1 };
+	FakeDisplay dpyB{ 2 };
+	FakeDisplay dpyOther{ 3 };
+
+	// 1. Intervening custom handler between outer and inner guards must be respected
+	//    on unmatched displays, invoked WITHOUT holding the guard mutex (reentrant guard
+	//    inside callback must not deadlock), and restored when inner exits.
+	FakeErrorHandlerEnv::reset();
+	FakeErrorHandlerEnv::customHandlerInstallNestedGuard.store(true);
+	{
+		FakeScopedErrorHandler outer(&dpyA);
+		FakeXErrorHandler beforeCustom = FakeErrorHandlerEnv::setHandler(&FakeErrorHandlerEnv::interveningCustomHandler);
+		{
+			FakeScopedErrorHandler inner(&dpyB);
+
+			// Unmatched display error must go to the intervening custom handler, NOT defaultFallbackHandler
+			FakeErrorHandlerEnv::dispatchError(&dpyOther, /*BadValue*/ 2, 130, 1);
+			QCOMPARE(FakeErrorHandlerEnv::customHandlerCalls.load(), 1);
+			QCOMPARE(FakeErrorHandlerEnv::lastCustomDisplay.load(), &dpyOther);
+			QCOMPARE(FakeErrorHandlerEnv::lastCustomErrorCode.load(), static_cast<unsigned char>(2));
+			QCOMPARE(FakeErrorHandlerEnv::fallbackCalls.load(), 0);
+
+			// Matching outer display still routes to outer
+			FakeErrorHandlerEnv::dispatchError(&dpyA, /*BadMatch*/ 8, 130, 4);
+			QCOMPARE(outer.hadError(), true);
+			QCOMPARE(outer.errorCode(), static_cast<unsigned char>(8));
+			QCOMPARE(FakeErrorHandlerEnv::customHandlerCalls.load(), 1);
+		}
+		// Inner exit must restore the intervening custom handler
+		QVERIFY(FakeErrorHandlerEnv::currentHandler.load() == &FakeErrorHandlerEnv::interveningCustomHandler);
+		// External code uninstalls its custom handler before outer exits
+		FakeErrorHandlerEnv::setHandler(beforeCustom);
+	}
+	QVERIFY(FakeErrorHandlerEnv::currentHandler.load() == &FakeErrorHandlerEnv::defaultFallbackHandler);
+
+	// 2. Out-of-order destruction (G1 destroyed while G2 is still active) must keep
+	//    the guard handler installed for G2 and restore defaultFallbackHandler only
+	//    once G2 also exits.
+	FakeErrorHandlerEnv::reset();
+	{
+		auto g1 = std::make_unique<FakeScopedErrorHandler>(&dpyA);
+		auto g2 = std::make_unique<FakeScopedErrorHandler>(&dpyB);
+
+		g1.reset(); // Destroy G1 first!
+		QVERIFY(FakeErrorHandlerEnv::currentHandler.load() != &FakeErrorHandlerEnv::defaultFallbackHandler);
+
+		// G2 must still intercept errors for dpyB
+		FakeErrorHandlerEnv::dispatchError(&dpyB, /*BadMatch*/ 8, 130, 4);
+		QCOMPARE(g2->hadError(), true);
+		QCOMPARE(g2->errorCode(), static_cast<unsigned char>(8));
+		QCOMPARE(FakeErrorHandlerEnv::fallbackCalls.load(), 0);
+
+		// Unmatched display must still forward to defaultFallbackHandler
+		FakeErrorHandlerEnv::dispatchError(&dpyOther, /*BadWindow*/ 3, 10, 0);
+		QCOMPARE(FakeErrorHandlerEnv::fallbackCalls.load(), 1);
+
+		g2.reset();
+	}
+	QVERIFY(FakeErrorHandlerEnv::currentHandler.load() == &FakeErrorHandlerEnv::defaultFallbackHandler);
+
+	// 3. Concurrent guards on two threads must not block each other while active
+	//    (proving the mutex is not held across guard lifetimes) and must cleanly
+	//    restore defaultFallbackHandler after both threads finish.
+	FakeErrorHandlerEnv::reset();
+	std::atomic<bool> thread1Active{ false };
+	std::atomic<bool> thread2Active{ false };
+	std::atomic<bool> thread1Ok{ false };
+	std::atomic<bool> thread2Ok{ false };
+
+	std::thread t1([&]() {
+		FakeDisplay t1Display{ 101 };
+		FakeScopedErrorHandler guard(&t1Display);
+		thread1Active.store(true);
+		while (!thread2Active.load()) {
+			std::this_thread::yield();
+		}
+		FakeErrorHandlerEnv::dispatchError(&t1Display, /*BadMatch*/ 8, 130, 4);
+		thread1Ok.store(guard.hadError() && guard.errorCode() == static_cast<unsigned char>(8));
+	});
+
+	std::thread t2([&]() {
+		FakeDisplay t2Display{ 102 };
+		while (!thread1Active.load()) {
+			std::this_thread::yield();
+		}
+		// If t1 held a mutex across guard lifetime, constructing guard here would deadlock!
+		FakeScopedErrorHandler guard(&t2Display);
+		thread2Active.store(true);
+		FakeErrorHandlerEnv::dispatchError(&t2Display, /*BadAccess*/ 10, 130, 1);
+		thread2Ok.store(guard.hadError() && guard.errorCode() == static_cast<unsigned char>(10));
+	});
+
+	t1.join();
+	t2.join();
+
+	QCOMPARE(thread1Ok.load(), true);
+	QCOMPARE(thread2Ok.load(), true);
+	QVERIFY(FakeErrorHandlerEnv::currentHandler.load() == &FakeErrorHandlerEnv::defaultFallbackHandler);
 }
 
 #ifdef X11_GRAB_SUPPORT
@@ -421,6 +584,7 @@ void X11GrabberRecoveryTest::testRealX11GrabberWithoutDisplay()
 		GrabberContext context;
 		context.grabWidgets = &widgets;
 		context.grabResult = &grabResult;
+		QList<GrabResult> emittedResults;
 
 		TestableX11Grabber grabber(nullptr, &context);
 		QCOMPARE(QString::fromLatin1(grabber.name()), QStringLiteral("X11Grabber"));
@@ -434,21 +598,21 @@ void X11GrabberRecoveryTest::testRealX11GrabberWithoutDisplay()
 		fakeScreen.handle = reinterpret_cast<void *>(static_cast<std::intptr_t>(0));
 		fakeScreen.rect = QRect(0, 0, 1920, 1080);
 
-		// Null display must safely suppress reallocation and reject direct reallocate/grabScreens
+		// Empty screen list and null display must safely suppress reallocation and reject direct calls
+		QCOMPARE(grabber.isReallocationNeeded({}), false);
 		QCOMPARE(grabber.isReallocationNeeded({ fakeScreen }), false);
 		QCOMPARE(grabber.reallocate({}), false);
 		QCOMPARE(grabber.reallocate({ fakeScreen }), false);
 		QCOMPARE(grabber.grabScreens(), GrabResultError);
 
 		// Repeated grab() ticks during backoff emit GrabResultError safely without crashing
-		QList<GrabResult> emittedResults;
 		QObject::connect(&grabber, &GrabberBase::frameGrabAttempted, &grabber, [&emittedResults](GrabResult result) {
 			emittedResults.append(result);
 		});
 		grabber.grab();
 		grabber.grab();
 		grabber.grab();
-		QCOMPARE(emittedResults.size(), 3);
+		QCOMPARE(emittedResults.size(), qsizetype{ 3 });
 		for (GrabResult result : emittedResults) {
 			QCOMPARE(result, GrabResultError);
 		}
@@ -458,7 +622,7 @@ void X11GrabberRecoveryTest::testRealX11GrabberWithoutDisplay()
 		grabber.startGrabbing();
 		QCOMPARE(grabber.isGrabbingStarted(), true);
 		grabber.grab();
-		QCOMPARE(emittedResults.size(), 4);
+		QCOMPARE(emittedResults.size(), qsizetype{ 4 });
 		QCOMPARE(emittedResults.last(), GrabResultError);
 		grabber.stopGrabbing();
 		QCOMPARE(grabber.isGrabbingStarted(), false);

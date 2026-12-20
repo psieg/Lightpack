@@ -83,6 +83,7 @@ X11Grabber::X11Grabber(QObject *parent, GrabberContext *context)
     , _consecutiveGrabFailures(0)
     , _loggedDisplayOpenError(false)
     , _loggedShmUnsupported(false)
+    , _loggedScreenQueryError(false)
 {
     _clock.start();
 }
@@ -99,7 +100,14 @@ void X11Grabber::startGrabbing()
     _consecutiveGrabFailures = 0;
     _loggedDisplayOpenError = false;
     _loggedShmUnsupported = false;
+    _loggedScreenQueryError = false;
     GrabberBase::startGrabbing();
+}
+
+void X11Grabber::stopGrabbing()
+{
+    GrabberBase::stopGrabbing();
+    freeScreens();
 }
 
 std::uint64_t X11Grabber::currentTimeMs() const
@@ -173,6 +181,7 @@ QList<ScreenInfo> * X11Grabber::screensWithWidgets(QList<ScreenInfo> *result, co
         return result;
 
     const int screenCount = ScreenCount(_display);
+    bool hadScreenQueryError = false;
     for (int i = 0; i < screenCount; ++i) {
         XWindowAttributes xwa;
         std::memset(&xwa, 0, sizeof(xwa));
@@ -186,13 +195,21 @@ QList<ScreenInfo> * X11Grabber::screensWithWidgets(QList<ScreenInfo> *result, co
             errorCode = errorGuard.errorCode();
         }
         if (attrStatus == 0 || hadXError) {
-            qWarning() << Q_FUNC_INFO << "XGetWindowAttributes failed for screen" << i
-                       << "(status:" << attrStatus << "xError:" << static_cast<int>(errorCode) << ")";
+            hadScreenQueryError = true;
+            if (!_loggedScreenQueryError) {
+                qWarning() << Q_FUNC_INFO << "XGetWindowAttributes failed for screen" << i
+                           << "(status:" << attrStatus << "xError:" << static_cast<int>(errorCode) << ")";
+                _loggedScreenQueryError = true;
+            }
             continue;
         }
         if (!X11Recovery::isValidScreenDimensions(xwa.width, xwa.height)) {
-            qWarning() << Q_FUNC_INFO << "Invalid root window dimensions for screen" << i
-                       << xwa.width << "x" << xwa.height;
+            hadScreenQueryError = true;
+            if (!_loggedScreenQueryError) {
+                qWarning() << Q_FUNC_INFO << "Invalid root window dimensions for screen" << i
+                           << xwa.width << "x" << xwa.height;
+                _loggedScreenQueryError = true;
+            }
             continue;
         }
 
@@ -208,11 +225,18 @@ QList<ScreenInfo> * X11Grabber::screensWithWidgets(QList<ScreenInfo> *result, co
         }
     }
 
+    if (!hadScreenQueryError) {
+        _loggedScreenQueryError = false;
+    }
+
     return result;
 }
 
 bool X11Grabber::isReallocationNeeded(const QList<ScreenInfo> &grabScreens) const
 {
+    if (grabScreens.isEmpty())
+        return false;
+
     if (_screensWithWidgets.isEmpty()) {
         return X11Recovery::shouldAttemptReallocateWhenEmpty(_display != nullptr, _reallocBackoff, currentTimeMs());
     }
@@ -359,25 +383,42 @@ bool X11Grabber::reallocate(const QList<ScreenInfo> &screens)
                                    ZPixmap, nullptr, &d->shminfo,
                                    static_cast<unsigned int>(width),
                                    static_cast<unsigned int>(height));
+        if (!d->image) {
+            qCritical() << Q_FUNC_INFO << "XShmCreateImage returned null";
+            return failReallocate(d.release());
+        }
+        if (!X11Recovery::isValidArgbImageLayout(
+                d->image->width,
+                d->image->height,
+                d->image->bits_per_pixel,
+                d->image->bytes_per_line)) {
+            qCritical() << Q_FUNC_INFO << "Unsupported XShm image layout for BufferFormatArgb:"
+                        << d->image->width << "x" << d->image->height
+                        << "bpp=" << d->image->bits_per_pixel
+                        << "bytes_per_line=" << d->image->bytes_per_line;
+            return failReallocate(d.release());
+        }
+
         std::size_t imageSize = 0;
-        if (!d->image
-            || !X11Recovery::isValidScreenDimensions(d->image->width, d->image->height)
-            || !X11Recovery::computeShmImageSize(d->image->bytes_per_line, d->image->height, imageSize)) {
-            qCritical() << Q_FUNC_INFO << "XShmCreateImage returned invalid image";
+        if (!X11Recovery::computeShmImageSize(d->image->bytes_per_line, d->image->height, imageSize)) {
+            qCritical() << Q_FUNC_INFO << "XShm image size overflow:"
+                        << d->image->bytes_per_line << "x" << d->image->height;
             return failReallocate(d.release());
         }
 
         d->shminfo.shmid = shmget(IPC_PRIVATE, imageSize, IPC_CREAT | 0600);
         if (!X11Recovery::isValidShmId(d->shminfo.shmid)) {
+            const int err = errno;
             qCritical() << Q_FUNC_INFO << "error occurred while trying to get shared memory ("
-                        << imageSize << "bytes):" << std::strerror(errno);
+                        << imageSize << "bytes):" << std::strerror(err);
             return failReallocate(d.release());
         }
         d->shmIdValid = true;
 
         void *mem = shmat(d->shminfo.shmid, nullptr, 0);
         if (!X11Recovery::isValidShmAddr(mem)) {
-            qCritical() << Q_FUNC_INFO << "shmat failed:" << std::strerror(errno);
+            const int err = errno;
+            qCritical() << Q_FUNC_INFO << "shmat failed:" << std::strerror(err);
             return failReallocate(d.release());
         }
         d->shminfo.shmaddr = static_cast<char *>(mem);
@@ -402,7 +443,8 @@ bool X11Grabber::reallocate(const QList<ScreenInfo> &screens)
         // Called after XSync so the X server has already completed (or rejected) its attach.
         if (d->shmIdValid) {
             if (shmctl(d->shminfo.shmid, IPC_RMID, nullptr) == -1) {
-                qWarning() << Q_FUNC_INFO << "shmctl(IPC_RMID) failed:" << std::strerror(errno);
+                const int err = errno;
+                qWarning() << Q_FUNC_INFO << "shmctl(IPC_RMID) failed:" << std::strerror(err);
             }
             d->shmIdValid = false;
         }
