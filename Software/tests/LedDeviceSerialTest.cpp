@@ -337,7 +337,7 @@ void LedDeviceSerialTest::testSerialErrorClosesPortAndDeduplicates()
 void LedDeviceSerialTest::testWriteStallWatchdogWithContinuousFrames()
 {
 	TestableAdalightDevice dev(QStringLiteral("COM50"), 115200);
-	dev.setStallTimeoutMs(80);
+	dev.setStallTimeoutMs(250);
 	dev.open();
 
 	QSignalSpy ioSpy(&dev, &AbstractLedDevice::ioDeviceSuccess);
@@ -366,7 +366,7 @@ void LedDeviceSerialTest::testWriteStallWatchdogWithContinuousFrames()
 	});
 	frameTimer.start();
 
-	QTRY_COMPARE_WITH_TIMEOUT(ioSpy.count(), 1, 1000);
+	QTRY_COMPARE_WITH_TIMEOUT(ioSpy.count(), 1, 2000);
 	frameTimer.stop();
 
 	QCOMPARE(ioSpy.at(0).at(0).toBool(), false);
@@ -395,7 +395,7 @@ void LedDeviceSerialTest::testWriteStallWatchdogWithoutFurtherFrames()
 	dev.setColors(colors44);
 	QCOMPARE(stats->pendingBytes.load(), qint64(138));
 
-	QTRY_COMPARE_WITH_TIMEOUT(ioSpy.count(), 1, 1000);
+	QTRY_COMPARE_WITH_TIMEOUT(ioSpy.count(), 1, 2000);
 	QCOMPARE(ioSpy.at(0).at(0).toBool(), false);
 	QCOMPARE(dev.clearOutputCount.load(), 1);
 	QCOMPARE(stats->closeCount.load(), 1);
@@ -406,7 +406,7 @@ void LedDeviceSerialTest::testWriteStallWatchdogWithoutFurtherFrames()
 void LedDeviceSerialTest::testBytesWrittenProgressPreventsSpuriousWatchdog()
 {
 	TestableAdalightDevice dev(QStringLiteral("COM50"), 115200);
-	dev.setStallTimeoutMs(120);
+	dev.setStallTimeoutMs(400);
 	dev.open();
 
 	QSignalSpy ioSpy(&dev, &AbstractLedDevice::ioDeviceSuccess);
@@ -421,17 +421,17 @@ void LedDeviceSerialTest::testBytesWrittenProgressPreventsSpuriousWatchdog()
 	QCOMPARE(stats->packetCount(), 1);
 	QCOMPARE(stats->pendingBytes.load(), qint64(138));
 
-	// Skip frame 2 while frame 1 is still pending, then partially drain at 60 ms.
-	QTest::qWait(40);
+	// Skip frame 2 while frame 1 is still pending, then partially drain at 200 ms.
+	QTest::qWait(100);
 	dev.setColors(frame2);
 	QCOMPARE(stats->packetCount(), 1);
 
-	QTest::qWait(20);
+	QTest::qWait(100);
 	port->simulateDrain(60);
 	QCOMPARE(stats->pendingBytes.load(), qint64(78));
 
-	// Past the original 120 ms deadline (total ~120 ms): partial drain kept watchdog reset.
-	QTest::qWait(60);
+	// Past the original 400 ms deadline (total ~420 ms): partial drain kept watchdog reset.
+	QTest::qWait(220);
 	QCOMPARE(ioSpy.count(), 0);
 	QVERIFY(dev.currentPort() == port);
 
@@ -439,11 +439,11 @@ void LedDeviceSerialTest::testBytesWrittenProgressPreventsSpuriousWatchdog()
 	port->simulateDrain(78);
 	QCOMPARE(stats->pendingBytes.load(), qint64(0));
 
-	QTRY_COMPARE_WITH_TIMEOUT(stats->packetCount(), 2, 1000);
+	QTRY_COMPARE_WITH_TIMEOUT(stats->packetCount(), 2, 2000);
 	port->simulateDrain(138);
 	QCOMPARE(stats->pendingBytes.load(), qint64(0));
 
-	QTest::qWait(160);
+	QTest::qWait(450);
 	QCOMPARE(ioSpy.count(), 0);
 	QVERIFY(dev.currentPort() == port);
 	QCOMPARE(stats->closeCount.load(), 0);
@@ -469,7 +469,7 @@ void LedDeviceSerialTest::testArdulightFramingAndStallWatchdog()
 	for (int i = 1; i < pkt.size(); ++i)
 		QCOMPARE(static_cast<unsigned char>(pkt.at(i)), static_cast<unsigned char>(254));
 
-	QTRY_COMPARE_WITH_TIMEOUT(ioSpy.count(), 1, 1000);
+	QTRY_COMPARE_WITH_TIMEOUT(ioSpy.count(), 1, 2000);
 	QCOMPARE(ioSpy.at(0).at(0).toBool(), false);
 	QCOMPARE(dev.clearOutputCount.load(), 1);
 	QCOMPARE(stats->closeCount.load(), 1);
@@ -480,19 +480,19 @@ void LedDeviceSerialTest::testArdulightFramingAndStallWatchdog()
 void LedDeviceSerialTest::testEndToEndManagerRecoveryAfterSerialStall()
 {
 	auto *dev = new TestableAdalightDevice(QStringLiteral("COM50"), 115200);
-	dev->setStallTimeoutMs(250);
+	dev->setStallTimeoutMs(500);
 	SerialTestLedDeviceManager mgr(dev);
 
 	QSignalSpy openSpy(&mgr, &LedDeviceManager::openDeviceSuccess);
 	QSignalSpy ioSpy(&mgr, &LedDeviceManager::ioDeviceSuccess);
 
 	mgr.init();
-	QTRY_COMPARE_WITH_TIMEOUT(openSpy.count(), 1, 1000);
+	QTRY_COMPARE_WITH_TIMEOUT(openSpy.count(), 1, 2000);
 	QCOMPARE(openSpy.at(0).at(0).toBool(), true);
 	QCOMPARE(dev->portCount(), 1);
 
 	// Wait for post-open UpdateDeviceSettings replay ack.
-	QTRY_COMPARE_WITH_TIMEOUT(ioSpy.count(), 1, 1000);
+	QTRY_COMPARE_WITH_TIMEOUT(ioSpy.count(), 1, 2000);
 	QCOMPARE(ioSpy.at(0).at(0).toBool(), true);
 	ioSpy.clear();
 
@@ -503,19 +503,18 @@ void LedDeviceSerialTest::testEndToEndManagerRecoveryAfterSerialStall()
 	const QList<QRgb> frame1(44, qRgb(10, 20, 30));
 	const QList<QRgb> frame2(44, qRgb(90, 120, 150));
 	mgr.setColors(frame1);
-	QTRY_COMPARE_WITH_TIMEOUT(stats1->packetCount(), 1, 1000);
-	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1, 1000);
+	QTRY_VERIFY_WITH_TIMEOUT(stats1->packetCount() == 1 && ioSpy.count() >= 1, 2000);
 	QCOMPARE(ioSpy.at(0).at(0).toBool(), true);
 
 	// Subsequent frame skips while port 1 stays stalled at 138 bytes.
 	mgr.setColors(frame2);
-	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 2, 1000);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 2, 2000);
 	QCOMPARE(ioSpy.at(1).at(0).toBool(), true);
 	QCOMPARE(stats1->packetCount(), 1);
 
 	// Stall watchdog fires -> manager handles failure and recreates onto fresh port 2.
-	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 3 && ioSpy.at(2).at(0).toBool() == false, 1500);
-	QTRY_VERIFY_WITH_TIMEOUT(openSpy.count() == 2 && dev->portCount() == 2, 2000);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 3 && ioSpy.at(2).at(0).toBool() == false, 2500);
+	QTRY_VERIFY_WITH_TIMEOUT(openSpy.count() == 2 && dev->portCount() == 2, 3000);
 	QCOMPARE(openSpy.at(1).at(0).toBool(), true);
 	QCOMPARE(stats1->closeCount.load(), 1);
 	QVERIFY(stats1->destroyed.load());
@@ -525,7 +524,7 @@ void LedDeviceSerialTest::testEndToEndManagerRecoveryAfterSerialStall()
 	QVERIFY(stats2 != stats1);
 
 	// Manager replays UpdateDeviceSettings and SetColors(frame2) onto the new port.
-	QTRY_VERIFY_WITH_TIMEOUT(stats2->packetCount() >= 1, 1000);
+	QTRY_VERIFY_WITH_TIMEOUT(stats2->packetCount() >= 1, 2000);
 	FakeSerialPort *port2 = dev->currentPort();
 	QVERIFY(port2 != nullptr);
 	QVERIFY(stats2->pendingBytes.load() > 0);
@@ -535,10 +534,10 @@ void LedDeviceSerialTest::testEndToEndManagerRecoveryAfterSerialStall()
 		port2->simulateDrain(port2->bytesToWrite());
 	}, Qt::QueuedConnection);
 
-	QTRY_COMPARE_WITH_TIMEOUT(stats2->pendingBytes.load(), qint64(0), 1000);
-	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.last().at(0).toBool() == true, 1000);
+	QTRY_COMPARE_WITH_TIMEOUT(stats2->pendingBytes.load(), qint64(0), 2000);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.last().at(0).toBool() == true, 2000);
 
-	QTest::qWait(300);
+	QTest::qWait(600);
 	QVERIFY(dev->currentPort() == port2);
 	QCOMPARE(stats2->closeCount.load(), 0);
 }

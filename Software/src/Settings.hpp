@@ -37,6 +37,8 @@
 #include "debug.h"
 #include "types.h"
 
+class QThread;
+
 namespace SettingsScope
 {
 
@@ -76,6 +78,7 @@ public:
 	static void renameCurrentProfile(const QString & configName);
 	static void removeCurrentProfile();
 	static bool isProfileLoaded();
+	static QThread *currentProfileThread();
 
 	static QString getCurrentProfileName();
 	/*!
@@ -288,7 +291,7 @@ private:
 public:
 	static void migrateProfileCoordinates(QSettings *profile);
 	static void setNewOption(const QString & name, const QVariant & value,
-							bool isForceSetOption = false, QSettings * settings = m_currentProfile);
+							bool isForceSetOption = false, QSettings * settings = nullptr);
 	static void setNewOptionMain(const QString & name, const QVariant & value,
 								bool isForceSetOption = false);
 	// forwarding to m_mainConfig object

@@ -125,6 +125,7 @@ private Q_SLOTS:
 	void testDisabledLedsSkippedInDithering();
 	void testLedEnabledSettingsAndManagerUpdate();
 	void testSerialDevicesOpenDtrBehavior();
+	void testConcurrentSettingsReadWriteAndSync();
 
 private:
 	SupportedDevices::DeviceType m_prevConnectedDevice{ SupportedDevices::DefaultDeviceType };

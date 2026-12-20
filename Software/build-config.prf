@@ -63,3 +63,24 @@ unix {
         macx:QMAKE_LFLAGS += $$shell_quote("-Wl,-oso_prefix,$${REPO_ROOT}/")
     }
 }
+
+#------------------------------------------------------------------------------
+# Opt-in sanitizer builds (e.g. qmake6 -r CONFIG+=sanitizers)
+#------------------------------------------------------------------------------
+CONFIG(sanitizers) {
+    DEFINES += QT_FORCE_ASSERTS
+    unix:!macx {
+        !CONFIG(clang): DEFINES += _GLIBCXX_ASSERTIONS
+        SAN_FLAGS = -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g
+        QMAKE_CFLAGS += $$SAN_FLAGS
+        QMAKE_CXXFLAGS += $$SAN_FLAGS
+        QMAKE_LFLAGS += -fsanitize=address,undefined
+    }
+    macx {
+        DEFINES += _LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE
+        SAN_FLAGS = -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g
+        QMAKE_CFLAGS += $$SAN_FLAGS
+        QMAKE_CXXFLAGS += $$SAN_FLAGS
+        QMAKE_LFLAGS += -fsanitize=address,undefined
+    }
+}
