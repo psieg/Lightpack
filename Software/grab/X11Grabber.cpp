@@ -115,9 +115,6 @@ void X11Grabber::onDisplayChange()
     _displayBackoff.reset();
     _reallocBackoff.reset();
     _consecutiveGrabFailures = 0;
-    _loggedDisplayOpenError = false;
-    _loggedShmUnsupported = false;
-    _loggedScreenQueryError = false;
 }
 
 std::uint64_t X11Grabber::currentTimeMs() const

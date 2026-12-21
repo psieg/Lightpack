@@ -190,9 +190,15 @@ public:
 		m_previousHandler = prev;
 		if (wasEmpty) {
 			if (prev != &ScopedErrorHandlerGuard::handleError) {
-				s_baseHandler = prev;
+				if (s_hasUnrestoredBaseHandler) {
+					m_restoresInterveningHandler = true;
+				} else {
+					s_baseHandler = prev;
+					m_restoresInterveningHandler = false;
+				}
+			} else {
+				m_restoresInterveningHandler = false;
 			}
-			m_restoresInterveningHandler = false;
 		} else {
 			m_restoresInterveningHandler = (prev != &ScopedErrorHandlerGuard::handleError);
 		}
@@ -221,23 +227,28 @@ public:
 		m_prev = nullptr;
 		m_next = nullptr;
 
-		auto restoreIfStillOurs = [](HandlerType handlerToRestore) {
+		auto restoreIfStillOurs = [](HandlerType handlerToRestore) -> bool {
 			const HandlerType replaced = Traits::setHandler(handlerToRestore);
 			if (replaced != &ScopedErrorHandlerGuard::handleError) {
 				// Preserve any handler installed externally while this guard was active.
 				Traits::setHandler(replaced);
+				return false;
 			}
+			return true;
 		};
 
 		if (m_restoresInterveningHandler) {
 			if (wasHead) {
 				restoreIfStillOurs(m_previousHandler);
+				if (s_head == nullptr) {
+					s_hasUnrestoredBaseHandler = true;
+				}
 			} else if (newerGuard != nullptr && !newerGuard->m_restoresInterveningHandler) {
 				newerGuard->m_previousHandler = m_previousHandler;
 				newerGuard->m_restoresInterveningHandler = true;
 			}
 		} else if (s_head == nullptr) {
-			restoreIfStillOurs(s_baseHandler);
+			s_hasUnrestoredBaseHandler = !restoreIfStillOurs(s_baseHandler);
 		}
 	}
 
@@ -348,6 +359,7 @@ private:
 
 	static inline ScopedErrorHandlerGuard *s_head = nullptr;
 	static inline HandlerType s_baseHandler = nullptr;
+	static inline bool s_hasUnrestoredBaseHandler = false;
 
 	DisplayType *m_display = nullptr;
 	ScopedErrorHandlerGuard *m_prev = nullptr;

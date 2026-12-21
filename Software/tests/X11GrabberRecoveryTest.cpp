@@ -673,14 +673,73 @@ void X11GrabberRecoveryTest::testScopedErrorHandlerInterveningAndConcurrent()
 	}
 	QVERIFY(FakeErrorHandlerEnv::currentHandler.load() == &FakeErrorHandlerEnv::defaultFallbackHandler);
 
+	// 8. Preserving an external handler on ~G1 must NOT allow a subsequent G2 to overwrite
+	//    s_baseHandler with H_ext: once H_ext uninstalls and restores extPrev (&handleError),
+	//    errors must reach defaultFallbackHandler (not unregistered H_ext) and G3/~G3 must
+	//    restore defaultFallbackHandler cleanly.
 	FakeErrorHandlerEnv::reset();
 	{
-		FakeScopedErrorHandler guard(&dpyA);
-		FakeErrorHandlerEnv::setHandler(&FakeErrorHandlerEnv::interveningCustomHandler);
+		FakeXErrorHandler extPrev = nullptr;
+		{
+			FakeScopedErrorHandler g1(&dpyA);
+			extPrev = FakeErrorHandlerEnv::setHandler(&FakeErrorHandlerEnv::interveningCustomHandler);
+		}
+		// H_ext must remain installed after ~G1().
+		QVERIFY(FakeErrorHandlerEnv::currentHandler.load() == &FakeErrorHandlerEnv::interveningCustomHandler);
+
+		// A subsequent guard G2 entering while H_ext is still active must preserve both H_ext and s_baseHandler.
+		{
+			FakeScopedErrorHandler g2(&dpyB);
+			FakeErrorHandlerEnv::dispatchError(&dpyB, /*BadMatch*/ 8, 130, 4);
+			QCOMPARE(g2.hadError(), true);
+			QCOMPARE(g2.errorCode(), static_cast<unsigned char>(8));
+		}
+		QVERIFY(FakeErrorHandlerEnv::currentHandler.load() == &FakeErrorHandlerEnv::interveningCustomHandler);
+
+		// External scope exits and restores extPrev (&handleError).
+		FakeErrorHandlerEnv::setHandler(extPrev);
+
+		// Subsequent errors must reach defaultFallbackHandler, NOT unregistered interveningCustomHandler.
+		FakeErrorHandlerEnv::dispatchError(&dpyOther, /*BadWindow*/ 3, 10, 0);
+		QCOMPARE(FakeErrorHandlerEnv::customHandlerCalls.load(), 0);
+		QCOMPARE(FakeErrorHandlerEnv::fallbackCalls.load(), 1);
+		QCOMPARE(FakeErrorHandlerEnv::lastFallbackErrorCode.load(), static_cast<unsigned char>(3));
+
+		// G3 / ~G3 must restore defaultFallbackHandler cleanly and heal steady state.
+		{
+			FakeScopedErrorHandler g3(&dpyC);
+			QCOMPARE(g3.hadError(), false);
+		}
+		QVERIFY(FakeErrorHandlerEnv::currentHandler.load() == &FakeErrorHandlerEnv::defaultFallbackHandler);
 	}
-	// External handler installed while guard was active must remain installed after ~guard().
-	QVERIFY(FakeErrorHandlerEnv::currentHandler.load() == &FakeErrorHandlerEnv::interveningCustomHandler);
+
+	// 9. Same overlapping external scope where H_ext chains to extPrev (&handleError):
+	//    while G2 is active, an unmatched error must chain H_ext -> handleError -> defaultFallbackHandler
+	//    (not get dropped), and teardown must heal cleanly back to defaultFallbackHandler.
 	FakeErrorHandlerEnv::reset();
+	{
+		FakeXErrorHandler extPrev = nullptr;
+		{
+			FakeScopedErrorHandler g1(&dpyA);
+			extPrev = FakeErrorHandlerEnv::setHandler(&FakeErrorHandlerEnv::chainingInterveningHandler);
+			FakeErrorHandlerEnv::chainingNextHandler.store(extPrev);
+		}
+		QVERIFY(FakeErrorHandlerEnv::currentHandler.load() == &FakeErrorHandlerEnv::chainingInterveningHandler);
+		{
+			FakeScopedErrorHandler g2(&dpyB);
+			FakeErrorHandlerEnv::dispatchError(&dpyOther, /*BadAccess*/ 10, 130, 1);
+			QCOMPARE(FakeErrorHandlerEnv::chainingHandlerCalls.load(), 1);
+			QCOMPARE(FakeErrorHandlerEnv::fallbackCalls.load(), 1);
+			QCOMPARE(FakeErrorHandlerEnv::lastFallbackErrorCode.load(), static_cast<unsigned char>(10));
+		}
+		QVERIFY(FakeErrorHandlerEnv::currentHandler.load() == &FakeErrorHandlerEnv::chainingInterveningHandler);
+		FakeErrorHandlerEnv::setHandler(extPrev);
+		{
+			FakeScopedErrorHandler g3(&dpyC);
+			QCOMPARE(g3.hadError(), false);
+		}
+		QVERIFY(FakeErrorHandlerEnv::currentHandler.load() == &FakeErrorHandlerEnv::defaultFallbackHandler);
+	}
 }
 
 #ifdef X11_GRAB_SUPPORT
