@@ -138,6 +138,18 @@ QList<ScreenInfo>* MacOSGrabberBase::screensWithWidgets(
 	return result;
 }
 
+bool MacOSGrabberBase::isReallocationNeeded(const QList<ScreenInfo> &grabScreens) const
+{
+	if (GrabberBase::isReallocationNeeded(grabScreens))
+		return true;
+
+	for (int i = 0; i < grabScreens.size(); ++i) {
+		if (grabScreens[i].handle != _screensWithWidgets[i].screenInfo.handle)
+			return true;
+	}
+	return false;
+}
+
 bool MacOSGrabberBase::reallocate(const QList<ScreenInfo> &screens)
 {
 	freeScreens();

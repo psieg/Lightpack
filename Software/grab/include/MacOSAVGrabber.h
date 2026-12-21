@@ -27,9 +27,12 @@ class MacOSAVGrabber : public MacOSGrabberBase
 {
 public:
 	MacOSAVGrabber(QObject *parent, GrabberContext *context);
-	virtual ~MacOSAVGrabber();
+	~MacOSAVGrabber() override;
 
-	DECLARE_GRABBER_NAME("MacOSAVGrabber")
+	const char * name() const override {
+		static const char * static_grabber_name = "MacOSAVGrabber";
+		return static_grabber_name;
+	}
 
 	void setGrabInterval(int msec) override;
 	void startGrabbing() override;
@@ -40,10 +43,13 @@ public:
 	static std::uint64_t monotonicNowMs();
 
 protected slots:
+	QList<ScreenInfo> * screensWithWidgets(QList<ScreenInfo> * result, const QList<GrabWidget *> &grabWidgets) override;
 	GrabResult grabScreens() override;
 	bool reallocate(const QList<ScreenInfo> &grabScreens) override;
-	bool isReallocationNeeded(const QList<ScreenInfo> &grabScreens) const override;
 	GrabResult grabDisplay(const CGDirectDisplayID display, GrabbedScreen& screen) override;
+
+protected:
+	bool isReallocationNeeded(const QList<ScreenInfo> &grabScreens) const override;
 
 private:
 	void clearAllCaptures();
@@ -54,6 +60,7 @@ private:
 	QMap<CGDirectDisplayID, MacOSNativeAVCapture*> _captures;
 	MacOSAVRecovery::RecoveryTracker _recoveryTracker;
 	bool _grabbingActive{false};
+	bool _buffersClearedInReallocate{false};
 };
 
 #endif /* MAC_OS_AV_GRAB_SUPPORT */

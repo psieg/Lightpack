@@ -677,3 +677,32 @@ void MacOSAVRecoveryTest::testAggregateGrabResultsMultiMonitor()
 	// Multi-monitor: all displays errored -> Error
 	QCOMPARE(MacOSAVRecovery::aggregateGrabResults(2, 2, false, false, false), GrabOutcome::Error);
 }
+
+void MacOSAVRecoveryTest::testDidReallocationClearAnyBuffer()
+{
+	using MacOSAVRecovery::DisplayId;
+	using MacOSAVRecovery::GrabOutcome;
+
+	// Nothing held before reallocate -> no buffer cleared.
+	QCOMPARE(MacOSAVRecovery::didReallocationClearAnyBuffer({}, {}), false);
+	QCOMPARE(MacOSAVRecovery::didReallocationClearAnyBuffer({}, { 1u }), false);
+
+	// All previous buffers preserved (including reordered healthy displays) -> no buffer cleared.
+	QCOMPARE(MacOSAVRecovery::didReallocationClearAnyBuffer({ 1u }, { 1u }), false);
+	QCOMPARE(MacOSAVRecovery::didReallocationClearAnyBuffer({ 1u, 2u }, { 2u, 1u }), false);
+	QCOMPARE(MacOSAVRecovery::didReallocationClearAnyBuffer({ 1u }, { 1u, 2u }), false);
+
+	// Multi-monitor: Display 2 errored or unplugged during reallocate() while Display 1 kept buffer.
+	const bool cleared = MacOSAVRecovery::didReallocationClearAnyBuffer({ 1u, 2u }, { 1u });
+	QCOMPARE(cleared, true);
+	// Seeding anyBufferCleared from cleared allows static healthy sibling (Display 1) to flush once.
+	QCOMPARE(MacOSAVRecovery::aggregateGrabResults(2, 0, false, cleared, true), GrabOutcome::Ok);
+
+	// Subsequent reallocate while Display 2 already had no buffer -> false (no spurious flush).
+	QCOMPARE(MacOSAVRecovery::didReallocationClearAnyBuffer({ 1u }, { 1u }), false);
+
+	// All displays lost buffers -> true (aggregate returns FrameNotReady when anyValidBuffer == false).
+	const bool allCleared = MacOSAVRecovery::didReallocationClearAnyBuffer({ 1u, 2u }, {});
+	QCOMPARE(allCleared, true);
+	QCOMPARE(MacOSAVRecovery::aggregateGrabResults(2, 0, false, allCleared, false), GrabOutcome::FrameNotReady);
+}

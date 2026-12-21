@@ -419,17 +419,12 @@ namespace {
 
 				if ([notificationName isEqualToString:AVCaptureSessionDidStartRunningNotification])
 				{
+					// Do not transition Interrupted -> Running here: start and
+					// InterruptionEnded already set Running synchronously on _sessionQueue
+					// after checking [_captureSession isRunning], whereas a stale queued
+					// DidStartRunning notification could otherwise overwrite a subsequent
+					// WasInterrupted notification and permanently stall recovery.
 					DEBUG_LOW_LEVEL << Q_FUNC_INFO << "session started running for display" << _display;
-					if (_shouldRun) {
-						@synchronized (self) {
-							if (_health == MacOSAVRecovery::CaptureHealth::Interrupted) {
-								_health = MacOSAVRecovery::CaptureHealth::Running;
-								_stateTimestampMs = MacOSAVGrabber::monotonicNowMs();
-								[_lastErrorDescription release];
-								_lastErrorDescription = nil;
-							}
-						}
-					}
 				}
 				else if ([notificationName isEqualToString:AVCaptureSessionDidStopRunningNotification])
 				{
@@ -811,6 +806,22 @@ void MacOSAVGrabber::onDisplayChange()
 	_recoveryTracker.onWakeOrDisplayChange(buildExistingCaptureInfos());
 }
 
+QList<ScreenInfo> * MacOSAVGrabber::screensWithWidgets(
+	QList<ScreenInfo> * result,
+	const QList<GrabWidget *> &grabWidgets)
+{
+	MacOSGrabberBase::screensWithWidgets(result, grabWidgets);
+	if (_grabbingActive && result && result->isEmpty()
+		&& (!_captures.isEmpty() || !_screensWithWidgets.isEmpty()))
+	{
+		// GrabberBase::grab() returns early on empty screens2Grab before calling
+		// reallocate(), so tear down stale captures and unlock pinned CVPixelBufferRefs here.
+		DEBUG_LOW_LEVEL << Q_FUNC_INFO << "no active displays contain widgets; tearing down stale captures";
+		reallocate(*result);
+	}
+	return result;
+}
+
 bool MacOSAVGrabber::isReallocationNeeded(const QList<ScreenInfo> &grabScreens) const
 {
 	if (MacOSGrabberBase::isReallocationNeeded(grabScreens))
@@ -838,6 +849,15 @@ bool MacOSAVGrabber::reallocate(const QList<ScreenInfo> &grabScreens)
 
 	// Preserve last valid pixel buffers for healthy displays kept across partial
 	// reallocations so static healthy monitors do not flash black while a sibling recovers.
+	std::unordered_set<MacOSAVRecovery::DisplayId> oldDisplaysWithBuffer;
+	for (const GrabbedScreen& oldScreen : _screensWithWidgets)
+	{
+		if (oldScreen.imgData != nullptr) {
+			oldDisplaysWithBuffer.insert(
+				static_cast<MacOSAVRecovery::DisplayId>(displayIdFromHandle(oldScreen.screenInfo.handle)));
+		}
+	}
+
 	std::unordered_set<MacOSAVRecovery::DisplayId> keepSet(
 		plan.displaysToKeep.begin(), plan.displaysToKeep.end());
 	QMap<CGDirectDisplayID, CVPixelBufferRef> preservedFrames;
@@ -862,6 +882,7 @@ bool MacOSAVGrabber::reallocate(const QList<ScreenInfo> &grabScreens)
 			CVPixelBufferRelease(it.value());
 		}
 		clearAllCaptures();
+		_buffersClearedInReallocate = false;
 		return false;
 	}
 
@@ -879,6 +900,22 @@ bool MacOSAVGrabber::reallocate(const QList<ScreenInfo> &grabScreens)
 		CVPixelBufferRelease(it.value());
 	}
 	preservedFrames.clear();
+
+	if (!_grabbingActive || _screensWithWidgets.isEmpty()) {
+		_buffersClearedInReallocate = false;
+	} else if (!oldDisplaysWithBuffer.empty()) {
+		std::unordered_set<MacOSAVRecovery::DisplayId> newDisplaysWithBuffer;
+		for (const GrabbedScreen& newScreen : _screensWithWidgets)
+		{
+			if (newScreen.imgData != nullptr) {
+				newDisplaysWithBuffer.insert(
+					static_cast<MacOSAVRecovery::DisplayId>(displayIdFromHandle(newScreen.screenInfo.handle)));
+			}
+		}
+		if (MacOSAVRecovery::didReallocationClearAnyBuffer(oldDisplaysWithBuffer, newDisplaysWithBuffer)) {
+			_buffersClearedInReallocate = true;
+		}
+	}
 
 	// Stop and remove captures for displays that are no longer active.
 	for (const auto displayId : plan.displaysToRemove)
@@ -946,6 +983,7 @@ void MacOSAVGrabber::startGrabbing()
 	freeScreens();
 	clearAllCaptures();
 	_recoveryTracker.resetAll();
+	_buffersClearedInReallocate = false;
 
 	QList<ScreenInfo> screens2Grab;
 	screensWithWidgets(&screens2Grab, *_context->grabWidgets);
@@ -959,6 +997,7 @@ void MacOSAVGrabber::stopGrabbing()
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << this->metaObject()->className();
 	DEBUG_MID_LEVEL << "grabbed" << grabScreensCount << "frames";
 	_grabbingActive = false;
+	_buffersClearedInReallocate = false;
 	m_timer->stop();
 
 	freeScreens();
@@ -970,7 +1009,8 @@ GrabResult MacOSAVGrabber::grabScreens()
 {
 	std::size_t errorCount = 0;
 	bool anyNewFrame = false;
-	bool anyBufferCleared = false;
+	bool anyBufferCleared = _buffersClearedInReallocate;
+	_buffersClearedInReallocate = false;
 	bool anyValidBuffer = false;
 
 	for (GrabbedScreen& grabScreen : _screensWithWidgets)

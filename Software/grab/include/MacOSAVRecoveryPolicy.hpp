@@ -25,6 +25,7 @@
 #include "SystemSession.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <unordered_map>
@@ -70,6 +71,21 @@ inline GrabOutcome aggregateGrabResults(
 	if (totalScreens > 0 && errorCount >= totalScreens)
 		return GrabOutcome::Error;
 	return GrabOutcome::FrameNotReady;
+}
+
+// Returns true if any display that held a valid pixel buffer before reallocate()
+// no longer holds a valid buffer after reallocate() (e.g. errored or unplugged),
+// so grabScreens() can surface that buffer loss to GrabberBase even when healthy
+// sibling monitors remain static.
+inline bool didReallocationClearAnyBuffer(
+	const std::unordered_set<DisplayId>& oldDisplaysWithBuffer,
+	const std::unordered_set<DisplayId>& newDisplaysWithBuffer)
+{
+	for (const DisplayId id : oldDisplaysWithBuffer) {
+		if (newDisplaysWithBuffer.find(id) == newDisplaysWithBuffer.end())
+			return true;
+	}
+	return false;
 }
 
 struct ScreenDescriptor

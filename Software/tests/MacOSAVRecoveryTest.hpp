@@ -45,6 +45,7 @@ private Q_SLOTS:
 	void testStaggeredMultiMonitorBackoff();
 	void testWakeThenInterruptedSelfResumeClearsStaleForceRecreate();
 	void testAggregateGrabResultsMultiMonitor();
+	void testDidReallocationClearAnyBuffer();
 };
 
 #endif // MACOSAVRECOVERYTEST_HPP
