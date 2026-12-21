@@ -725,7 +725,9 @@ void GrabManager::initGrabbers()
 #endif
 
 #ifdef X11_GRAB_SUPPORT
-	m_grabbers[Grab::GrabberTypeX11] = initGrabber(new X11Grabber(NULL, m_grabberContext));
+	X11Grabber* x11Grabber = new X11Grabber(NULL, m_grabberContext);
+	m_grabbers[Grab::GrabberTypeX11] = initGrabber(x11Grabber);
+	connect(this, &GrabManager::changeScreen, x11Grabber, &X11Grabber::onDisplayChange);
 #endif
 
 #ifdef MAC_OS_CG_GRAB_SUPPORT

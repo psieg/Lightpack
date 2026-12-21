@@ -45,18 +45,22 @@ class X11Grabber : public GrabberBase
 {
 public:
     X11Grabber(QObject *parent, GrabberContext *context);
-    virtual ~X11Grabber();
+    ~X11Grabber() override;
 
-    DECLARE_GRABBER_NAME("X11Grabber")
+    const char * name() const override {
+        static const char * static_grabber_name = "X11Grabber";
+        return static_grabber_name;
+    }
 
-    virtual void startGrabbing() override;
-    virtual void stopGrabbing() override;
+    void startGrabbing() override;
+    void stopGrabbing() override;
+    void onDisplayChange();
 
 protected:
-    virtual GrabResult grabScreens() override;
-    virtual bool reallocate(const QList<ScreenInfo> &screens) override;
-    virtual QList<ScreenInfo> * screensWithWidgets(QList<ScreenInfo> *result, const QList<GrabWidget *> &grabWidgets) override;
-    virtual bool isReallocationNeeded(const QList<ScreenInfo> &grabScreens) const override;
+    GrabResult grabScreens() override;
+    bool reallocate(const QList<ScreenInfo> &screens) override;
+    QList<ScreenInfo> * screensWithWidgets(QList<ScreenInfo> *result, const QList<GrabWidget *> &grabWidgets) override;
+    bool isReallocationNeeded(const QList<ScreenInfo> &grabScreens) const override;
 
 private:
     bool ensureDisplay();

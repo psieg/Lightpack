@@ -64,6 +64,8 @@ struct FakeErrorHandlerEnv
 	static inline std::atomic<bool> customHandlerInstallNestedGuard{ false };
 	static inline std::atomic<FakeXErrorHandler> chainingNextHandler{ nullptr };
 	static inline std::atomic<int> chainingHandlerCalls{ 0 };
+	static inline std::atomic<FakeXErrorHandler> chainingNextHandler2{ nullptr };
+	static inline std::atomic<int> chainingHandler2Calls{ 0 };
 
 	static int defaultFallbackHandler(FakeDisplay *display, FakeXErrorEvent *event)
 	{
@@ -85,6 +87,16 @@ struct FakeErrorHandlerEnv
 		return 0;
 	}
 
+	static int chainingInterveningHandler2(FakeDisplay *display, FakeXErrorEvent *event)
+	{
+		chainingHandler2Calls.fetch_add(1);
+		FakeXErrorHandler next = chainingNextHandler2.load();
+		if (next) {
+			return next(display, event);
+		}
+		return 0;
+	}
+
 	static void reset()
 	{
 		currentHandler.store(&defaultFallbackHandler);
@@ -97,6 +109,8 @@ struct FakeErrorHandlerEnv
 		customHandlerInstallNestedGuard.store(false);
 		chainingNextHandler.store(nullptr);
 		chainingHandlerCalls.store(0);
+		chainingNextHandler2.store(nullptr);
+		chainingHandler2Calls.store(0);
 	}
 
 	static FakeXErrorHandler setHandler(FakeXErrorHandler handler)
@@ -613,6 +627,60 @@ void X11GrabberRecoveryTest::testScopedErrorHandlerInterveningAndConcurrent()
 		FakeErrorHandlerEnv::setHandler(beforeCustom);
 	}
 	QVERIFY(FakeErrorHandlerEnv::currentHandler.load() == &FakeErrorHandlerEnv::defaultFallbackHandler);
+
+	// 6. Two-level nested chaining intervening handlers (H2 -> handleError -> H1 -> handleError -> default)
+	//    must unwind cleanly without H2 <-> H1 mutual recursion.
+	FakeErrorHandlerEnv::reset();
+	{
+		FakeScopedErrorHandler outer(&dpyA);
+		FakeXErrorHandler prev1 = FakeErrorHandlerEnv::setHandler(&FakeErrorHandlerEnv::chainingInterveningHandler);
+		FakeErrorHandlerEnv::chainingNextHandler.store(prev1);
+		{
+			FakeScopedErrorHandler middle(&dpyB);
+			FakeXErrorHandler prev2 = FakeErrorHandlerEnv::setHandler(&FakeErrorHandlerEnv::chainingInterveningHandler2);
+			FakeErrorHandlerEnv::chainingNextHandler2.store(prev2);
+			{
+				FakeScopedErrorHandler inner(&dpyC);
+				FakeErrorHandlerEnv::dispatchError(&dpyOther, /*BadWindow*/ 3, 130, 4);
+				QCOMPARE(FakeErrorHandlerEnv::chainingHandler2Calls.load(), 1);
+				QCOMPARE(FakeErrorHandlerEnv::chainingHandlerCalls.load(), 1);
+				QCOMPARE(FakeErrorHandlerEnv::fallbackCalls.load(), 1);
+				QCOMPARE(FakeErrorHandlerEnv::lastFallbackDisplay.load(), &dpyOther);
+				QCOMPARE(FakeErrorHandlerEnv::lastFallbackErrorCode.load(), static_cast<unsigned char>(3));
+			}
+			QVERIFY(FakeErrorHandlerEnv::currentHandler.load() == &FakeErrorHandlerEnv::chainingInterveningHandler2);
+			FakeErrorHandlerEnv::setHandler(prev2);
+		}
+		QVERIFY(FakeErrorHandlerEnv::currentHandler.load() == &FakeErrorHandlerEnv::chainingInterveningHandler);
+		FakeErrorHandlerEnv::setHandler(prev1);
+	}
+	QVERIFY(FakeErrorHandlerEnv::currentHandler.load() == &FakeErrorHandlerEnv::defaultFallbackHandler);
+
+	// 7. A null intervening handler must not suppress forwarding to s_baseHandler,
+	//    and an externally installed handler active when a guard exits must not be clobbered.
+	FakeErrorHandlerEnv::reset();
+	{
+		FakeScopedErrorHandler outer(&dpyA);
+		FakeXErrorHandler beforeNull = FakeErrorHandlerEnv::setHandler(nullptr);
+		{
+			FakeScopedErrorHandler inner(&dpyB);
+			FakeErrorHandlerEnv::dispatchError(&dpyOther, /*BadDrawable*/ 9, 130, 1);
+			QCOMPARE(FakeErrorHandlerEnv::fallbackCalls.load(), 1);
+			QCOMPARE(FakeErrorHandlerEnv::lastFallbackErrorCode.load(), static_cast<unsigned char>(9));
+		}
+		QVERIFY(FakeErrorHandlerEnv::currentHandler.load() == nullptr);
+		FakeErrorHandlerEnv::setHandler(beforeNull);
+	}
+	QVERIFY(FakeErrorHandlerEnv::currentHandler.load() == &FakeErrorHandlerEnv::defaultFallbackHandler);
+
+	FakeErrorHandlerEnv::reset();
+	{
+		FakeScopedErrorHandler guard(&dpyA);
+		FakeErrorHandlerEnv::setHandler(&FakeErrorHandlerEnv::interveningCustomHandler);
+	}
+	// External handler installed while guard was active must remain installed after ~guard().
+	QVERIFY(FakeErrorHandlerEnv::currentHandler.load() == &FakeErrorHandlerEnv::interveningCustomHandler);
+	FakeErrorHandlerEnv::reset();
 }
 
 #ifdef X11_GRAB_SUPPORT
@@ -673,12 +741,16 @@ void X11GrabberRecoveryTest::testRealX11GrabberWithoutDisplay()
 			QCOMPARE(result, GrabResultError);
 		}
 
-		// startGrabbing() resets backoff and stopGrabbing() halts cleanly before destruction
+		// startGrabbing() and onDisplayChange() reset backoff, and stopGrabbing() halts cleanly
 		grabber.setGrabInterval(50);
 		grabber.startGrabbing();
 		QCOMPARE(grabber.isGrabbingStarted(), true);
 		grabber.grab();
 		QCOMPARE(emittedResults.size(), qsizetype{ 4 });
+		QCOMPARE(emittedResults.last(), GrabResultError);
+		grabber.onDisplayChange();
+		grabber.grab();
+		QCOMPARE(emittedResults.size(), qsizetype{ 5 });
 		QCOMPARE(emittedResults.last(), GrabResultError);
 		grabber.stopGrabbing();
 		QCOMPARE(grabber.isGrabbingStarted(), false);

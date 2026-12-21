@@ -221,17 +221,23 @@ public:
 		m_prev = nullptr;
 		m_next = nullptr;
 
+		auto restoreIfStillOurs = [](HandlerType handlerToRestore) {
+			const HandlerType replaced = Traits::setHandler(handlerToRestore);
+			if (replaced != &ScopedErrorHandlerGuard::handleError) {
+				// Preserve any handler installed externally while this guard was active.
+				Traits::setHandler(replaced);
+			}
+		};
+
 		if (m_restoresInterveningHandler) {
 			if (wasHead) {
-				Traits::setHandler(m_previousHandler);
+				restoreIfStillOurs(m_previousHandler);
 			} else if (newerGuard != nullptr && !newerGuard->m_restoresInterveningHandler) {
 				newerGuard->m_previousHandler = m_previousHandler;
 				newerGuard->m_restoresInterveningHandler = true;
-			} else if (s_head == nullptr) {
-				Traits::setHandler(m_previousHandler);
 			}
 		} else if (s_head == nullptr) {
-			Traits::setHandler(s_baseHandler);
+			restoreIfStillOurs(s_baseHandler);
 		}
 	}
 
@@ -271,26 +277,39 @@ private:
 
 	static int handleError(DisplayType *display, EventType *event)
 	{
+		struct ActiveFallbackNode
+		{
+			HandlerType handler;
+			ActiveFallbackNode *prev;
+		};
+
+		thread_local ActiveFallbackNode *activeFallbacks = nullptr;
+
+		auto isActiveFallback = [](HandlerType candidate) -> bool {
+			for (ActiveFallbackNode *node = activeFallbacks; node != nullptr; node = node->prev) {
+				if (node->handler == candidate)
+					return true;
+			}
+			return false;
+		};
+
 		struct ActiveFallbackScope
 		{
-			HandlerType &slot;
-			HandlerType prev;
-			ActiveFallbackScope(HandlerType &s, HandlerType next)
-				: slot(s)
-				, prev(s)
+			ActiveFallbackNode *&head;
+			ActiveFallbackNode node;
+			ActiveFallbackScope(ActiveFallbackNode *&h, HandlerType handler)
+				: head(h)
+				, node{ handler, h }
 			{
-				slot = next;
+				head = &node;
 			}
 			~ActiveFallbackScope()
 			{
-				slot = prev;
+				head = node.prev;
 			}
 		};
 
-		thread_local HandlerType activeFallback = nullptr;
-
 		HandlerType fallback = nullptr;
-		bool hasFallback = false;
 		{
 			std::lock_guard<std::mutex> lock(mutex());
 			for (ScopedErrorHandlerGuard *cur = s_head; cur != nullptr; cur = cur->m_next) {
@@ -303,24 +322,25 @@ private:
 					}
 					return 0;
 				}
-				if (!hasFallback
+				if (fallback == nullptr
+					&& cur->m_previousHandler != nullptr
 					&& cur->m_previousHandler != &ScopedErrorHandlerGuard::handleError
-					&& cur->m_previousHandler != activeFallback)
+					&& !isActiveFallback(cur->m_previousHandler))
 				{
 					fallback = cur->m_previousHandler;
-					hasFallback = true;
 				}
 			}
-			if (!hasFallback
+			if (fallback == nullptr
+				&& s_baseHandler != nullptr
 				&& s_baseHandler != &ScopedErrorHandlerGuard::handleError
-				&& s_baseHandler != activeFallback)
+				&& !isActiveFallback(s_baseHandler))
 			{
 				fallback = s_baseHandler;
 			}
 		}
 
-		if (fallback && fallback != &ScopedErrorHandlerGuard::handleError && fallback != activeFallback) {
-			ActiveFallbackScope scope(activeFallback, fallback);
+		if (fallback != nullptr) {
+			ActiveFallbackScope scope(activeFallbacks, fallback);
 			return fallback(display, event);
 		}
 		return 0;

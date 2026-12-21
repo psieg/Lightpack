@@ -190,11 +190,11 @@ unix:!macx {
         PRE_TARGETDEPS += ../lib/libgrab.a
         INCLUDEPATH    += ./stuff
         LIBS           += -lXext -lX11
-        HEADERS        += ../src/GrabWidget.hpp \
+        HEADERS        *= ../src/GrabWidget.hpp \
                           ../src/GrabConfigWidget.hpp
-        SOURCES        += ../src/GrabWidget.cpp \
+        SOURCES        *= ../src/GrabWidget.cpp \
                           ../src/GrabConfigWidget.cpp
-        FORMS          += ../src/GrabWidget.ui \
+        FORMS          *= ../src/GrabWidget.ui \
                           ../src/GrabConfigWidget.ui
     }
 }
