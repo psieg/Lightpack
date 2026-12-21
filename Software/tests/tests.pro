@@ -71,6 +71,7 @@ HEADERS += \
     ../src/WizardWaitHelper.hpp \
     ../grab/include/calculations.hpp \
     ../grab/include/DDuplRecoveryPolicy.hpp \
+    ../grab/include/X11RecoveryPolicy.hpp \
     ../grab/include/HdrToneMapping.hpp \
     ../grab/include/WinNightLightParser.hpp \
     ../math/include/PrismatikMath.hpp \
@@ -108,6 +109,7 @@ HEADERS += \
     PrismatikFftTest.hpp \
     SessionStateTrackerTest.hpp \
     DDuplRecoveryTest.hpp \
+    X11GrabberRecoveryTest.hpp \
     HdrToneMappingTest.hpp \
     WinNightLightParserTest.hpp
 
@@ -148,6 +150,7 @@ SOURCES += \
     PrismatikFftTest.cpp \
     SessionStateTrackerTest.cpp \
     DDuplRecoveryTest.cpp \
+    X11GrabberRecoveryTest.cpp \
     HdrToneMappingTest.cpp \
     ../grab/HdrToneMapping.cpp \
     WinNightLightParserTest.cpp
@@ -180,6 +183,20 @@ unix:!macx {
     CONFIG    += link_pkgconfig
     PKGCONFIG += libusb-1.0
     SOURCES   += ../src/hidapi/linux/hid-libusb.c
+
+    include(../grab/configure-grabbers.prf)
+    DEFINES   += $${SUPPORTED_GRABBERS}
+    contains(DEFINES, X11_GRAB_SUPPORT) {
+        PRE_TARGETDEPS += ../lib/libgrab.a
+        INCLUDEPATH    += ./stuff
+        LIBS           += -lXext -lX11
+        HEADERS        *= ../src/GrabWidget.hpp \
+                          ../src/GrabConfigWidget.hpp
+        SOURCES        *= ../src/GrabWidget.cpp \
+                          ../src/GrabConfigWidget.cpp
+        FORMS          *= ../src/GrabWidget.ui \
+                          ../src/GrabConfigWidget.ui
+    }
 }
 
 unix:!macx:contains(DEFINES, PULSEAUDIO_SUPPORT) {

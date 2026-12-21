@@ -87,6 +87,7 @@ HEADERS += \
     include/GrabberContext.hpp \
     include/BlueLightReduction.hpp \
     include/DDuplRecoveryPolicy.hpp \
+    include/X11RecoveryPolicy.hpp \
     include/HdrToneMapping.hpp \
     include/WinNightLightParser.hpp \
     $${GRABBERS_HEADERS}
