@@ -277,6 +277,94 @@ jobs:
         run: |
           "C:/Program Files (x86)/Inno Setup 6/ISCC.exe" script_qt6.iss
         working-directory: ./Software/dist_windows
+      - name: Verify Windows PE metadata
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expectedVersion = (Get-Content -Path 'RELEASE_VERSION' -Raw).Trim()
+          if ($expectedVersion -notmatch '^(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){3}$') {
+            throw "Expected 4-part numeric RELEASE_VERSION without leading zeros, got '$expectedVersion'"
+          }
+          $parts = $expectedVersion.Split('.')
+          $expParts = foreach ($p in $parts) {
+            if ($p.Length -gt 5 -or [int]$p -gt 65535) {
+              throw "RELEASE_VERSION component '$p' exceeds 65535 in '$expectedVersion'"
+            }
+            [int]$p
+          }
+          $expMajor, $expMinor, $expBuild, $expPrivate = $expParts
+
+          $installers = @(Get-ChildItem -Path 'dist_windows/Output' -Filter 'Prismatik*.exe' -File)
+          if ($installers.Count -ne 1) {
+            throw "Expected exactly 1 installer matching dist_windows/Output/Prismatik*.exe, found $($installers.Count)"
+          }
+
+          $binaries = @(
+            'dist_windows/content/Prismatik.exe',
+            'dist_windows/content/UpdateElevate.exe',
+            'dist_windows/content/prismatik-hooks.dll',
+            'dist_windows/content/prismatik-hooks32.dll',
+            'dist_windows/content/prismatik-unhook.dll',
+            'dist_windows/content/prismatik-unhook32.dll',
+            'dist_windows/content/libraryinjector.dll',
+            'dist_windows/content/offsetfinder.exe'
+          ) | ForEach-Object { [pscustomobject]@{ Path = $_; IsInstaller = $false } }
+          $targets = $binaries + @([pscustomobject]@{ Path = $installers[0].FullName; IsInstaller = $true })
+
+          $errors = @()
+          foreach ($target in $targets) {
+            if (-not (Test-Path -Path $target.Path -PathType Leaf)) {
+              $errors += "$($target.Path): file not found"
+              continue
+            }
+            $leaf = Split-Path -Path $target.Path -Leaf
+            $info = (Get-Item -Path $target.Path).VersionInfo
+            $numeric = "$($info.ProductMajorPart).$($info.ProductMinorPart).$($info.ProductBuildPart).$($info.ProductPrivatePart)"
+            $fileNumeric = "$($info.FileMajorPart).$($info.FileMinorPart).$($info.FileBuildPart).$($info.FilePrivatePart)"
+            Write-Host ("{0} | ProductName='{1}' | ProductVersion='{2}' | ProductNumeric={3} | FileVersion='{4}' | FileNumeric={5} | CompanyName='{6}' | Language='{7}'" -f `
+              $leaf, $info.ProductName, $info.ProductVersion, $numeric, $info.FileVersion, $fileNumeric, $info.CompanyName, $info.Language)
+
+            # Inno Setup patches fixed-width fields in Setup.e32 with trailing spaces and uses Language Neutral (000004B0).
+            $productName = if ($target.IsInstaller) { "$($info.ProductName)".TrimEnd(' ') } else { $info.ProductName }
+            $productVersion = if ($target.IsInstaller) { "$($info.ProductVersion)".TrimEnd(' ') } else { $info.ProductVersion }
+            $fileVersion = if ($target.IsInstaller) { "$($info.FileVersion)".TrimEnd(' ') } else { $info.FileVersion }
+            $companyName = if ($target.IsInstaller) { "$($info.CompanyName)".TrimEnd(' ') } else { $info.CompanyName }
+
+            if ($productName -cne 'Prismatik') {
+              $errors += "$($target.Path): ProductName expected 'Prismatik', got '$($info.ProductName)'"
+            }
+            if ($productVersion -cne $expectedVersion) {
+              $errors += "$($target.Path): ProductVersion expected '$expectedVersion', got '$($info.ProductVersion)'"
+            }
+            if ($info.ProductMajorPart -ne $expMajor -or
+                $info.ProductMinorPart -ne $expMinor -or
+                $info.ProductBuildPart -ne $expBuild -or
+                $info.ProductPrivatePart -ne $expPrivate) {
+              $errors += "$($target.Path): numeric ProductVersion expected '$expectedVersion', got '$numeric'"
+            }
+            if ($companyName -cne 'Patrick Siegler') {
+              $errors += "$($target.Path): CompanyName expected 'Patrick Siegler', got '$($info.CompanyName)'"
+            }
+            if ($leaf -cne 'UpdateElevate.exe') {
+              if ($fileVersion -cne $expectedVersion) {
+                $errors += "$($target.Path): FileVersion expected '$expectedVersion', got '$($info.FileVersion)'"
+              }
+              if ($info.FileMajorPart -ne $expMajor -or
+                  $info.FileMinorPart -ne $expMinor -or
+                  $info.FileBuildPart -ne $expBuild -or
+                  $info.FilePrivatePart -ne $expPrivate) {
+                $errors += "$($target.Path): numeric FileVersion expected '$expectedVersion', got '$fileNumeric'"
+              }
+            }
+            if (-not $target.IsInstaller -and $info.Language -cne 'English (United States)') {
+              $errors += "$($target.Path): Language expected 'English (United States)', got '$($info.Language)'"
+            }
+          }
+
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_ -ErrorAction Continue }
+            exit 1
+          }
       - name: Check Package
         shell: bash
         run: |
