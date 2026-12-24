@@ -384,13 +384,18 @@ jobs:
     runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v7
-      - name: Select Latest Xcode
+      - name: Select Xcode (<= 26.3 for Qt 6.8.3 / QTBUG-145239)
         run: |
           set -xe
           sw_vers
           ls -d /Applications/Xcode*.app
-          LAST_XCODE=$(ls -d /Applications/Xcode*.app | grep -v beta | sort -Vr | head -n1)
-          sudo xcode-select --switch $LAST_XCODE
+          # Qt 6.8.3 fails to compile arm64 with Xcode 26.4+ (QTBUG-145239: qyieldcpu.h __yield error).
+          # Remove this cap once Qt is upgraded to 6.10.3+ / 6.11.1+.
+          SELECTED_XCODE=$(ls -d /Applications/Xcode_26.[0-3]*.app 2>/dev/null | grep -v beta | sort -Vr | head -n1)
+          if [ -z "$SELECTED_XCODE" ]; then
+            SELECTED_XCODE=$(ls -d /Applications/Xcode*.app | grep -v beta | sort -Vr | head -n1)
+          fi
+          sudo xcode-select --switch "$SELECTED_XCODE"
           xcode-select -p
           xcodebuild -version
           xcodebuild -showsdks
