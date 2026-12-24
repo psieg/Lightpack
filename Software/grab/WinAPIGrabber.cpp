@@ -28,21 +28,98 @@
 #ifdef WINAPI_GRAB_SUPPORT
 
 #include "../src/debug.h"
-#include <cmath>
 #include "calculations.hpp"
 #include "../src/enums.hpp"
 
+#include <cstdlib>
+#include <memory>
+
+namespace
+{
+
+struct Win32GdiOps
+{
+	mutable DWORD lastError{ERROR_SUCCESS};
+
+	HDC createScreenDC() const
+	{
+		SetLastError(ERROR_SUCCESS);
+		HDC dc = CreateDC(TEXT("DISPLAY"), NULL, NULL, NULL);
+		if (!dc)
+			lastError = GetLastError();
+		return dc;
+	}
+
+	HBITMAP createCompatibleBitmap(HDC screenDC, int width, int height) const
+	{
+		SetLastError(ERROR_SUCCESS);
+		HBITMAP bitmap = CreateCompatibleBitmap(screenDC, width, height);
+		if (!bitmap)
+			lastError = GetLastError();
+		return bitmap;
+	}
+
+	HDC createCompatibleDC(HDC screenDC) const
+	{
+		SetLastError(ERROR_SUCCESS);
+		HDC dc = CreateCompatibleDC(screenDC);
+		if (!dc)
+			lastError = GetLastError();
+		return dc;
+	}
+
+	HGDIOBJ selectBitmap(HDC memDC, HBITMAP bitmap) const
+	{
+		SetLastError(ERROR_SUCCESS);
+		HGDIOBJ oldObj = SelectObject(memDC, bitmap);
+		if (!isValidSelectedObject(oldObj))
+			lastError = GetLastError();
+		return oldObj;
+	}
+
+	bool isValidSelectedObject(HGDIOBJ obj) const
+	{
+		return obj != NULL && obj != HGDI_ERROR;
+	}
+
+	void restoreBitmap(HDC memDC, HGDIOBJ oldBitmap) const
+	{
+		SelectObject(memDC, oldBitmap);
+	}
+
+	bool queryBitmapMetadata(HBITMAP bitmap, WinAPIRecovery::BitmapMetadata &outMeta) const
+	{
+		BITMAP bmp;
+		ZeroMemory(&bmp, sizeof(BITMAP));
+		SetLastError(ERROR_SUCCESS);
+		if (GetObject(bitmap, sizeof(BITMAP), &bmp) < static_cast<int>(sizeof(BITMAP))) {
+			lastError = GetLastError();
+			return false;
+		}
+		outMeta.width = static_cast<int>(bmp.bmWidth);
+		outMeta.height = static_cast<int>(bmp.bmHeight);
+		outMeta.widthBytes = static_cast<int>(bmp.bmWidthBytes);
+		outMeta.planes = static_cast<std::uint16_t>(bmp.bmPlanes);
+		outMeta.bitsPixel = static_cast<std::uint16_t>(bmp.bmBitsPixel);
+		return true;
+	}
+
+	void deleteBitmap(HBITMAP bitmap) const
+	{
+		DeleteObject(bitmap);
+	}
+
+	void deleteDC(HDC dc) const
+	{
+		DeleteDC(dc);
+	}
+};
+
+} // anonymous namespace
+
 struct WinAPIScreenData
 {
-	WinAPIScreenData()
-		: hScreenDC(NULL)
-		, hMemDC(NULL)
-		, hBitmap(NULL)
-	{}
-	HDC hScreenDC;
-	HDC hMemDC;
-	HBITMAP hBitmap;
-
+	WinAPIRecovery::GdiSurfaceOwner<HDC, HBITMAP, HGDIOBJ, Win32GdiOps> surface;
 };
 
 WinAPIGrabber::WinAPIGrabber(QObject * parent, GrabberContext *context)
@@ -55,57 +132,109 @@ WinAPIGrabber::~WinAPIGrabber()
 	freeScreens();
 }
 
+void WinAPIGrabber::startGrabbing()
+{
+	m_recovery.reset();
+	m_lastFailedScreens.clear();
+	GrabberBase::startGrabbing();
+}
+
+void WinAPIGrabber::stopGrabbing()
+{
+	GrabberBase::stopGrabbing();
+	freeScreens();
+	m_recovery.reset();
+	m_lastFailedScreens.clear();
+}
+
+QList< ScreenInfo > WinAPIGrabber::currentScreenInfos() const
+{
+	QList< ScreenInfo > screens;
+	screens.reserve(_screensWithWidgets.size());
+	for (int i = 0; i < _screensWithWidgets.size(); ++i) {
+		screens.append(_screensWithWidgets[i].screenInfo);
+	}
+	return screens;
+}
+
 void WinAPIGrabber::freeScreens()
 {
 	for (int i = 0; i < _screensWithWidgets.size(); ++i) {
 		WinAPIScreenData *d = reinterpret_cast<WinAPIScreenData *>(_screensWithWidgets[i].associatedData);
-		if (d->hScreenDC)
-			DeleteObject(d->hScreenDC);
-
-		if (d->hBitmap)
-			DeleteObject(d->hBitmap);
-
-		if (d->hMemDC)
-			DeleteObject(d->hMemDC);
-
 		delete d;
+		_screensWithWidgets[i].associatedData = nullptr;
 
-		if (_screensWithWidgets[i].imgData != NULL) {
-			free((void*)_screensWithWidgets[i].imgData);
-			_screensWithWidgets[i].imgData = NULL;
-			_screensWithWidgets[i].imgDataSize = 0;
+		if (_screensWithWidgets[i].imgData != nullptr) {
+			std::free(const_cast<unsigned char *>(_screensWithWidgets[i].imgData));
+			_screensWithWidgets[i].imgData = nullptr;
 		}
+		_screensWithWidgets[i].imgDataSize = 0;
+		_screensWithWidgets[i].bytesPerRow = 0;
 	}
 
 	_screensWithWidgets.clear();
+	bytesPerPixel = 0;
+}
+
+bool WinAPIGrabber::isReallocationNeeded(const QList< ScreenInfo > &grabScreens) const
+{
+	return WinAPIRecovery::isReallocationNeeded(
+		grabScreens,
+		_screensWithWidgets,
+		m_lastFailedScreens,
+		m_recovery,
+		GetTickCount64());
 }
 
 QList< ScreenInfo > * WinAPIGrabber::screensWithWidgets(QList< ScreenInfo > * result, const QList<GrabWidget *> &grabWidgets)
 {
 	result->clear();
 	for (int i = 0; i < grabWidgets.size(); ++i) {
+		if (!grabWidgets[i])
+			continue;
+
 		HMONITOR hMonitorNew = MonitorFromWindow(reinterpret_cast<HWND>(grabWidgets[i]->winId()), MONITOR_DEFAULTTONULL);
+		if (hMonitorNew == NULL)
+			continue;
 
-		if (hMonitorNew != NULL) {
-			MONITORINFO monitorInfo;
+		MONITORINFO monitorInfo;
+		ZeroMemory(&monitorInfo, sizeof(MONITORINFO));
+		monitorInfo.cbSize = sizeof(MONITORINFO);
 
-			ZeroMemory( &monitorInfo, sizeof(MONITORINFO) );
-			monitorInfo.cbSize = sizeof(MONITORINFO);
-
-			GetMonitorInfo( hMonitorNew, &monitorInfo );
-
-			LONG left = monitorInfo.rcMonitor.left;
-			LONG top = monitorInfo.rcMonitor.top;
-			LONG right = monitorInfo.rcMonitor.right;
-			LONG bottom = monitorInfo.rcMonitor.bottom;
-			ScreenInfo screenInfo;
-			screenInfo.rect = QRect(left, top, right - left, bottom - top);
-			screenInfo.handle = hMonitorNew;
-
-			if (!result->contains(screenInfo))
-				result->append(screenInfo);
+		SetLastError(ERROR_SUCCESS);
+		if (!GetMonitorInfo(hMonitorNew, &monitorInfo)) {
+			const DWORD err = GetLastError();
+			DEBUG_HIGH_LEVEL << Q_FUNC_INFO << "GetMonitorInfo failed for monitor"
+							 << hMonitorNew << "error=" << err;
+			continue;
 		}
 
+		const WinAPIRecovery::MonitorRect monRect = WinAPIRecovery::validateMonitorRect(
+			monitorInfo.rcMonitor.left,
+			monitorInfo.rcMonitor.top,
+			monitorInfo.rcMonitor.right,
+			monitorInfo.rcMonitor.bottom);
+		if (!monRect.valid) {
+			DEBUG_HIGH_LEVEL << Q_FUNC_INFO << "Skipping monitor with invalid rect"
+							 << monitorInfo.rcMonitor.left << monitorInfo.rcMonitor.top
+							 << monitorInfo.rcMonitor.right << monitorInfo.rcMonitor.bottom;
+			continue;
+		}
+
+		ScreenInfo screenInfo;
+		screenInfo.rect = QRect(monRect.x, monRect.y, monRect.width, monRect.height);
+		screenInfo.handle = hMonitorNew;
+
+		bool alreadyAdded = false;
+		for (int j = 0; j < result->size(); ++j) {
+			const ScreenInfo &existing = (*result)[j];
+			if (existing.handle == screenInfo.handle || existing.rect == screenInfo.rect) {
+				alreadyAdded = true;
+				break;
+			}
+		}
+		if (!alreadyAdded)
+			result->append(screenInfo);
 	}
 	return result;
 }
@@ -114,72 +243,148 @@ bool WinAPIGrabber::reallocate(const QList< ScreenInfo > &screens)
 {
 	freeScreens();
 
+	if (screens.isEmpty())
+		return false;
+
+	_screensWithWidgets.reserve(screens.size());
+
 	for (int i = 0; i < screens.size(); ++i) {
+		const ScreenInfo &screen = screens[i];
+		const int width = screen.rect.width();
+		const int height = screen.rect.height();
 
-		const ScreenInfo screen = screens[i];
+		DEBUG_LOW_LEVEL << "dimensions" << width << "x" << height << screen.handle;
 
-		long width = screen.rect.width();
-		long height = screen.rect.height();
-
-		DEBUG_LOW_LEVEL << "dimensions " << width << "x" << height << screen.handle;
-
-		WinAPIScreenData *d = new WinAPIScreenData();
-
-		d->hScreenDC = CreateDC( TEXT("DISPLAY"), NULL, NULL, NULL );
-
-		// Create a bitmap compatible with the screen DC
-		d->hBitmap = CreateCompatibleBitmap( d->hScreenDC, width, height );
-
-		// Create a memory DC compatible to screen DC
-		d->hMemDC = CreateCompatibleDC( d->hScreenDC );
-
-		// Select new bitmap into memory DC
-		SelectObject( d->hMemDC, d->hBitmap );
-
-		BITMAP bmp;
-		memset(&bmp, 0, sizeof(BITMAP));
-
-		// Now get the actual Bitmap
-		GetObject( d->hBitmap, sizeof(BITMAP), &bmp );
-
-		// Calculate the size the buffer needs to be
-		unsigned pixelsBuffSizeNew = bmp.bmWidthBytes * bmp.bmHeight;
-
-		DEBUG_LOW_LEVEL << Q_FUNC_INFO << "pixelsBuffSize =" << pixelsBuffSizeNew;
-
-		// The amount of bytes per pixel is the amount of bits divided by 8
-		bytesPerPixel = bmp.bmBitsPixel / 8;
-
-		if( bytesPerPixel != 4 ){
-			qCritical() << "Not 32-bit mode is not supported!" << bytesPerPixel;
+		std::unique_ptr<WinAPIScreenData> d = std::make_unique<WinAPIScreenData>();
+		WinAPIRecovery::BitmapBufferLayout layout;
+		WinAPIRecovery::BitmapMetadata meta;
+		const WinAPIRecovery::AllocateError allocErr = d->surface.allocate(width, height, layout, &meta);
+		if (allocErr != WinAPIRecovery::AllocateError::None) {
+			const DWORD lastErr = d->surface.ops().lastError;
+			d.reset();
+			freeScreens();
+			const ULONGLONG nowMs = GetTickCount64();
+			m_lastFailedScreens = screens;
+			m_recovery.recordReallocateFailure(nowMs);
+			if (m_recovery.shouldLogError(nowMs)) {
+				qCritical() << Q_FUNC_INFO << "Failed to allocate GDI surface for screen" << i
+							<< "rect=" << screen.rect
+							<< "reason=" << WinAPIRecovery::allocateErrorName(allocErr)
+							<< "win32Error=" << lastErr
+							<< "bmp=" << meta.width << "x" << meta.height
+							<< "widthBytes=" << meta.widthBytes
+							<< "planes=" << meta.planes
+							<< "bpp=" << meta.bitsPixel;
+			}
+			return false;
 		}
 
+		DEBUG_LOW_LEVEL << Q_FUNC_INFO << "pixelsBuffSize =" << layout.totalBytes;
+
+		unsigned char *buffer = static_cast<unsigned char *>(std::malloc(layout.totalBytes));
+		if (!buffer) {
+			d.reset();
+			freeScreens();
+			const ULONGLONG nowMs = GetTickCount64();
+			m_lastFailedScreens = screens;
+			m_recovery.recordReallocateFailure(nowMs);
+			if (m_recovery.shouldLogError(nowMs)) {
+				qCritical() << Q_FUNC_INFO << "Failed to allocate" << layout.totalBytes
+							<< "bytes for screen" << i << "rect=" << screen.rect;
+			}
+			return false;
+		}
+
+		bytesPerPixel = layout.bytesPerPixel;
+
 		GrabbedScreen grabScreen;
-		grabScreen.imgDataSize = pixelsBuffSizeNew;
-		grabScreen.imgData = (unsigned char*)malloc(grabScreen.imgDataSize);
-		grabScreen.bytesPerRow = bmp.bmWidthBytes;
+		grabScreen.imgDataSize = layout.totalBytes;
+		grabScreen.imgData = buffer;
+		grabScreen.bytesPerRow = layout.bytesPerRow;
 		grabScreen.imgFormat = BufferFormatArgb;
 		grabScreen.screenInfo = screen;
-		grabScreen.associatedData = d;
+		grabScreen.associatedData = d.release();
 		_screensWithWidgets.append(grabScreen);
 	}
-
 
 	return true;
 }
 
 GrabResult WinAPIGrabber::grabScreens()
 {
-	foreach(GrabbedScreen screen, _screensWithWidgets) {
-		QRect screenRect = screen.screenInfo.rect;
+	if (_screensWithWidgets.isEmpty()) {
+		return m_recovery.hasFailure ? GrabResultFrameNotReady : GrabResultError;
+	}
+
+	for (int i = 0; i < _screensWithWidgets.size(); ++i) {
+		const GrabbedScreen &screen = _screensWithWidgets[i];
+		const QRect screenRect = screen.screenInfo.rect;
+		const std::size_t expectedBytesSize = screen.imgDataSize;
 		WinAPIScreenData *d = reinterpret_cast<WinAPIScreenData *>(screen.associatedData);
 
-		BitBlt( d->hMemDC, 0, 0, screenRect.width(), screenRect.height(), d->hScreenDC,
-				screenRect.left(), screenRect.top(), SRCCOPY );
+		if (!d || !d->surface.isValid()
+			|| screen.imgData == nullptr
+			|| expectedBytesSize == 0
+			|| expectedBytesSize > WinAPIRecovery::kMaxGetBitmapBitsBytes
+			|| screenRect.width() <= 0
+			|| screenRect.height() <= 0) {
+			const ULONGLONG nowMs = GetTickCount64();
+			m_lastFailedScreens = currentScreenInfos();
+			freeScreens();
+			m_recovery.recordGrabFailure(nowMs);
+			if (m_recovery.shouldLogError(nowMs)) {
+				qWarning() << Q_FUNC_INFO << "Invalid WinAPI screen state for screen" << i
+						   << "rect=" << screenRect << "imgDataSize=" << expectedBytesSize
+						   << "- clearing screens for reallocation";
+			}
+			return GrabResultError;
+		}
 
-		// Get the actual RGB data and put it into pbPixelsBuff
-		GetBitmapBits( d->hBitmap, (LONG)screen.imgDataSize, (unsigned char*)screen.imgData);
+		SetLastError(ERROR_SUCCESS);
+		if (!BitBlt(d->surface.memDC(), 0, 0, screenRect.width(), screenRect.height(),
+					d->surface.screenDC(), screenRect.left(), screenRect.top(), SRCCOPY)) {
+			const DWORD err = GetLastError();
+			const ULONGLONG nowMs = GetTickCount64();
+			m_lastFailedScreens = currentScreenInfos();
+			freeScreens();
+			m_recovery.recordGrabFailure(nowMs);
+			if (m_recovery.shouldLogError(nowMs)) {
+				qWarning() << Q_FUNC_INFO << "BitBlt failed for screen" << i
+						   << "rect=" << screenRect << "error=" << err
+						   << "- clearing screens for reallocation";
+			}
+			return GrabResultError;
+		}
+
+		// Get the actual RGB data and put it into the screen buffer
+		SetLastError(ERROR_SUCCESS);
+		const LONG expectedBytes = static_cast<LONG>(expectedBytesSize);
+		const LONG copiedBytes = GetBitmapBits(
+			d->surface.bitmap(),
+			expectedBytes,
+			const_cast<unsigned char *>(screen.imgData));
+		if (!WinAPIRecovery::isGetBitmapBitsComplete(copiedBytes, expectedBytesSize)) {
+			const DWORD err = GetLastError();
+			const ULONGLONG nowMs = GetTickCount64();
+			m_lastFailedScreens = currentScreenInfos();
+			freeScreens();
+			m_recovery.recordGrabFailure(nowMs);
+			if (m_recovery.shouldLogError(nowMs)) {
+				qWarning() << Q_FUNC_INFO << "GetBitmapBits failed for screen" << i
+						   << "copied=" << copiedBytes << "expected=" << expectedBytesSize
+						   << "error=" << err << "- clearing screens for reallocation";
+			}
+			return GrabResultError;
+		}
 	}
+
+	if (m_recovery.hasFailure) {
+		DEBUG_LOW_LEVEL << Q_FUNC_INFO << "WinAPI capture recovered after"
+						<< m_recovery.consecutiveFailures << "failure(s)";
+		m_recovery.recordSuccess();
+		m_lastFailedScreens.clear();
+	}
+
 	return GrabResultOk;
 }
 

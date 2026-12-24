@@ -26,22 +26,23 @@
 #pragma once
 
 #include "GrabberBase.hpp"
+#include "WinAPIRecoveryPolicy.hpp"
 #include "../src/enums.hpp"
 
 #ifdef WINAPI_GRAB_SUPPORT
 
-#if defined WINVER && WINVER < 0x0500
+#if defined(WINVER) && WINVER < 0x0600
 #undef WINVER
+#define WINVER 0x0600 /* Windows Vista+ for GetTickCount64() and MonitorFromWindow() */
 #endif
-
-#if !defined WINVER
-#define WINVER 0x0500 /* Windows2000 for MonitorFromWindow(..) func */
+#if defined(_WIN32_WINNT) && _WIN32_WINNT < 0x0600
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
 #endif
-#if !defined NOMINMAX
+#if !defined(NOMINMAX)
 #define NOMINMAX
 #endif
-
-#if !defined WIN32_LEAN_AND_MEAN
+#if !defined(WIN32_LEAN_AND_MEAN)
 #define WIN32_LEAN_AND_MEAN
 #endif
 
@@ -56,19 +57,26 @@ public:
 
 	DECLARE_GRABBER_NAME("WinAPIGrabber")
 
-protected slots:
-	virtual GrabResult grabScreens();
-	virtual bool reallocate(const QList< ScreenInfo > &grabScreens);
+	void startGrabbing() override;
+	void stopGrabbing() override;
 
-	virtual QList< ScreenInfo > * screensWithWidgets(QList< ScreenInfo > * result, const QList<GrabWidget *> &grabWidgets);
+protected slots:
+	virtual GrabResult grabScreens() override;
+	virtual bool reallocate(const QList< ScreenInfo > &grabScreens) override;
+
+	virtual QList< ScreenInfo > * screensWithWidgets(QList< ScreenInfo > * result, const QList<GrabWidget *> &grabWidgets) override;
 
 protected:
+	virtual bool isReallocationNeeded(const QList< ScreenInfo > &grabScreens) const override;
 	void freeScreens();
+	QList< ScreenInfo > currentScreenInfos() const;
 
 protected:
 
 	// Captured screen buffer, contains actual RGB data in reversed order
-	unsigned bytesPerPixel;
+	unsigned bytesPerPixel{0};
+	WinAPIRecovery::RecoveryTracker m_recovery;
+	QList< ScreenInfo > m_lastFailedScreens;
 
 };
 
