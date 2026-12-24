@@ -30,6 +30,7 @@
 
 #include "GrabberBase.hpp"
 #include "GrabManagerPolicy.hpp"
+#include "SystemSession.hpp"
 #include "enums.hpp"
 
 class GrabberContext;
@@ -37,7 +38,6 @@ class TimeEvaluations;
 class D3D10Grabber;
 
 namespace BlueLightReduction { class Client; };
-namespace SystemSession { enum Status : int; };
 
 class GrabManager : public QObject
 {

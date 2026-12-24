@@ -45,22 +45,22 @@ macx {
 #------------------------------------------------------------------------------
 win32:CONFIG(msvc) {
     REPO_ROOT = $$shell_path($$clean_path($$PWD/..))
-    QMAKE_CFLAGS += /experimental:deterministic "\"/pathmap:$${REPO_ROOT}=C:\\src\""
-    QMAKE_CXXFLAGS += /experimental:deterministic "\"/pathmap:$${REPO_ROOT}=C:\\src\""
-    QMAKE_LIBFLAGS += /Brepro
+    QMAKE_CFLAGS_RELEASE += /experimental:deterministic "\"/pathmap:$${REPO_ROOT}=C:\\src\""
+    QMAKE_CXXFLAGS_RELEASE += /experimental:deterministic "\"/pathmap:$${REPO_ROOT}=C:\\src\""
+    QMAKE_LIBFLAGS_RELEASE += /Brepro
     QMAKE_LFLAGS_RELEASE += /Brepro /PDBALTPATH:%_PDB% /INCREMENTAL:NO
 }
 
 unix {
     REPO_ROOT = $$clean_path($$PWD/..)
     equals(MAKEFILE_GENERATOR, XCODE) {
-        QMAKE_CFLAGS += "-ffile-prefix-map=$${REPO_ROOT}=."
-        QMAKE_CXXFLAGS += "-ffile-prefix-map=$${REPO_ROOT}=."
-        macx:QMAKE_LFLAGS += "-Wl,-oso_prefix,$${REPO_ROOT}/"
+        QMAKE_CFLAGS_RELEASE += "-ffile-prefix-map=$${REPO_ROOT}=."
+        QMAKE_CXXFLAGS_RELEASE += "-ffile-prefix-map=$${REPO_ROOT}=."
+        macx:QMAKE_LFLAGS_RELEASE += "-Wl,-oso_prefix,$${REPO_ROOT}/"
     } else {
-        QMAKE_CFLAGS += $$shell_quote("-ffile-prefix-map=$${REPO_ROOT}=.")
-        QMAKE_CXXFLAGS += $$shell_quote("-ffile-prefix-map=$${REPO_ROOT}=.")
-        macx:QMAKE_LFLAGS += $$shell_quote("-Wl,-oso_prefix,$${REPO_ROOT}/")
+        QMAKE_CFLAGS_RELEASE += $$shell_quote("-ffile-prefix-map=$${REPO_ROOT}=.")
+        QMAKE_CXXFLAGS_RELEASE += $$shell_quote("-ffile-prefix-map=$${REPO_ROOT}=.")
+        macx:QMAKE_LFLAGS_RELEASE += $$shell_quote("-Wl,-oso_prefix,$${REPO_ROOT}/")
     }
 }
 

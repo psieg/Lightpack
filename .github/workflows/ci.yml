@@ -32,9 +32,10 @@ jobs:
         working-directory: Software/dist_linux
         run: ./build-in-docker.sh pacman archlinux latest
       - name: Run Tests
+        timeout-minutes: 10
         run: |
           set -xe
-          docker run --rm \
+          docker run --rm --init \
             -v "$GITHUB_WORKSPACE:/Lightpack" \
             --user="$(id -u):$(id -g)" \
             -e QT_QPA_PLATFORM=offscreen \
@@ -42,7 +43,7 @@ jobs:
             -e HOME=/tmp \
             --entrypoint /bin/sh \
             prismatik/archlinux:latest \
-            -c 'TEST_WORKDIR=$(mktemp -d) && cd "$TEST_WORKDIR" && /Lightpack/Software/tests/bin/LightpackTests'
+            -c 'TEST_WORKDIR=$(mktemp -d) && cd "$TEST_WORKDIR" && exec /Lightpack/Software/tests/bin/LightpackTests'
       - name: Check Package
         run: |
           set -xe
@@ -101,10 +102,11 @@ jobs:
         working-directory: Software/dist_linux
         run: ./build-in-docker.sh dpkg ${{ matrix.os }}
       - name: Run Tests
+        timeout-minutes: 10
         run: |
           set -xe
           set -- ${{ matrix.os }}
-          docker run --rm \
+          docker run --rm --init \
             -v "$GITHUB_WORKSPACE:/Lightpack" \
             --user="$(id -u):$(id -g)" \
             -e QT_QPA_PLATFORM=offscreen \
@@ -112,7 +114,7 @@ jobs:
             -e HOME=/tmp \
             --entrypoint /bin/sh \
             "prismatik/$1:$2" \
-            -c 'TEST_WORKDIR=$(mktemp -d) && cd "$TEST_WORKDIR" && /Lightpack/Software/tests/bin/LightpackTests'
+            -c 'TEST_WORKDIR=$(mktemp -d) && cd "$TEST_WORKDIR" && exec /Lightpack/Software/tests/bin/LightpackTests'
       - name: Check Package
         run: |
           set -xe
@@ -229,6 +231,7 @@ jobs:
           call scripts\win32\generate_sln.bat
           MSBuild.exe Lightpack.sln /p:Configuration=Release
       - name: Run Tests
+        timeout-minutes: 10
         shell: cmd
         run: |
           set PATH=%QT_ROOT_DIR%\bin;%PATH%
@@ -239,10 +242,20 @@ jobs:
             echo LightpackTests.exe not found at %TEST_EXE%
             exit /b 1
           )
+          if "%RUNNER_TEMP%"=="" (
+            echo RUNNER_TEMP is not set
+            exit /b 1
+          )
           set TEST_WORKDIR=%RUNNER_TEMP%\lightpack-tests
-          if exist "%TEST_WORKDIR%" rmdir /s /q "%TEST_WORKDIR%"
-          mkdir "%TEST_WORKDIR%"
-          pushd "%TEST_WORKDIR%"
+          if exist "%TEST_WORKDIR%" (
+            rmdir /s /q "%TEST_WORKDIR%" || exit /b 1
+          )
+          if exist "%TEST_WORKDIR%" (
+            echo Failed to remove stale %TEST_WORKDIR%
+            exit /b 1
+          )
+          mkdir "%TEST_WORKDIR%" || exit /b 1
+          pushd "%TEST_WORKDIR%" || exit /b 1
           "%TEST_EXE%"
           set TEST_RC=%ERRORLEVEL%
           popd
@@ -428,6 +441,7 @@ jobs:
           env TZ=UTC touch -h -t "$TOUCH_TS" "$DMG_STAGE"
           hdiutil create -volname Prismatik -srcfolder "$DMG_STAGE" -ov -format UDZO bin/Prismatik.dmg
       - name: Run Tests
+        timeout-minutes: 10
         run: |
           set -xe
           TEST_EXE="$PWD/tests/bin/LightpackTests"
@@ -485,6 +499,7 @@ jobs:
           qmake6 -r CONFIG+=sanitizers
           make sub-tests -j$(nproc)
       - name: Run Tests (ASan + UBSan)
+        timeout-minutes: 10
         run: |
           set -xe
           TEST_EXE="$PWD/tests/bin/LightpackTests"
@@ -492,7 +507,7 @@ jobs:
           trap 'rm -rf "$TEST_WORKDIR"' EXIT
           cd "$TEST_WORKDIR"
           QT_QPA_PLATFORM=offscreen \
-          HOME=/tmp \
+          HOME="$TEST_WORKDIR" \
           ASAN_OPTIONS=halt_on_error=1:detect_stack_use_after_return=1:strict_string_checks=1:check_initialization_order=1:strict_init_order=1:detect_leaks=1 \
           UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
           "$TEST_EXE"

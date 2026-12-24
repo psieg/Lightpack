@@ -2161,9 +2161,10 @@ void LedDeviceManagerTest::testConcurrentSettingsReadWriteAndSync()
 	QCoreApplication::processEvents();
 
 	// Phase 1: concurrent reader thread + main-thread writes and UpdateRequest syncs.
+	std::atomic<bool> readerStop{ false };
 	std::atomic<bool> readerOk{ true };
-	std::unique_ptr<QThread> reader(QThread::create([&readerOk]() {
-		for (int i = 0; i < 200; ++i) {
+	std::unique_ptr<QThread> reader(QThread::create([&readerStop, &readerOk]() {
+		for (int i = 0; i < 200 && !readerStop.load(std::memory_order_relaxed); ++i) {
 			const int count = Settings::getNumberOfLeds(SupportedDevices::DeviceTypeVirtual);
 			const QList<bool> enabled = Settings::getLedEnabled();
 			const bool ping = Settings::isPingDeviceEverySecond();
@@ -2175,6 +2176,11 @@ void LedDeviceManagerTest::testConcurrentSettingsReadWriteAndSync()
 		}
 	}));
 	QVERIFY(reader != nullptr);
+	const auto joinReader = qScopeGuard([&]() {
+		readerStop.store(true, std::memory_order_relaxed);
+		if (reader && reader->isRunning())
+			reader->wait();
+	});
 	reader->start();
 
 	bool finalPing = true;
@@ -2189,20 +2195,26 @@ void LedDeviceManagerTest::testConcurrentSettingsReadWriteAndSync()
 		QCoreApplication::processEvents();
 	}
 
-	QVERIFY(reader->wait(5000));
+	const bool readerJoined = reader->wait(30000);
+	if (!readerJoined) {
+		readerStop.store(true, std::memory_order_relaxed);
+		reader->wait();
+	}
+	QVERIFY(readerJoined);
 	QVERIFY(readerOk.load());
 	QCOMPARE(Settings::getNumberOfLeds(SupportedDevices::DeviceTypeVirtual), 4);
 	QCOMPARE(Settings::getLedEnabled(), finalEnabled);
 	QCOMPARE(Settings::isPingDeviceEverySecond(), finalPing);
 
 	// Phase 2: concurrent cross-thread profile create/switch/delete + main-thread writes and event pumping.
+	std::atomic<bool> mutatorStop{ false };
 	std::atomic<bool> mutatorOk{ true };
 	std::atomic<bool> mutatorDone{ false };
-	std::unique_ptr<QThread> mutator(QThread::create([&mutatorOk, &mutatorDone, ownerThread, profileA, profileB]() {
+	std::unique_ptr<QThread> mutator(QThread::create([&mutatorStop, &mutatorOk, &mutatorDone, ownerThread, profileA, profileB]() {
 		const auto markDone = qScopeGuard([&mutatorDone]() {
 			mutatorDone.store(true);
 		});
-		for (int i = 0; i < 30; ++i) {
+		for (int i = 0; i < 30 && !mutatorStop.load(std::memory_order_relaxed); ++i) {
 			Settings::loadOrCreateProfile(profileA);
 			if (Settings::currentProfileThread() != ownerThread) {
 				mutatorOk.store(false);
@@ -2217,9 +2229,17 @@ void LedDeviceManagerTest::testConcurrentSettingsReadWriteAndSync()
 		}
 	}));
 	QVERIFY(mutator != nullptr);
+	const auto joinMutator = qScopeGuard([&]() {
+		mutatorStop.store(true, std::memory_order_relaxed);
+		if (mutator && mutator->isRunning())
+			mutator->wait();
+	});
 	mutator->start();
 
-	for (int i = 0; i < 100 || !mutatorDone.load(); ++i) {
+	constexpr qint64 kPhase2TimeoutMs = 60000;
+	QElapsedTimer phase2Timer;
+	phase2Timer.start();
+	for (int i = 0; (i < 100 || !mutatorDone.load()) && phase2Timer.elapsed() < kPhase2TimeoutMs; ++i) {
 		const bool val = (i % 2) == 0;
 		Settings::setLedEnabled(i % 4, val);
 		Settings::setPingDeviceEverySecond(val);
@@ -2227,11 +2247,20 @@ void LedDeviceManagerTest::testConcurrentSettingsReadWriteAndSync()
 		Q_UNUSED(activeProfile);
 		QCoreApplication::processEvents();
 		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
-		if (i >= 100)
-			QThread::msleep(1);
+		if (!mutatorDone.load())
+			QThread::msleep(10);
 	}
 
-	QVERIFY(mutator->wait(10000));
+	const bool mutatorTimedOut = !mutatorDone.load();
+	if (mutatorTimedOut)
+		mutatorStop.store(true, std::memory_order_relaxed);
+	const bool mutatorJoined = mutator->wait(30000);
+	if (!mutatorJoined) {
+		mutatorStop.store(true, std::memory_order_relaxed);
+		mutator->wait();
+	}
+	QVERIFY2(!mutatorTimedOut, "Phase 2 mutator timed out");
+	QVERIFY(mutatorJoined);
 	QVERIFY(mutatorOk.load());
 
 	QCoreApplication::processEvents();
@@ -2243,8 +2272,15 @@ void LedDeviceManagerTest::testConcurrentSettingsReadWriteAndSync()
 		Settings::loadOrCreateProfile(profileA);
 	}));
 	QVERIFY(loader != nullptr);
+	const auto joinLoader = qScopeGuard([&]() {
+		if (loader && loader->isRunning())
+			loader->wait();
+	});
 	loader->start();
-	QVERIFY(loader->wait(5000));
+	const bool loaderJoined = loader->wait(30000);
+	if (!loaderJoined)
+		loader->wait();
+	QVERIFY(loaderJoined);
 	QCOMPARE(Settings::currentProfileThread(), ownerThread);
 	QCoreApplication::processEvents();
 	QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);

@@ -40,9 +40,7 @@
 #include <atomic>
 #include <memory>
 
-namespace SystemSession {
-	enum Status : int;
-};
+#include "SystemSession.hpp"
 enum DDuplGrabberThreadCommand
 {
 	Exit,

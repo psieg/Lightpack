@@ -31,11 +31,9 @@
 
 #include "enums.hpp"
 #include "AbstractLedDevice.hpp"
+#include "SystemSession.hpp"
 
 class QTimer;
-namespace SystemSession {
-	enum Status : int;
-};
 /*!
 	This class creates \a ILedDevice implementations and manages them after.
 	It is always better way to interact with ILedDevice through \code LedDeviceManager \endcode.

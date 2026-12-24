@@ -25,6 +25,9 @@
 #include <cstdint>
 
 #include <QList>
+#include <QMutex>
+#include <QMutexLocker>
+#include <QThread>
 #include <QtTest>
 
 namespace {
@@ -57,14 +60,17 @@ class ScopedMessageCapture
 {
 public:
 	ScopedMessageCapture()
-		: m_previousInstance(s_activeInstance)
-		, m_previousHandler(qInstallMessageHandler(&ScopedMessageCapture::handleMessage))
+		: m_captureThread(QThread::currentThread())
 	{
+		QMutexLocker locker(&mutex());
+		m_previousInstance = s_activeInstance;
 		s_activeInstance = this;
+		m_previousHandler = qInstallMessageHandler(&ScopedMessageCapture::handleMessage);
 	}
 
 	~ScopedMessageCapture()
 	{
+		QMutexLocker locker(&mutex());
 		qInstallMessageHandler(m_previousHandler);
 		s_activeInstance = m_previousInstance;
 	}
@@ -72,20 +78,36 @@ public:
 	ScopedMessageCapture(const ScopedMessageCapture&) = delete;
 	ScopedMessageCapture& operator=(const ScopedMessageCapture&) = delete;
 
-	const QList<CapturedMessage>& messages() const
+	QList<CapturedMessage> messages() const
 	{
+		QMutexLocker locker(&mutex());
 		return m_messages;
 	}
 
 private:
-	static void handleMessage(QtMsgType type, const QMessageLogContext& context, const QString& msg)
+	static QMutex& mutex()
 	{
-		Q_UNUSED(context);
-		if (s_activeInstance != nullptr) {
-			s_activeInstance->m_messages.append({type, msg});
-		}
+		static QMutex s_mutex;
+		return s_mutex;
 	}
 
+	static void handleMessage(QtMsgType type, const QMessageLogContext& context, const QString& msg)
+	{
+		QtMessageHandler forward = nullptr;
+		{
+			QMutexLocker locker(&mutex());
+			if (s_activeInstance != nullptr && QThread::currentThread() == s_activeInstance->m_captureThread) {
+				s_activeInstance->m_messages.append({type, msg});
+				return;
+			}
+			if (s_activeInstance != nullptr)
+				forward = s_activeInstance->m_previousHandler;
+		}
+		if (forward != nullptr)
+			forward(type, context, msg);
+	}
+
+	const QThread* m_captureThread = nullptr;
 	ScopedMessageCapture* m_previousInstance = nullptr;
 	QtMessageHandler m_previousHandler = nullptr;
 	QList<CapturedMessage> m_messages;
