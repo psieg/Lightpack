@@ -100,6 +100,8 @@ double MacOSGrabberBase::getDisplayScalingRatio(const CGDirectDisplayID display)
 	const double scaledWidth = static_cast<double>(CGDisplayModeGetWidth(mode));
 	const double realWidth = static_cast<double>(CGDisplayModeGetPixelWidth(mode));
 	CGDisplayModeRelease(mode);
+	if (scaledWidth <= 0.0 || realWidth <= 0.0)
+		return 1.0;
 	return (realWidth / scaledWidth);
 }
 
@@ -134,6 +136,18 @@ QList<ScreenInfo>* MacOSGrabberBase::screensWithWidgets(
 		qCritical() << "couldn't get active displays, error code " << QString::number(err, 16);
 	}
 	return result;
+}
+
+bool MacOSGrabberBase::isReallocationNeeded(const QList<ScreenInfo> &grabScreens) const
+{
+	if (GrabberBase::isReallocationNeeded(grabScreens))
+		return true;
+
+	for (int i = 0; i < grabScreens.size(); ++i) {
+		if (grabScreens[i].handle != _screensWithWidgets[i].screenInfo.handle)
+			return true;
+	}
+	return false;
 }
 
 bool MacOSGrabberBase::reallocate(const QList<ScreenInfo> &screens)

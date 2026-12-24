@@ -20,6 +20,7 @@
 #include "SessionStateTrackerTest.hpp"
 #include "DDuplRecoveryTest.hpp"
 #include "X11GrabberRecoveryTest.hpp"
+#include "MacOSAVRecoveryTest.hpp"
 #include "HdrToneMappingTest.hpp"
 #include "WinNightLightParserTest.hpp"
 #include "debug.h"
@@ -60,6 +61,7 @@ int main(int argc, char *argv[])
 	tests.append(new SessionStateTrackerTest());
 	tests.append(new DDuplRecoveryTest());
 	tests.append(new X11GrabberRecoveryTest());
+	tests.append(new MacOSAVRecoveryTest());
 	tests.append(new HdrToneMappingTest());
 	tests.append(new WinNightLightParserTest());
 #if !defined(Q_OS_WIN) && !defined(Q_OS_MACOS) && defined(PULSEAUDIO_SUPPORT)

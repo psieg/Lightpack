@@ -36,7 +36,7 @@ class MacOSGrabberBase : public GrabberBase
 {
 public:
 	MacOSGrabberBase(QObject * parent, GrabberContext * grabberContext);
-	virtual ~MacOSGrabberBase();
+	~MacOSGrabberBase() override;
 	struct MacOSScreenData
 	{
 		MacOSScreenData() = default;
@@ -45,19 +45,20 @@ public:
 	static double getDisplayScalingRatio(CGDirectDisplayID display);
 	static double getDisplayRefreshRate(CGDirectDisplayID display);
 protected slots:
-	virtual QList< ScreenInfo > * screensWithWidgets(QList< ScreenInfo > * result, const QList<GrabWidget *> &grabWidgets);
-	virtual GrabResult grabScreens();
-	virtual bool reallocate(const QList<ScreenInfo> &screens);
+	QList< ScreenInfo > * screensWithWidgets(QList< ScreenInfo > * result, const QList<GrabWidget *> &grabWidgets) override;
+	GrabResult grabScreens() override;
+	bool reallocate(const QList<ScreenInfo> &screens) override;
 protected:
+	bool isReallocationNeeded(const QList<ScreenInfo> &grabScreens) const override;
 	static bool allocateScreenBuffer(const ScreenInfo& screen, GrabbedScreen& grabScreen);
 	static bool getScreenInfoFromRect(const CGDirectDisplayID display, const QList<GrabWidget *>& grabWidgets, ScreenInfo& screenInfo);
+	void freeScreens();
+	virtual void freeScreenImageData(GrabbedScreen& screen);
 #ifndef QT_NO_DEBUG
 	static void saveGrabbedScreenToBMP(const GrabbedScreen& screen);
 #endif // QT_NO_DEBUG
 private:
-	void freeScreens();
 	virtual GrabResult grabDisplay(CGDirectDisplayID display, GrabbedScreen& screen) = 0;
-	virtual void freeScreenImageData(GrabbedScreen& screen);
 };
 
 #endif // MAC_OS_XX_GRAB_SUPPORT
