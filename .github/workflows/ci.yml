@@ -381,7 +381,7 @@ jobs:
 
   build-macos:
     name: macOS Build
-    runs-on: macos-15-intel
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v7
       - name: Select Latest Xcode
