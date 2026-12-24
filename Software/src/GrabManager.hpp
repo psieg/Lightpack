@@ -29,6 +29,7 @@
 #include <QHash>
 
 #include "GrabberBase.hpp"
+#include "GrabManagerPolicy.hpp"
 #include "enums.hpp"
 
 class GrabberContext;
@@ -88,8 +89,8 @@ private slots:
 	void handleGrabbedColors();
 	void timeoutFakeGrab();
 	void timeoutUpdateFPS();
-	void pauseWhileResizeOrMoving();
-	void resumeAfterResizeOrMoving();
+	void pauseWhileResizeOrMoving(int widgetId);
+	void resumeAfterResizeOrMoving(int widgetId);
 	void onFrameGrabAttempted(GrabResult result);
 	void updateScreenGeometry();
 	void onScreenAdded(QScreen* screen);
@@ -114,12 +115,12 @@ private:
 
 private:
 	QList<GrabberBase*> m_grabbers;
-	GrabberBase *m_grabber;
+	GrabberBase *m_grabber{ nullptr };
 	QHash<const QScreen*, QRect> m_lastScreenGeometry;
 	QList<QMetaObject::Connection> m_screenConnections;
 
 #ifdef D3D10_GRAB_SUPPORT
-	D3D10Grabber *m_d3d10Grabber;
+	D3D10Grabber *m_d3d10Grabber{ nullptr };
 #endif
 
 	BlueLightReduction::Client* m_blueLightClient;
@@ -138,7 +139,7 @@ private:
 	QRect m_screenSavedRect;
 	int m_screenSavedIndex;
 
-	bool m_isPauseGrabWhileResizeOrMoving;
+	GrabManagerPolicy::DragPauseTracker m_dragPauseTracker;
 	bool m_isSendDataOnlyIfColorsChanged;
 	bool m_avgColorsOnAllLeds;
 	bool m_isGrabbingStarted{ false };

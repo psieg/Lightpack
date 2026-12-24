@@ -94,7 +94,7 @@ GrabManager::GrabManager(QWidget *parent) : QObject(parent)
 	m_timerFakeGrab->setSingleShot(false);
 	m_timerFakeGrab->setInterval(FAKE_GRAB_INTERVAL);
 
-	m_isPauseGrabWhileResizeOrMoving = false;
+	m_dragPauseTracker.reset();
 	m_isGrabWidgetsVisible = false;
 	m_isGrabbingStarted = false;
 	m_isScreenResizePending = false;
@@ -119,19 +119,22 @@ GrabManager::~GrabManager()
 {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO;
 
+	if (m_grabber != NULL && m_grabber->isGrabbingStarted())
+		m_grabber->stopGrabbing();
 	m_grabber = NULL;
+
+#ifdef D3D10_GRAB_SUPPORT
+	if (m_d3d10Grabber != NULL) {
+		m_d3d10Grabber->disconnect(this);
+		if (m_d3d10Grabber->isGrabbingStarted())
+			m_d3d10Grabber->stopGrabbing();
+		delete m_d3d10Grabber;
+		m_d3d10Grabber = NULL;
+	}
+#endif
+
 	delete m_timerFakeGrab;
 	delete m_timerUpdateFPS;
-
-	if (m_blueLightClient)
-		delete m_blueLightClient;
-
-	for (int i = 0; i < m_ledWidgets.size(); i++)
-	{
-		delete m_ledWidgets[i];
-	}
-
-	m_ledWidgets.clear();
 
 	for (int i = 0; i < m_grabbers.size(); i++)
 		if (m_grabbers[i]){
@@ -142,10 +145,16 @@ GrabManager::~GrabManager()
 
 	m_grabbers.clear();
 
-#ifdef D3D10_GRAB_SUPPORT
-	delete m_d3d10Grabber;
-	m_d3d10Grabber = NULL;
-#endif
+	if (m_blueLightClient)
+		delete m_blueLightClient;
+
+	m_dragPauseTracker.reset();
+	for (int i = 0; i < m_ledWidgets.size(); i++)
+	{
+		delete m_ledWidgets[i];
+	}
+
+	m_ledWidgets.clear();
 
 	delete m_grabberContext;
 }
@@ -159,22 +168,26 @@ bool GrabManager::shouldGrab() const
 
 bool GrabManager::updateGrabberRunningState()
 {
-	const bool shouldRun = shouldGrab();
-
-	if (shouldRun) {
-		if (m_grabber != NULL) {
-			if (!m_timerUpdateFPS->isActive())
-				m_timerUpdateFPS->start();
+	const bool hasPrimary = (m_grabber != NULL);
+	const bool primaryRunning = hasPrimary && m_grabber->isGrabbingStarted();
 #ifdef D3D10_GRAB_SUPPORT
-			if (m_d3d10Grabber != NULL && m_d3d10Grabber->isGrabbingStarted())
-				; // D3D10Grabber owns capture while a fullscreen DX10/11 app is active
-			else if (!m_grabber->isGrabbingStarted())
-				m_grabber->startGrabbing();
+	const bool hasD3d10 = (m_d3d10Grabber != NULL);
+	const bool d3d10Running = hasD3d10 && m_d3d10Grabber->isGrabbingStarted();
 #else
-			if (!m_grabber->isGrabbingStarted())
-				m_grabber->startGrabbing();
+	const bool hasD3d10 = false;
+	const bool d3d10Running = false;
 #endif
-		}
+
+	const GrabManagerPolicy::RunningStatePlan plan = GrabManagerPolicy::planRunningState(
+		shouldGrab(), hasPrimary, primaryRunning, hasD3d10, d3d10Running);
+
+	if (!plan.stopTimers) {
+		if (plan.startFpsTimer && !m_timerUpdateFPS->isActive())
+			m_timerUpdateFPS->start();
+		if (plan.stopPrimary && m_grabber != NULL)
+			m_grabber->stopGrabbing();
+		if (plan.startPrimary && m_grabber != NULL)
+			m_grabber->startGrabbing();
 		return false;
 	}
 
@@ -184,12 +197,12 @@ bool GrabManager::updateGrabberRunningState()
 	m_timerFakeGrab->stop();
 	m_grabCountThisInterval = 0;
 	m_grabCountLastInterval = 0;
-	if (m_grabber != NULL && m_grabber->isGrabbingStarted()) {
+	if (plan.stopPrimary && m_grabber != NULL) {
 		wasRunning = true;
 		m_grabber->stopGrabbing();
 	}
 #ifdef D3D10_GRAB_SUPPORT
-	if (m_d3d10Grabber != NULL && m_d3d10Grabber->isGrabbingStarted()) {
+	if (plan.stopD3d10 && m_d3d10Grabber != NULL) {
 		wasRunning = true;
 		m_d3d10Grabber->stopGrabbing();
 	}
@@ -204,6 +217,7 @@ void GrabManager::start(bool isGrabEnabled)
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << isGrabEnabled;
 
 	clearColorsNew();
+	m_dragPauseTracker.reset();
 
 	m_isGrabbingStarted = isGrabEnabled;
 	m_isGrabbingSuspendedDueToDeviceError = false; // Don't restart after device recovery if the user stopped
@@ -220,6 +234,11 @@ void GrabManager::setSessionPaused(bool isPaused)
 
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << isPaused;
 	m_isGrabbingPausedBySession = isPaused;
+	if (isPaused) {
+		for (int i = 0; i < m_ledWidgets.size(); i++)
+			m_ledWidgets[i]->cancelResizeOrMove();
+	}
+	m_dragPauseTracker.reset();
 	clearColorsNew();
 	updateGrabberRunningState();
 }
@@ -252,48 +271,44 @@ void GrabManager::onGrabberTypeChanged(const Grab::GrabberType grabberType)
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << grabberType;
 	QApplication::setOverrideCursor(Qt::WaitCursor);
 
-	bool isStartNeeded = false;
-	if (m_grabber != NULL) {
-		isStartNeeded = m_grabber->isGrabbingStarted();
-#ifdef D3D10_GRAB_SUPPORT
-		isStartNeeded = isStartNeeded || (m_d3d10Grabber != NULL && m_d3d10Grabber->isGrabbingStarted());
-#endif
+	if (m_grabber != NULL && m_grabber->isGrabbingStarted()) {
 		m_grabber->stopGrabbing();
 	}
 
 	m_grabber = queryGrabber(grabberType);
-
-	if (isStartNeeded && shouldGrab()) {
-#ifdef D3D10_GRAB_SUPPORT
-		if (m_d3d10Grabber != NULL && Settings::isDx1011GrabberEnabled())
-			m_d3d10Grabber->startGrabbing();
-		else
-			m_grabber->startGrabbing();
-#else
-		m_grabber->startGrabbing();
-#endif
-	}
+	updateGrabberRunningState();
 
 	QApplication::restoreOverrideCursor();
 }
 
 void GrabManager::onGrabberStateChangeRequested(bool isStartRequested) {
 #ifdef D3D10_GRAB_SUPPORT
-	D3D10Grabber *grabber = static_cast<D3D10Grabber *>(sender());
-	if (grabber != m_grabber) {
-		if (isStartRequested) {
-			if (shouldGrab() && Settings::isDx1011GrabberEnabled()) {
-				m_grabber->stopGrabbing();
-				grabber->startGrabbing();
-				grabber->setGrabInterval(Settings::getGrabSlowdown());
-			}
-		} else {
+	D3D10Grabber *grabber = qobject_cast<D3D10Grabber *>(sender());
+	if (grabber == nullptr || grabber != m_d3d10Grabber) {
+		qWarning() << Q_FUNC_INFO << "ignoring state change request from unknown or stale grabber";
+		return;
+	}
+
+	const GrabManagerPolicy::D3d10HandoffAction action =
+		GrabManagerPolicy::planD3d10Handoff(
+			isStartRequested,
+			shouldGrab(),
+			Settings::isDx1011GrabberEnabled(),
+			grabber != nullptr);
+
+	switch (action) {
+	case GrabManagerPolicy::D3d10HandoffAction::StartD3d10AndReconcile:
+		grabber->setGrabInterval(Settings::getGrabSlowdown());
+		grabber->startGrabbing();
+		updateGrabberRunningState();
+		break;
+	case GrabManagerPolicy::D3d10HandoffAction::StopD3d10AndReconcile:
+		if (grabber->isGrabbingStarted())
 			grabber->stopGrabbing();
-			if (shouldGrab())
-				m_grabber->startGrabbing();
-		}
-	} else {
-		qCritical() << Q_FUNC_INFO << " there is no grabber to take control by some reason";
+		updateGrabberRunningState();
+		break;
+	case GrabManagerPolicy::D3d10HandoffAction::Ignore:
+		break;
 	}
 #else
 	Q_UNUSED(isStartRequested)
@@ -307,6 +322,10 @@ void GrabManager::onGrabSlowdownChanged(int ms)
 		m_grabber->setGrabInterval(ms);
 	else
 		qWarning() << Q_FUNC_INFO << "trying to change grab slowdown while there is no grabber";
+#ifdef D3D10_GRAB_SUPPORT
+	if (m_d3d10Grabber)
+		m_d3d10Grabber->setGrabInterval(ms);
+#endif
 }
 
 void GrabManager::onGrabAvgColorsEnabledChanged(bool state)
@@ -426,6 +445,9 @@ void GrabManager::setVisibleLedWidgets(bool state)
 			m_ledWidgets[i]->hide();
 		}
 	}
+
+	if (!state)
+		m_dragPauseTracker.reset();
 }
 
 void GrabManager::setColoredLedWidgets(bool state)
@@ -467,7 +489,7 @@ void GrabManager::handleGrabbedColors()
 
 	// Temporary switch off updating colors
 	// if one of LED widgets resizing or moving
-	if (m_isPauseGrabWhileResizeOrMoving)
+	if (m_dragPauseTracker.isPaused())
 	{
 		return;
 	}
@@ -568,16 +590,16 @@ void GrabManager::timeoutUpdateFPS()
 	m_grabCountThisInterval = 0;
 }
 
-void GrabManager::pauseWhileResizeOrMoving()
+void GrabManager::pauseWhileResizeOrMoving(int widgetId)
 {
-	DEBUG_MID_LEVEL << Q_FUNC_INFO;
-	m_isPauseGrabWhileResizeOrMoving = true;
+	DEBUG_MID_LEVEL << Q_FUNC_INFO << widgetId;
+	m_dragPauseTracker.onResizeOrMoveStarted(widgetId);
 }
 
-void GrabManager::resumeAfterResizeOrMoving()
+void GrabManager::resumeAfterResizeOrMoving(int widgetId)
 {
-	DEBUG_MID_LEVEL << Q_FUNC_INFO;
-	m_isPauseGrabWhileResizeOrMoving = false;
+	DEBUG_MID_LEVEL << Q_FUNC_INFO << widgetId;
+	m_dragPauseTracker.onResizeOrMoveCompleted(widgetId);
 }
 
 void GrabManager::updateScreenGeometry()
@@ -764,6 +786,9 @@ void GrabManager::reinitDx1011Grabber() {
 	QApplication::setOverrideCursor(Qt::WaitCursor);
 
 	if (m_d3d10Grabber) {
+		m_d3d10Grabber->disconnect(this);
+		if (m_d3d10Grabber->isGrabbingStarted())
+			m_d3d10Grabber->stopGrabbing();
 		delete m_d3d10Grabber;
 		m_d3d10Grabber = NULL;
 	}
@@ -771,8 +796,11 @@ void GrabManager::reinitDx1011Grabber() {
 	if (Settings::isDx1011GrabberEnabled()) {
 		m_d3d10Grabber = static_cast<D3D10Grabber *>(initGrabber(new D3D10Grabber(NULL, m_grabberContext, &GetMainWindowHandle, Settings::isDx9GrabbingEnabled())));
 		connect(m_d3d10Grabber, &D3D10Grabber::grabberStateChangeRequested, this, &GrabManager::onGrabberStateChangeRequested);
+		m_d3d10Grabber->setGrabInterval(Settings::getGrabSlowdown());
 		m_d3d10Grabber->init();
 	}
+
+	updateGrabberRunningState();
 
 	QApplication::restoreOverrideCursor();
 }
@@ -790,7 +818,8 @@ GrabberBase *GrabManager::queryGrabber(Grab::GrabberType grabberType)
 		result = m_grabbers[Grab::GrabberTypeQt];
 	}
 
-	result->setGrabInterval(Settings::getGrabSlowdown());
+	if (result != NULL)
+		result->setGrabInterval(Settings::getGrabSlowdown());
 
 	return result;
 }
@@ -883,7 +912,10 @@ void GrabManager::initLedWidgets(int numberOfLeds)
 
 		while (diff --> 0)
 		{
-			m_ledWidgets.last()->deleteLater();
+			GrabWidget *widget = m_ledWidgets.last();
+			m_dragPauseTracker.onWidgetRemoved(widget->getId());
+			widget->hide();
+			widget->deleteLater();
 			m_ledWidgets.removeLast();
 		}
 	}

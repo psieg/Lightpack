@@ -74,6 +74,7 @@ HEADERS += \
     ../grab/include/X11RecoveryPolicy.hpp \
     ../grab/include/MacOSAVRecoveryPolicy.hpp \
     ../grab/include/WinAPIRecoveryPolicy.hpp \
+    ../grab/include/D3D10GrabberPolicy.hpp \
     ../grab/include/HdrToneMapping.hpp \
     ../grab/include/WinNightLightParser.hpp \
     ../math/include/PrismatikMath.hpp \
@@ -96,6 +97,9 @@ HEADERS += \
     ../src/LedDeviceManager.hpp \
     ../src/SystemSession.hpp \
     ../src/SessionStateTracker.hpp \
+    ../src/GrabManagerPolicy.hpp \
+    ../src/GrabWidget.hpp \
+    ../src/GrabConfigWidget.hpp \
     ../src/TimeEvaluations.hpp \
     ../src/WindowsPowerThrottling.hpp \
     ../src/SoundVisualizer.hpp \
@@ -114,6 +118,7 @@ HEADERS += \
     X11GrabberRecoveryTest.hpp \
     MacOSAVRecoveryTest.hpp \
     WinAPIRecoveryTest.hpp \
+    GrabManagerRecoveryTest.hpp \
     HdrToneMappingTest.hpp \
     WinNightLightParserTest.hpp
 
@@ -135,6 +140,8 @@ SOURCES += \
     ../src/LedDeviceWarls.cpp \
     ../src/LedDeviceVirtual.cpp \
     ../src/LedDeviceManager.cpp \
+    ../src/GrabWidget.cpp \
+    ../src/GrabConfigWidget.cpp \
     ../src/TimeEvaluations.cpp \
     ../src/SoundVisualizer.cpp \
     ../src/LiquidColorGenerator.cpp \
@@ -157,9 +164,14 @@ SOURCES += \
     X11GrabberRecoveryTest.cpp \
     MacOSAVRecoveryTest.cpp \
     WinAPIRecoveryTest.cpp \
+    GrabManagerRecoveryTest.cpp \
     HdrToneMappingTest.cpp \
     ../grab/HdrToneMapping.cpp \
     WinNightLightParserTest.cpp
+
+FORMS += \
+    ../src/GrabWidget.ui \
+    ../src/GrabConfigWidget.ui
 
 win32{
     HEADERS += \
@@ -196,12 +208,6 @@ unix:!macx {
         PRE_TARGETDEPS += ../lib/libgrab.a
         INCLUDEPATH    += ./stuff
         LIBS           += -lXext -lX11
-        HEADERS        *= ../src/GrabWidget.hpp \
-                          ../src/GrabConfigWidget.hpp
-        SOURCES        *= ../src/GrabWidget.cpp \
-                          ../src/GrabConfigWidget.cpp
-        FORMS          *= ../src/GrabWidget.ui \
-                          ../src/GrabConfigWidget.ui
     }
 }
 

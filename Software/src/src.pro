@@ -293,6 +293,7 @@ HEADERS += \
     version.h \
     TimeEvaluations.hpp \
     GrabManager.hpp \
+    GrabManagerPolicy.hpp \
     GrabWidget.hpp \
     GrabConfigWidget.hpp \
     debug.h \
