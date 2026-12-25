@@ -251,7 +251,7 @@ jobs:
             rmdir /s /q "%TEST_WORKDIR%" || exit /b 1
           )
           if exist "%TEST_WORKDIR%" (
-            echo Failed to remove stale %TEST_WORKDIR%
+            echo Failed to remove stale "%TEST_WORKDIR%"
             exit /b 1
           )
           mkdir "%TEST_WORKDIR%" || exit /b 1
@@ -451,6 +451,7 @@ jobs:
           DYLD_FRAMEWORK_PATH="$QT_ROOT_DIR/lib" \
           QT_PLUGIN_PATH="$QT_ROOT_DIR/plugins" \
           QT_QPA_PLATFORM=offscreen \
+          HOME="$TEST_WORKDIR" \
           MallocScribble=1 \
           MallocPreScribble=1 \
           MallocGuardEdges=1 \

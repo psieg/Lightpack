@@ -78,22 +78,19 @@ void LightpackApiTest::teardownServer()
 	{
 		disconnect(m_interfaceApi, nullptr, m_little, nullptr);
 	}
-	if (m_apiServer && m_apiServerThread)
+	if (m_apiServer && m_apiServerThread && m_apiServerThread->isRunning())
 	{
-		if (m_apiServerThread->isRunning())
-		{
-			QMetaObject::invokeMethod(m_apiServer, [this]() {
-				m_apiServer->stopListening();
-				QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
-			}, Qt::BlockingQueuedConnection);
-			m_apiServerThread->quit();
-			m_apiServerThread->wait();
-		}
-		delete m_apiServer;
-		m_apiServer = nullptr;
-		delete m_apiServerThread;
-		m_apiServerThread = nullptr;
+		QMetaObject::invokeMethod(m_apiServer, [this]() {
+			m_apiServer->stopListening();
+			QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		}, Qt::BlockingQueuedConnection);
+		m_apiServerThread->quit();
+		m_apiServerThread->wait();
 	}
+	delete m_apiServer;
+	m_apiServer = nullptr;
+	delete m_apiServerThread;
+	m_apiServerThread = nullptr;
 	delete m_interfaceApi;
 	m_interfaceApi = nullptr;
 }

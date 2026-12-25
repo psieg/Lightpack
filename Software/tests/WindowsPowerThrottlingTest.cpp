@@ -23,6 +23,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 
 #include <QList>
 #include <QMutex>
@@ -63,16 +64,20 @@ public:
 		: m_captureThread(QThread::currentThread())
 	{
 		QMutexLocker locker(&mutex());
-		m_previousInstance = s_activeInstance;
-		s_activeInstance = this;
-		m_previousHandler = qInstallMessageHandler(&ScopedMessageCapture::handleMessage);
+		if (stack().isEmpty()) {
+			baseHandler() = qInstallMessageHandler(&ScopedMessageCapture::handleMessage);
+		}
+		stack().append(this);
 	}
 
 	~ScopedMessageCapture()
 	{
 		QMutexLocker locker(&mutex());
-		qInstallMessageHandler(m_previousHandler);
-		s_activeInstance = m_previousInstance;
+		stack().removeOne(this);
+		if (stack().isEmpty()) {
+			qInstallMessageHandler(baseHandler());
+			baseHandler() = nullptr;
+		}
 	}
 
 	ScopedMessageCapture(const ScopedMessageCapture&) = delete;
@@ -91,30 +96,42 @@ private:
 		return s_mutex;
 	}
 
+	static QList<ScopedMessageCapture*>& stack()
+	{
+		static QList<ScopedMessageCapture*> s_stack;
+		return s_stack;
+	}
+
+	static QtMessageHandler& baseHandler()
+	{
+		static QtMessageHandler s_baseHandler = nullptr;
+		return s_baseHandler;
+	}
+
 	static void handleMessage(QtMsgType type, const QMessageLogContext& context, const QString& msg)
 	{
 		QtMessageHandler forward = nullptr;
 		{
 			QMutexLocker locker(&mutex());
-			if (s_activeInstance != nullptr && QThread::currentThread() == s_activeInstance->m_captureThread) {
-				s_activeInstance->m_messages.append({type, msg});
-				return;
+			const QThread* current = QThread::currentThread();
+			for (qsizetype i = stack().size() - 1; i >= 0; --i) {
+				if (stack()[i]->m_captureThread == current) {
+					stack()[i]->m_messages.append({type, msg});
+					return;
+				}
 			}
-			if (s_activeInstance != nullptr)
-				forward = s_activeInstance->m_previousHandler;
+			forward = baseHandler();
 		}
-		if (forward != nullptr)
+		if (forward != nullptr) {
 			forward(type, context, msg);
+		} else if (type >= QtCriticalMsg) {
+			std::fprintf(stderr, "%s\n", qPrintable(msg));
+		}
 	}
 
 	const QThread* m_captureThread = nullptr;
-	ScopedMessageCapture* m_previousInstance = nullptr;
-	QtMessageHandler m_previousHandler = nullptr;
 	QList<CapturedMessage> m_messages;
-	static ScopedMessageCapture* s_activeInstance;
 };
-
-ScopedMessageCapture* ScopedMessageCapture::s_activeInstance = nullptr;
 
 QList<CapturedMessage> captureLogs(const PowerThrottlingResult& result)
 {
