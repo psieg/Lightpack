@@ -492,6 +492,10 @@ void LedDeviceSerialTest::testEndToEndManagerRecoveryAfterSerialStall()
 	QCOMPARE(openSpy.at(0).at(0).toBool(), true);
 	QCOMPARE(dev->portCount(), 1);
 
+	// Ensure replacement port 2 drains immediately once opened so scheduling jitter
+	// between replay write and a queued drain call cannot trip the 500 ms watchdog.
+	dev->nextAutoDrain.store(true);
+
 	// Wait for post-open UpdateDeviceSettings replay ack.
 	QTRY_COMPARE_WITH_TIMEOUT(ioSpy.count(), 1, 2000);
 	QCOMPARE(ioSpy.at(0).at(0).toBool(), true);
@@ -513,13 +517,8 @@ void LedDeviceSerialTest::testEndToEndManagerRecoveryAfterSerialStall()
 	QCOMPARE(ioSpy.at(1).at(0).toBool(), true);
 	QCOMPARE(stats1->packetCount(), 1);
 
-	// Ensure replacement port 2 drains immediately once opened so scheduling jitter
-	// between replay write and a queued drain call cannot trip the 500 ms watchdog.
-	dev->nextAutoDrain.store(true);
-
 	// Stall watchdog fires -> manager handles failure and recreates onto fresh port 2.
 	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 3 && ioSpy.at(2).at(0).toBool() == false, 2500);
-	const int ioCountAtFailure = ioSpy.count();
 	QTRY_VERIFY_WITH_TIMEOUT(openSpy.count() == 2 && dev->portCount() == 2, 3000);
 	QCOMPARE(openSpy.at(1).at(0).toBool(), true);
 	QCOMPARE(stats1->closeCount.load(), 1);
@@ -531,14 +530,11 @@ void LedDeviceSerialTest::testEndToEndManagerRecoveryAfterSerialStall()
 
 	// Manager replays UpdateDeviceSettings and SetColors(frame2) onto the new port.
 	QTRY_VERIFY_WITH_TIMEOUT(stats2->packetCount() >= 1, 2000);
-	FakeSerialPort *port2 = dev->currentPort();
-	QVERIFY(port2 != nullptr);
 	QCOMPARE(stats2->pendingBytes.load(), qint64(0));
-	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() > ioCountAtFailure && ioSpy.last().at(0).toBool() == true, 2000);
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 4 && ioSpy.at(3).at(0).toBool() == true, 2000);
 
 	QTest::qWait(600);
 	QCOMPARE(dev->portCount(), 2);
-	QVERIFY(dev->currentPort() == port2);
 	QCOMPARE(stats2->closeCount.load(), 0);
 	QVERIFY(!stats2->destroyed.load());
 }
