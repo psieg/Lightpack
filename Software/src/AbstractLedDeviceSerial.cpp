@@ -58,6 +58,12 @@ void AbstractLedDeviceSerial::close()
 
 void AbstractLedDeviceSerial::closeSerialPort(bool sendLastWill, bool clearOutput)
 {
+	struct ClosingGuard {
+		bool &flag;
+		explicit ClosingGuard(bool &f) : flag(f) { flag = true; }
+		~ClosingGuard() { flag = false; }
+	} closingGuard(m_isClosing);
+
 	if (m_writeStallTimer)
 		m_writeStallTimer->stop();
 
@@ -111,9 +117,10 @@ bool AbstractLedDeviceSerial::writeColors(const QList<QRgb> &colors, bool force)
 		}
 		m_colorsSaved = colors.mid(0, maxLeds);
 	} else {
-		m_loggedMaxLedsClamp = false;
-		if (&colors != &m_colorsSaved)
+		if (&colors != &m_colorsSaved) {
+			m_loggedMaxLedsClamp = false;
 			m_colorsSaved = colors;
+		}
 	}
 
 	const int ledCount = static_cast<int>(m_colorsSaved.size());
@@ -222,6 +229,18 @@ void AbstractLedDeviceSerial::setColorSequence(const QString &value)
 	setColors(m_colorsSaved);
 }
 
+void AbstractLedDeviceSerial::updateWBAdjustments(const QList<WBAdjustment> &coefs, bool updateColors)
+{
+	const int maxLeds = qMax(0, maxLedsCount());
+	AbstractLedDevice::updateWBAdjustments(coefs.size() > maxLeds ? coefs.mid(0, maxLeds) : coefs, updateColors);
+}
+
+void AbstractLedDeviceSerial::updateLedEnabled(const QList<bool> &enabled, bool updateColors)
+{
+	const int maxLeds = qMax(0, maxLedsCount());
+	AbstractLedDevice::updateLedEnabled(enabled.size() > maxLeds ? enabled.mid(0, maxLeds) : enabled, updateColors);
+}
+
 void AbstractLedDeviceSerial::open()
 {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << sender();
@@ -280,11 +299,13 @@ bool AbstractLedDeviceSerial::openSerialPort(QSerialPort *port)
 	// Ubuntu 10.04: on every second attempt to open the device leads to failure
 	if (!ok) {
 		qWarning() << Q_FUNC_INFO << "Serial device" << port->portName()
-				   << "open fail, will retry. Error" << static_cast<int>(port->error())
+				   << "open fail, will retry. Error" << static_cast<int>(serialPortError(port))
 				   << port->errorString();
 		// Try one more time
 		port->open(QIODevice::WriteOnly);
 		ok = port->isOpen();
+		if (ok)
+			clearSerialError(port);
 	}
 
 	return ok;
@@ -450,7 +471,12 @@ void AbstractLedDeviceSerial::handleSerialFailure(const QString &reason)
 
 void AbstractLedDeviceSerial::confirmTxIfNeeded()
 {
-	if (m_confirmedTxSinceOpen)
+	if (m_confirmedTxSinceOpen || m_isClosing || m_colorsSaved.isEmpty())
+		return;
+	if (m_serialDevice == nullptr || !m_serialDevice->isOpen())
+		return;
+	const QSerialPort::SerialPortError err = serialPortError(m_serialDevice);
+	if (err != QSerialPort::NoError && err != QSerialPort::TimeoutError)
 		return;
 	m_confirmedTxSinceOpen = true;
 	emit ioDeviceSuccess(true);

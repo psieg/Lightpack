@@ -519,14 +519,11 @@ void LedDeviceManager::onCommandSucceeded()
 	m_inFlightCmd.reset();
 
 	// For async serial devices, defer outbound ioDeviceSuccess(true) until real TX
-	// bytes drain — except when no frame or off command is saved/pending yet (e.g.
-	// initial startup where GrabManager suspended on device error and needs
-	// ioDeviceSuccess(true) to send its first frame, without resetting backoff).
-	const bool hasPendingOrSavedFrame = m_isColorsSaved
-		|| m_backlightStatus == Backlight::StatusOff
-		|| m_cmdQueue.contains(LedDeviceCommands::SetColors)
-		|| m_cmdQueue.contains(LedDeviceCommands::OffLeds);
-	if (!awaitAsyncIo || !hasPendingOrSavedFrame)
+	// bytes drain — except when no non-empty frame is saved yet (e.g. initial startup,
+	// startup-error -> lock -> reconnect, or 0-LED config, where GrabManager/SettingsWindow
+	// must not stay stranded, while still keeping m_failedCreationAttempts un-reset).
+	const bool hasSavedNonEmptyFrame = m_isColorsSaved && !m_savedColors.isEmpty();
+	if (!awaitAsyncIo || !hasSavedNonEmptyFrame)
 		emit ioDeviceSuccess(true);
 
 	cmdQueueProcessNext();

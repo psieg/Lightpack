@@ -9,6 +9,7 @@
 #include <QThread>
 #include <QTimer>
 #include <QtTest>
+#include <algorithm>
 
 #include "../src/Settings.hpp"
 #include "../src/SystemSession.hpp"
@@ -32,6 +33,10 @@ FakeSerialPort::~FakeSerialPort()
 
 bool FakeSerialPort::open(OpenMode mode)
 {
+	if (failFirstOpenOnly.exchange(false)) {
+		setSimulatedError(QSerialPort::PermissionError, QStringLiteral("simulated transient open fail"));
+		return false;
+	}
 	if (!allowOpen.load())
 		return false;
 	return QIODevice::open(mode);
@@ -154,6 +159,7 @@ QSerialPort *TestableAdalightDevice::createSerialPort()
 	auto stats = std::make_shared<FakePortStats>();
 	auto *port = new FakeSerialPort(stats, this);
 	port->allowOpen.store(nextAllowOpen.load());
+	port->failFirstOpenOnly.store(nextFailFirstOpenOnly.exchange(false));
 	port->autoDrain.store(nextAutoDrain.load());
 	port->emitErrorOnWrite.store(nextEmitErrorOnWrite.load());
 	port->writeErrorToEmit.store(nextWriteError.load());
@@ -298,6 +304,7 @@ QSerialPort *TestableArdulightDevice::createSerialPort()
 	auto stats = std::make_shared<FakePortStats>();
 	auto *port = new FakeSerialPort(stats, this);
 	port->allowOpen.store(nextAllowOpen.load());
+	port->autoDrain.store(nextAutoDrain.load());
 	QMutexLocker locker(&m_portsMutex);
 	m_createdPorts.append(port);
 	m_portStats.append(std::move(stats));
@@ -1009,12 +1016,6 @@ void LedDeviceSerialTest::testConfigureDtrAndRtsBehavior()
 
 void LedDeviceSerialTest::testSustainedPostOpenSerialFailurePreservesBackoffAndPreventsFlapping()
 {
-	struct FailureEvent {
-		bool ok;
-		int failedAttempts;
-		int recreateIntervalMs;
-	};
-
 	// Subtest A: immediate async UnknownError in writeData() returning maxSize.
 	{
 		auto *dev = new TestableAdalightDevice(QStringLiteral("COM50"), 115200);
@@ -1022,50 +1023,56 @@ void LedDeviceSerialTest::testSustainedPostOpenSerialFailurePreservesBackoffAndP
 		SerialTestLedDeviceManager mgr(dev);
 		mgr.m_cmdTimeoutMs = 2500;
 
-		QList<FailureEvent> events;
-		connect(&mgr, &LedDeviceManager::ioDeviceSuccess, &mgr, [&mgr, &events](bool ok) {
-			events.append({
-				ok,
-				mgr.m_failedCreationAttempts,
-				mgr.m_recreateTimer ? mgr.m_recreateTimer->interval() : -1
-			});
-		}, Qt::QueuedConnection);
+		QList<bool> ioEvents;
+		connect(&mgr, &LedDeviceManager::ioDeviceSuccess, &mgr, [&ioEvents](bool ok) {
+			ioEvents.append(ok);
+		}, Qt::DirectConnection);
 
 		QSignalSpy openSpy(&mgr, &LedDeviceManager::openDeviceSuccess);
 		mgr.init();
 		QTRY_COMPARE_WITH_TIMEOUT(openSpy.count(), 1, 2000);
 		const QList<QRgb> frame(44, qRgb(20, 40, 60));
 		mgr.setColors(frame);
-		QTRY_VERIFY_WITH_TIMEOUT(dev->portStatsAt(0) != nullptr && dev->portStatsAt(0)->packetCount() >= 1, 2000);
-		QTRY_VERIFY_WITH_TIMEOUT(!events.isEmpty() && events.last().ok, 2000);
+		QTRY_VERIFY_WITH_TIMEOUT(
+			mgr.m_asyncIoConfirmed
+			&& mgr.m_isLastCommandCompleted
+			&& dev->portStatsAt(0) != nullptr
+			&& dev->portStatsAt(0)->packetCount() >= 1,
+			2000);
+		QCoreApplication::processEvents();
 		QCOMPARE(mgr.m_failedCreationAttempts, 0);
+
+		QList<QPair<int, int>> observedBackoffs;
+		connect(mgr.m_recreateTimer, &QTimer::timeout, &mgr, [&]() {
+			observedBackoffs.append(qMakePair(mgr.m_failedCreationAttempts, mgr.m_recreateTimer->interval()));
+			if (observedBackoffs.size() == 3) {
+				dev->nextEmitErrorOnWrite.store(false);
+				dev->nextAutoDrain.store(true);
+			}
+		}, Qt::DirectConnection);
 
 		// Arm sustained async write failures for reopened ports and fail port 1.
 		dev->nextAutoDrain.store(false);
 		dev->nextEmitErrorOnWrite.store(true);
 		dev->nextWriteError.store(static_cast<int>(QSerialPort::UnknownError));
-		events.clear();
+		ioEvents.clear();
 		QMetaObject::invokeMethod(dev, [dev]() {
 			if (FakeSerialPort *p = dev->currentPort())
 				p->simulateError(QSerialPort::UnknownError);
 		}, Qt::QueuedConnection);
 
 		// Ports 2 and 3 must fail post-open with NO ioDeviceSuccess(true) and escalating backoff.
-		QTRY_VERIFY_WITH_TIMEOUT(events.size() >= 3, 5000);
+		QTRY_VERIFY_WITH_TIMEOUT(
+			observedBackoffs.size() >= 3
+			&& mgr.m_asyncIoConfirmed
+			&& mgr.m_failedCreationAttempts == 0,
+			6000);
+		const QList<QPair<int, int>> expectedBackoffs = { { 1, 200 }, { 2, 500 }, { 3, 1000 } };
+		QCOMPARE(observedBackoffs, expectedBackoffs);
+		QVERIFY(ioEvents.size() >= 4);
 		for (int i = 0; i < 3; ++i)
-			QCOMPARE(events.at(i).ok, false);
-		QCOMPARE(events.at(0).failedAttempts, 1);
-		QCOMPARE(events.at(0).recreateIntervalMs, 200);
-		QCOMPARE(events.at(1).failedAttempts, 2);
-		QCOMPARE(events.at(1).recreateIntervalMs, 500);
-		QCOMPARE(events.at(2).failedAttempts, 3);
-		QCOMPARE(events.at(2).recreateIntervalMs, 1000);
-
-		// Once writes drain cleanly on the next reopen, ioDeviceSuccess(true) fires and backoff resets.
-		dev->nextEmitErrorOnWrite.store(false);
-		dev->nextAutoDrain.store(true);
-		QTRY_VERIFY_WITH_TIMEOUT(std::any_of(events.cbegin(), events.cend(), [](const FailureEvent &e) { return e.ok; }), 5000);
-		QCOMPARE(mgr.m_failedCreationAttempts, 0);
+			QCOMPARE(ioEvents.at(i), false);
+		QVERIFY(ioEvents.indexOf(true) >= 3);
 	}
 
 	// Subtest B: sustained TX stall on reopen with Backlight::StatusOff and StatusOn.
@@ -1076,45 +1083,52 @@ void LedDeviceSerialTest::testSustainedPostOpenSerialFailurePreservesBackoffAndP
 		SerialTestLedDeviceManager mgr(dev);
 		mgr.m_cmdTimeoutMs = 2500;
 
-		QList<FailureEvent> events;
-		connect(&mgr, &LedDeviceManager::ioDeviceSuccess, &mgr, [&mgr, &events](bool ok) {
-			events.append({
-				ok,
-				mgr.m_failedCreationAttempts,
-				mgr.m_recreateTimer ? mgr.m_recreateTimer->interval() : -1
-			});
-		}, Qt::QueuedConnection);
+		QList<bool> ioEvents;
+		connect(&mgr, &LedDeviceManager::ioDeviceSuccess, &mgr, [&ioEvents](bool ok) {
+			ioEvents.append(ok);
+		}, Qt::DirectConnection);
 
 		QSignalSpy openSpy(&mgr, &LedDeviceManager::openDeviceSuccess);
 		mgr.init();
 		QTRY_COMPARE_WITH_TIMEOUT(openSpy.count(), 1, 2000);
 		const QList<QRgb> frame(44, qRgb(30, 50, 70));
 		mgr.setColors(frame);
-		QTRY_VERIFY_WITH_TIMEOUT(dev->portStatsAt(0) != nullptr && dev->portStatsAt(0)->packetCount() >= 1, 2000);
-		if (testStatusOff) {
+		if (testStatusOff)
 			mgr.switchOffLeds();
-			QTRY_VERIFY_WITH_TIMEOUT(dev->portStatsAt(0)->packetCount() >= 2, 2000);
-		}
+		const int expectedPackets = testStatusOff ? 2 : 1;
+		QTRY_VERIFY_WITH_TIMEOUT(
+			mgr.m_asyncIoConfirmed
+			&& mgr.m_isLastCommandCompleted
+			&& dev->portStatsAt(0) != nullptr
+			&& dev->portStatsAt(0)->packetCount() >= expectedPackets,
+			2000);
 		QCoreApplication::processEvents();
 
+		QList<QPair<int, int>> observedBackoffs;
+		connect(mgr.m_recreateTimer, &QTimer::timeout, &mgr, [&]() {
+			observedBackoffs.append(qMakePair(mgr.m_failedCreationAttempts, mgr.m_recreateTimer->interval()));
+			if (observedBackoffs.size() == 2)
+				dev->nextAutoDrain.store(true);
+		}, Qt::DirectConnection);
+
 		dev->nextAutoDrain.store(false);
-		events.clear();
+		ioEvents.clear();
 		QMetaObject::invokeMethod(dev, [dev]() {
 			if (FakeSerialPort *p = dev->currentPort())
 				p->simulateError(QSerialPort::ResourceError);
 		}, Qt::QueuedConnection);
 
-		QTRY_VERIFY_WITH_TIMEOUT(events.size() >= 2, 5000);
-		QCOMPARE(events.at(0).ok, false);
-		QCOMPARE(events.at(1).ok, false);
-		QCOMPARE(events.at(0).failedAttempts, 1);
-		QCOMPARE(events.at(0).recreateIntervalMs, 200);
-		QCOMPARE(events.at(1).failedAttempts, 2);
-		QCOMPARE(events.at(1).recreateIntervalMs, 500);
-
-		dev->nextAutoDrain.store(true);
-		QTRY_VERIFY_WITH_TIMEOUT(std::any_of(events.cbegin(), events.cend(), [](const FailureEvent &e) { return e.ok; }), 5000);
-		QCOMPARE(mgr.m_failedCreationAttempts, 0);
+		QTRY_VERIFY_WITH_TIMEOUT(
+			observedBackoffs.size() >= 2
+			&& mgr.m_asyncIoConfirmed
+			&& mgr.m_failedCreationAttempts == 0,
+			6000);
+		const QList<QPair<int, int>> expectedBackoffs = { { 1, 200 }, { 2, 500 } };
+		QCOMPARE(observedBackoffs, expectedBackoffs);
+		QVERIFY(ioEvents.size() >= 3);
+		QCOMPARE(ioEvents.at(0), false);
+		QCOMPARE(ioEvents.at(1), false);
+		QVERIFY(ioEvents.indexOf(true) >= 2);
 	}
 }
 
@@ -1277,33 +1291,103 @@ void LedDeviceSerialTest::testDestructorSkipsVirtualClearSerialOutput()
 
 void LedDeviceSerialTest::testOverMaxLedsClampedAndZeroLedsHeaderSafe()
 {
-	// Adalight > 511 LEDs clamps both setColors() and switchOffLeds() to 511.
+	// Adalight > 511 LEDs clamps both setColors() and switchOffLeds() to 511 while
+	// keeping WB adjustments and per-LED enable masks active, and latches clamp logging.
 	{
+		static std::atomic<int> s_clampLogCount{ 0 };
+		static QtMessageHandler s_prevHandler = nullptr;
+		s_clampLogCount.store(0);
+		s_prevHandler = qInstallMessageHandler([](QtMsgType type, const QMessageLogContext &ctx, const QString &msg) {
+			if (type == QtCriticalMsg && msg.contains(QStringLiteral("colors.count() > maxLedsCount()"))) {
+				s_clampLogCount.fetch_add(1);
+				return;
+			}
+			if (s_prevHandler)
+				s_prevHandler(type, ctx, msg);
+		});
+		const auto restoreHandler = qScopeGuard([]() {
+			qInstallMessageHandler(s_prevHandler);
+			s_prevHandler = nullptr;
+		});
+
 		TestableAdalightDevice dev(QStringLiteral("COM50"), 115200);
 		dev.nextAutoDrain.store(true);
 		dev.open();
 		const std::shared_ptr<FakePortStats> stats = dev.portStatsAt(0);
 		QVERIFY(stats != nullptr);
 
-		const QList<QRgb> tooMany(520, qRgb(10, 20, 30));
+		dev.setDitheringEnabled(false, false);
+		dev.setLuminosityThreshold(0, false);
+		dev.setMinimumLuminosityThresholdEnabled(false, false);
+		dev.setGamma(1.0, false);
+		dev.setBrightness(100, false);
+
+		QList<bool> enabled520(520, true);
+		enabled520[0] = false;
+		dev.updateLedEnabled(enabled520, false);
+
+		WBAdjustment unity;
+		unity.red = 1.0;
+		unity.green = 1.0;
+		unity.blue = 1.0;
+		QList<WBAdjustment> wb520(520, unity);
+		wb520[1].green = 0.0;
+		wb520[1].blue = 0.0;
+		dev.updateWBAdjustments(wb520, false);
+
+		const QList<QRgb> tooMany(520, qRgb(200, 200, 200));
 		dev.setColors(tooMany);
 		QCOMPARE(stats->packetCount(), 1);
 		const QByteArray pkt = stats->packetsSnapshot().at(0);
 		QCOMPARE(pkt.size(), 6 + 511 * 3);
 		QCOMPARE(static_cast<unsigned char>(pkt.at(3)), static_cast<unsigned char>((510 >> 8) & 0xff));
 		QCOMPARE(static_cast<unsigned char>(pkt.at(4)), static_cast<unsigned char>(510 & 0xff));
+		// LED 0 remains disabled (0, 0, 0).
+		QCOMPARE(static_cast<unsigned char>(pkt.at(6)), static_cast<unsigned char>(0));
+		QCOMPARE(static_cast<unsigned char>(pkt.at(7)), static_cast<unsigned char>(0));
+		QCOMPARE(static_cast<unsigned char>(pkt.at(8)), static_cast<unsigned char>(0));
+		// LED 1 preserves WB (R > 0, G == 0, B == 0).
+		QVERIFY(static_cast<unsigned char>(pkt.at(9)) > 0);
+		QCOMPARE(static_cast<unsigned char>(pkt.at(10)), static_cast<unsigned char>(0));
+		QCOMPARE(static_cast<unsigned char>(pkt.at(11)), static_cast<unsigned char>(0));
 
+		// Consecutive over-max writes and internal self-replays stay deduplicated to 1 log.
+		dev.setColors(tooMany);
+		dev.updateDeviceSettings();
+		QCOMPARE(s_clampLogCount.load(), 1);
+
+		// A valid frame resets the latch so a subsequent over-max write logs again.
+		dev.setColors(QList<QRgb>(10, qRgb(1, 2, 3)));
+		dev.setColors(tooMany);
+		QCOMPARE(s_clampLogCount.load(), 2);
+
+		// With dithering enabled, m_ledEnabled stays aligned at 511 so LED 0 remains (0, 0, 0).
+		// (Re-apply after updateDeviceSettings() above reset masks from Settings.)
+		dev.updateLedEnabled(enabled520, false);
+		dev.setDitheringEnabled(true, false);
+		dev.setColors(tooMany);
+		const QByteArray ditheredPkt = stats->packetsSnapshot().last();
+		QCOMPARE(ditheredPkt.size(), 6 + 511 * 3);
+		QCOMPARE(static_cast<unsigned char>(ditheredPkt.at(6)), static_cast<unsigned char>(0));
+		QCOMPARE(static_cast<unsigned char>(ditheredPkt.at(7)), static_cast<unsigned char>(0));
+		QCOMPARE(static_cast<unsigned char>(ditheredPkt.at(8)), static_cast<unsigned char>(0));
+
+		const int countBeforeOff = stats->packetCount();
 		dev.switchOffLeds();
-		QCOMPARE(stats->packetCount(), 2);
-		QCOMPARE(stats->packetsSnapshot().at(1).size(), 6 + 511 * 3);
+		QCOMPARE(stats->packetCount(), countBeforeOff + 1);
+		QCOMPARE(stats->packetsSnapshot().last().size(), 6 + 511 * 3);
 
 		// Zero and negative sizes leave Adalight header empty and emit no malformed header.
 		dev.runResizeColorsBuffer(0);
 		QVERIFY(dev.bufferHeader().isEmpty());
 		dev.runResizeColorsBuffer(-5);
 		QVERIFY(dev.bufferHeader().isEmpty());
+		const int countBeforeZero = stats->packetCount();
 		dev.setColors({});
-		QCOMPARE(stats->packetCount(), 2);
+		QCOMPARE(stats->packetCount(), countBeforeZero);
+		dev.switchOffLeds();
+		QCOMPARE(stats->packetCount(), countBeforeZero);
+		QVERIFY(dev.bufferHeader().isEmpty());
 		dev.close();
 	}
 
@@ -1323,5 +1407,122 @@ void LedDeviceSerialTest::testOverMaxLedsClampedAndZeroLedsHeaderSafe()
 		QCOMPARE(stats->packetCount(), 2);
 		QCOMPARE(stats->packetsSnapshot().at(1).size(), 1 + 255 * 3);
 		dev.close();
+	}
+}
+
+void LedDeviceSerialTest::testAsyncTxConfirmationEdgeCases()
+{
+	const QList<QRgb> frame(44, qRgb(10, 20, 30));
+
+	// 1. Fatal write error with bytesToWrite() == 0 must not emit ioDeviceSuccess(true) ahead of false.
+	{
+		TestableAdalightDevice dev(QStringLiteral("COM50"), 115200);
+		dev.nextAutoDrain.store(true);
+		dev.nextEmitErrorOnWrite.store(true);
+		dev.nextWriteError.store(static_cast<int>(QSerialPort::UnknownError));
+		QSignalSpy ioSpy(&dev, &AbstractLedDevice::ioDeviceSuccess);
+		dev.open();
+
+		dev.setColors(frame);
+		QCoreApplication::processEvents();
+		QCOMPARE(ioSpy.count(), 1);
+		QCOMPARE(ioSpy.at(0).at(0).toBool(), false);
+		QVERIFY(dev.currentPort() == nullptr);
+	}
+
+	// 2. openSerialPort() retry clears first-attempt error so subsequent TX confirms cleanly.
+	{
+		TestableAdalightDevice dev(QStringLiteral("COM50"), 115200);
+		dev.nextFailFirstOpenOnly.store(true);
+		dev.nextAutoDrain.store(true);
+		QSignalSpy openSpy(&dev, &AbstractLedDevice::openDeviceSuccess);
+		QSignalSpy ioSpy(&dev, &AbstractLedDevice::ioDeviceSuccess);
+
+		dev.open();
+		QCOMPARE(openSpy.count(), 1);
+		QCOMPARE(openSpy.at(0).at(0).toBool(), true);
+		QCOMPARE(dev.clearErrorCount.load(), 1);
+		FakeSerialPort *port = dev.currentPort();
+		QVERIFY(port != nullptr);
+		QCOMPARE(static_cast<QSerialPort::SerialPortError>(port->simulatedError.load()), QSerialPort::NoError);
+
+		dev.setColors(frame);
+		QCOMPARE(ioSpy.count(), 1);
+		QCOMPARE(ioSpy.at(0).at(0).toBool(), true);
+		dev.close();
+	}
+
+	// 3. Standalone close() forced last-will write does not emit ioDeviceSuccess(true).
+	{
+		TestableAdalightDevice dev(QStringLiteral("COM50"), 115200);
+		QSignalSpy ioSpy(&dev, &AbstractLedDevice::ioDeviceSuccess);
+		dev.open();
+		FakeSerialPort *port = dev.currentPort();
+		const std::shared_ptr<FakePortStats> stats = dev.portStatsAt(0);
+		QVERIFY(port != nullptr && stats != nullptr);
+
+		dev.setColors(frame);
+		dev.setColors(QList<QRgb>(44, qRgb(40, 50, 60))); // skipped while pending, arms m_lastWillTimer
+		QCOMPARE(stats->packetCount(), 1);
+
+		port->autoDrain.store(true);
+		dev.close();
+		QCOMPARE(stats->packetCount(), 2);
+		QCOMPARE(stats->closeCount.load(), 1);
+		QCOMPARE(ioSpy.count(), 0);
+	}
+
+	// 4. Ardulight 1-byte 0xFF header with empty m_colorsSaved does not confirm TX.
+	{
+		TestableArdulightDevice dev(QStringLiteral("COM51"), 115200);
+		dev.nextAutoDrain.store(true);
+		QSignalSpy ioSpy(&dev, &AbstractLedDevice::ioDeviceSuccess);
+		dev.open();
+
+		dev.updateDeviceSettings();
+		QCOMPARE(ioSpy.count(), 0);
+
+		dev.setColors(frame);
+		QCOMPARE(ioSpy.count(), 1);
+		QCOMPARE(ioSpy.at(0).at(0).toBool(), true);
+		dev.close();
+	}
+
+	// 5. 0-LED saved colors on Adalight must not suppress outbound ioDeviceSuccess(true).
+	{
+		auto *dev = new TestableAdalightDevice(QStringLiteral("COM50"), 115200);
+		dev->nextAutoDrain.store(true);
+		SerialTestLedDeviceManager mgr(dev);
+		mgr.m_cmdTimeoutMs = 2500;
+		QSignalSpy ioSpy(&mgr, &LedDeviceManager::ioDeviceSuccess);
+
+		mgr.setColors({});
+		mgr.init();
+		QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && ioSpy.last().at(0).toBool(), 2000);
+	}
+
+	// 6. Startup error -> StatusOff (!m_isColorsSaved) -> reconnect on Adalight emits true
+	//    without resetting retry backoff until a non-empty frame drains.
+	{
+		auto *dev = new TestableAdalightDevice(QStringLiteral("COM50"), 115200);
+		dev->nextAllowOpen.store(false);
+		dev->nextAutoDrain.store(true);
+		SerialTestLedDeviceManager mgr(dev);
+		mgr.m_cmdTimeoutMs = 2500;
+		QSignalSpy ioSpy(&mgr, &LedDeviceManager::ioDeviceSuccess);
+
+		mgr.init();
+		QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() == 1 && !ioSpy.at(0).at(0).toBool(), 2000);
+		QCOMPARE(mgr.m_failedCreationAttempts, 1);
+
+		mgr.switchOffLeds();
+		dev->nextAllowOpen.store(true);
+
+		QTRY_VERIFY_WITH_TIMEOUT(
+			ioSpy.count() >= 2
+			&& ioSpy.at(1).at(0).toBool()
+			&& mgr.m_linkState == LedDeviceManager::LinkState::Ready,
+			2000);
+		QVERIFY(mgr.m_failedCreationAttempts >= 1);
 	}
 }

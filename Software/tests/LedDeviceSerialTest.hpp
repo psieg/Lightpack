@@ -53,6 +53,7 @@ public:
 	std::shared_ptr<FakePortStats> stats() const { return m_stats; }
 
 	std::atomic<bool> allowOpen{ true };
+	std::atomic<bool> failFirstOpenOnly{ false };
 	std::atomic<bool> failNextWrite{ false };
 	std::atomic<bool> autoDrain{ false };
 	std::atomic<bool> emitErrorOnWrite{ false };
@@ -83,6 +84,7 @@ public:
 	QStringList takeControlLineCalls();
 
 	std::atomic<bool> nextAllowOpen{ true };
+	std::atomic<bool> nextFailFirstOpenOnly{ false };
 	std::atomic<bool> nextAllowConfigure{ true };
 	std::atomic<bool> nextAllowDataBits{ true };
 	std::atomic<bool> nextAllowDtr{ true };
@@ -133,6 +135,7 @@ public:
 	std::atomic<bool> nextAllowDataBits{ true };
 	std::atomic<bool> nextAllowDtr{ true };
 	std::atomic<bool> nextAllowRts{ true };
+	std::atomic<bool> nextAutoDrain{ false };
 	std::atomic<int> clearOutputCount{ 0 };
 	std::atomic<int> clearErrorCount{ 0 };
 
@@ -197,6 +200,7 @@ private Q_SLOTS:
 	void testSyncWriteFailureClosesPortAndTeardownErrorsDoNotLoop();
 	void testDestructorSkipsVirtualClearSerialOutput();
 	void testOverMaxLedsClampedAndZeroLedsHeaderSafe();
+	void testAsyncTxConfirmationEdgeCases();
 
 private:
 	SupportedDevices::DeviceType m_prevConnectedDevice{ SupportedDevices::DefaultDeviceType };

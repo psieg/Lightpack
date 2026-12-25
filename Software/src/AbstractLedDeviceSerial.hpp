@@ -58,6 +58,10 @@ public slots:
 	void setColorDepth(int value) override;
 	void setSmoothSlowdown(int value) override;
 	void setColorSequence(const QString &value) override;
+	void updateWBAdjustments() override { AbstractLedDevice::updateWBAdjustments(); }
+	void updateWBAdjustments(const QList<WBAdjustment> &coefs, bool updateColors = true) override;
+	void updateLedEnabled() override { AbstractLedDevice::updateLedEnabled(); }
+	void updateLedEnabled(const QList<bool> &enabled, bool updateColors = true) override;
 	void writeLastWill();
 	void writeLastWill(const bool force);
 
@@ -102,6 +106,7 @@ private:
 	int m_writeStallTimeoutMs{ kDefaultWriteStallTimeoutMs };
 	quint64 m_portGeneration{ 0 };
 	bool m_confirmedTxSinceOpen{ false };
+	bool m_isClosing{ false };
 	bool m_loggedMaxLedsClamp{ false };
 
 	friend class LedDeviceManagerTest;
