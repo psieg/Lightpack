@@ -133,9 +133,10 @@ signals:
 
 protected:
 	GrabberContext *_context;
-	GrabResult _lastGrabResult;
-	int grabScreensCount;
+	GrabResult _lastGrabResult{GrabResultFrameNotReady};
+	int grabScreensCount{0};
 	QList<GrabbedScreen> _screensWithWidgets;
 	QScopedPointer<QTimer> m_timer;
 	bool m_loggedNoScreensWithWidgets{false};
+	bool m_loggedReallocateFailure{false};
 };

@@ -214,6 +214,13 @@ bool convertRgba16fToArgb(
 	if (srcBytesPerRow < minSrcRowBytes || dstBytesPerRow < minDstRowBytes)
 		return false;
 
+	const std::size_t maxSize = (std::numeric_limits<std::size_t>::max)();
+	if (static_cast<std::size_t>(height) > maxSize / srcBytesPerRow
+		|| static_cast<std::size_t>(height) > maxSize / dstBytesPerRow)
+	{
+		return false;
+	}
+
 	const auto &hLut = halfLut();
 	const auto &sLut = srgbLut();
 	const float safeWhite = normalizeWhiteScale(sdrWhiteScale);
