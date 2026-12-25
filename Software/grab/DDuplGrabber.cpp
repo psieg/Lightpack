@@ -1182,7 +1182,7 @@ QList< ScreenInfo > * DDuplGrabber::__screensWithWidgets(QList< ScreenInfo > * r
 		m_worker->state, sawNullMonitor, !result->isEmpty(), noRecursion, nowMs, m_worker->lastRetryCheck, m_lastNullMonitorCheck))
 	{
 		m_lastNullMonitorCheck = nowMs;
-		qWarning() << Q_FUNC_INFO << "Found an attached monitor with NULL handle without healthy allocated outputs; recreating adapters";
+		qWarning() << Q_FUNC_INFO << "Found an attached monitor with NULL handle requiring adapter refresh; recreating adapters";
 		if (recreateAdaptersOnState(*m_worker))
 			return __screensWithWidgets(result, grabWidgets, true);
 		freeScreens();

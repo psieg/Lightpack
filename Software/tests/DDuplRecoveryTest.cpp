@@ -289,7 +289,7 @@ void DDuplRecoveryTest::testNullMonitorAndEmptyOutputRefreshPolicy()
 	QCOMPARE(DDuplRecovery::shouldRefreshForNullMonitor(Allocated, true, true, false, 10000ULL, 0ULL, 0ULL), false);
 	QCOMPARE(DDuplRecovery::shouldRefreshForNullMonitor(AccessDeniedDesktop, true, true, false, 5000ULL, 1000ULL, 0ULL), false);
 	QCOMPARE(DDuplRecovery::shouldRefreshForNullMonitor(AccessDeniedDuplication, true, true, false, 10000ULL, 1000ULL, 0ULL), false);
-	// NULL-monitor with no matched outputs or non-Allocated state refreshes on cooldown.
+	// NULL-monitor with no matched outputs or states outside Allocated/AccessDenied* (e.g. LostAccess) refreshes on cooldown.
 	QCOMPARE(DDuplRecovery::shouldRefreshForNullMonitor(Allocated, true, false, false, 10000ULL, 0ULL, 0ULL), true);
 	QCOMPARE(DDuplRecovery::shouldRefreshForNullMonitor(Allocated, true, false, false, 12000ULL, 0ULL, 10000ULL), false);
 	QCOMPARE(DDuplRecovery::shouldRefreshForNullMonitor(Allocated, true, false, false, 15000ULL, 0ULL, 10000ULL), true);
