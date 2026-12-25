@@ -261,6 +261,7 @@ void LedDeviceManager::prepareForSleepSync(bool switchOff, int timeoutMs)
 		m_openTimeoutTimer->stop();
 	resetCommandState();
 	m_linkState = LinkState::Closed;
+	m_asyncIoConfirmed = false;
 
 	if (m_ledDevice != nullptr) {
 		if (shouldSwitchOff && !offLedsDispatched)
@@ -472,8 +473,16 @@ void LedDeviceManager::ledDeviceIoDeviceSuccess(bool isSuccess)
 	if (m_linkState != LinkState::Ready)
 		return;
 
-	if (!isSuccess)
+	if (!isSuccess) {
 		handleDeviceFailure();
+		return;
+	}
+
+	if (m_ledDevice != nullptr && m_ledDevice->confirmsIoAsynchronously() && !m_asyncIoConfirmed) {
+		m_asyncIoConfirmed = true;
+		m_failedCreationAttempts = 0;
+		emit ioDeviceSuccess(true);
+	}
 }
 
 void LedDeviceManager::handleDeviceFailure()
@@ -482,6 +491,7 @@ void LedDeviceManager::handleDeviceFailure()
 	if (m_openTimeoutTimer)
 		m_openTimeoutTimer->stop();
 	m_linkState = LinkState::Closed;
+	m_asyncIoConfirmed = false;
 
 	emit ioDeviceSuccess(false);
 
@@ -494,15 +504,30 @@ void LedDeviceManager::handleDeviceFailure()
 void LedDeviceManager::onCommandSucceeded()
 {
 	const bool completedOffLeds = (m_inFlightCmd == LedDeviceCommands::OffLeds);
+	const bool awaitAsyncIo = (m_ledDevice != nullptr
+		&& m_ledDevice->confirmsIoAsynchronously()
+		&& !m_asyncIoConfirmed);
 
-	if (m_inFlightCmd == LedDeviceCommands::SetColors || m_inFlightCmd == LedDeviceCommands::OffLeds)
+	if (!awaitAsyncIo
+		&& (m_inFlightCmd == LedDeviceCommands::SetColors || m_inFlightCmd == LedDeviceCommands::OffLeds))
+	{
 		m_failedCreationAttempts = 0;
+	}
 	if (m_inFlightCmd == LedDeviceCommands::RequestFirmwareVersion)
 		m_firmwareVersionRequested = false;
 
 	m_inFlightCmd.reset();
 
-	emit ioDeviceSuccess(true);
+	// For async serial devices, defer outbound ioDeviceSuccess(true) until real TX
+	// bytes drain — except when no frame or off command is saved/pending yet (e.g.
+	// initial startup where GrabManager suspended on device error and needs
+	// ioDeviceSuccess(true) to send its first frame, without resetting backoff).
+	const bool hasPendingOrSavedFrame = m_isColorsSaved
+		|| m_backlightStatus == Backlight::StatusOff
+		|| m_cmdQueue.contains(LedDeviceCommands::SetColors)
+		|| m_cmdQueue.contains(LedDeviceCommands::OffLeds);
+	if (!awaitAsyncIo || !hasPendingOrSavedFrame)
+		emit ioDeviceSuccess(true);
 
 	cmdQueueProcessNext();
 
@@ -582,6 +607,7 @@ void LedDeviceManager::initLedDevice()
 	}
 
 	m_linkState = LinkState::Opening;
+	m_asyncIoConfirmed = false;
 	++m_pendingOpens[m_ledDevice];
 	if (m_openTimeoutTimer)
 		m_openTimeoutTimer->start();
@@ -896,6 +922,7 @@ void LedDeviceManager::onSessionChange(SystemSession::Status status)
 			m_openTimeoutTimer->stop();
 		resetCommandState();
 		m_linkState = LinkState::Closed;
+		m_asyncIoConfirmed = false;
 		if (m_ledDevice != nullptr) {
 			if (switchOff && !offAlreadyInFlight)
 				emit ledDeviceOffLeds();

@@ -47,8 +47,8 @@ AbstractLedDeviceSerial::AbstractLedDeviceSerial(const QString &portName, int ba
 
 AbstractLedDeviceSerial::~AbstractLedDeviceSerial()
 {
-	// Do not call virtual close()/writeLastWill() after derived vtables are torn down.
-	closeSerialPort(false);
+	// Do not call virtual close()/writeLastWill()/clearSerialOutput() after derived vtables are torn down.
+	closeSerialPort(false, false);
 }
 
 void AbstractLedDeviceSerial::close()
@@ -56,7 +56,7 @@ void AbstractLedDeviceSerial::close()
 	closeSerialPort(true);
 }
 
-void AbstractLedDeviceSerial::closeSerialPort(bool sendLastWill)
+void AbstractLedDeviceSerial::closeSerialPort(bool sendLastWill, bool clearOutput)
 {
 	if (m_writeStallTimer)
 		m_writeStallTimer->stop();
@@ -72,6 +72,7 @@ void AbstractLedDeviceSerial::closeSerialPort(bool sendLastWill)
 	if (m_lastWillTimer)
 		m_lastWillTimer->stop();
 
+	m_confirmedTxSinceOpen = false;
 	++m_portGeneration;
 
 	if (m_serialDevice == nullptr)
@@ -82,7 +83,7 @@ void AbstractLedDeviceSerial::closeSerialPort(bool sendLastWill)
 	if (m_serialDevice->isOpen()) {
 		if (sendLastWill)
 			flushSerialOutput(m_serialDevice, kDefaultFlushTimeoutMs);
-		else
+		else if (clearOutput)
 			clearSerialOutput(m_serialDevice);
 		m_serialDevice->close();
 	}
@@ -102,18 +103,31 @@ void AbstractLedDeviceSerial::setColors(const QList<QRgb> &colors)
 bool AbstractLedDeviceSerial::writeColors(const QList<QRgb> &colors, bool force)
 {
 	// Save colors for showing changes of the brightness
-	m_colorsSaved = colors;
+	const int maxLeds = qMax(0, maxLedsCount());
+	if (colors.size() > maxLeds) {
+		if (!m_loggedMaxLedsClamp) {
+			qCritical() << Q_FUNC_INFO << "colors.count() > maxLedsCount()" << colors.size() << ">" << maxLeds;
+			m_loggedMaxLedsClamp = true;
+		}
+		m_colorsSaved = colors.mid(0, maxLeds);
+	} else {
+		m_loggedMaxLedsClamp = false;
+		if (&colors != &m_colorsSaved)
+			m_colorsSaved = colors;
+	}
 
-	resizeColorsBuffer(colors.count());
+	const int ledCount = static_cast<int>(m_colorsSaved.size());
+	resizeColorsBuffer(ledCount);
 
-	applyColorModifications(colors, m_colorsBuffer);
+	applyColorModifications(m_colorsSaved, m_colorsBuffer);
 	applyDithering(m_colorsBuffer, 8);
 	applyProtocolColorAdjustments(m_colorsBuffer);
 
 	m_writeBuffer.clear();
 	m_writeBuffer.append(m_writeBufferHeader);
 
-	for (int i = 0; i < m_colorsBuffer.count(); i++) {
+	const int bufferCount = static_cast<int>(m_colorsBuffer.size());
+	for (int i = 0; i < bufferCount; i++) {
 		const StructRgb color = m_colorsBuffer[i];
 
 		if (m_colorSequence == QStringLiteral("RBG")) {
@@ -148,11 +162,15 @@ bool AbstractLedDeviceSerial::writeColors(const QList<QRgb> &colors, bool force)
 
 void AbstractLedDeviceSerial::switchOffLeds()
 {
-	const int count = m_colorsSaved.count();
+	const int maxLeds = qMax(0, maxLedsCount());
+	const int count = qMin(static_cast<int>(m_colorsSaved.size()), maxLeds);
 	m_colorsSaved.clear();
+	m_colorsSaved.reserve(count);
 
 	for (int i = 0; i < count; i++)
 		m_colorsSaved << 0;
+
+	resizeColorsBuffer(count);
 
 	m_writeBuffer.clear();
 	m_writeBuffer.append(m_writeBufferHeader);
@@ -164,8 +182,20 @@ void AbstractLedDeviceSerial::switchOffLeds()
 	}
 
 	const bool ok = writeBuffer(m_writeBuffer, true);
-	if (ok)
+	if (ok) {
 		flushSerialOutput(m_serialDevice, kDefaultFlushTimeoutMs);
+		if (m_serialDevice != nullptr && m_serialDevice->isOpen()) {
+			if (m_serialDevice->bytesToWrite() > 0) {
+				if (m_writeStallTimer && !m_writeStallTimer->isActive())
+					m_writeStallTimer->start(m_writeStallTimeoutMs);
+			} else {
+				if (m_writeStallTimer)
+					m_writeStallTimer->stop();
+				if (!m_writeBuffer.isEmpty())
+					confirmTxIfNeeded();
+			}
+		}
+	}
 	ack(ok);
 }
 
@@ -262,25 +292,34 @@ bool AbstractLedDeviceSerial::openSerialPort(QSerialPort *port)
 
 bool AbstractLedDeviceSerial::configureSerialPort(QSerialPort *port)
 {
-	bool ok = port->setBaudRate(m_baudRate);
+	bool ok = setSerialBaudRate(port, m_baudRate);
 	if (!ok) {
 		qWarning() << Q_FUNC_INFO << "Set baud rate" << m_baudRate << "fail. Error"
-				   << static_cast<int>(port->error()) << port->errorString();
+				   << static_cast<int>(serialPortError(port)) << port->errorString();
 		return false;
 	}
 
-	ok = port->setDataBits(QSerialPort::Data8);
+	ok = setSerialDataBits(port, QSerialPort::Data8);
 	if (!ok) {
 		qWarning() << Q_FUNC_INFO << "Set data bits 8 fail. Error"
-				   << static_cast<int>(port->error()) << port->errorString();
+				   << static_cast<int>(serialPortError(port)) << port->errorString();
 		return false;
 	}
 
-	if (!port->setDataTerminalReady(true)) {
+	// Assert DTR first, then RTS so Windows matches Linux/macOS (DTR=true, RTS=true)
+	// without clamping GPIO0 LOW on ESP8266/ESP32 auto-reset boards or pulsing EN LOW.
+	if (!setSerialDataTerminalReady(port, true)) {
 		qWarning() << Q_FUNC_INFO << "Serial device" << port->portName()
-				   << "set DTR fail. Error" << static_cast<int>(port->error())
+				   << "set DTR fail. Error" << static_cast<int>(serialPortError(port))
 				   << port->errorString();
-		port->clearError();
+		clearSerialError(port);
+	}
+
+	if (!setSerialRequestToSend(port, true)) {
+		qWarning() << Q_FUNC_INFO << "Serial device" << port->portName()
+				   << "set RTS fail. Error" << static_cast<int>(serialPortError(port))
+				   << port->errorString();
+		clearSerialError(port);
 	}
 
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Baud rate\t:" << port->baudRate();
@@ -289,6 +328,37 @@ bool AbstractLedDeviceSerial::configureSerialPort(QSerialPort *port)
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Stop bits\t:" << port->stopBits();
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Flow\t\t\t:" << port->flowControl();
 	return true;
+}
+
+bool AbstractLedDeviceSerial::setSerialBaudRate(QSerialPort *port, int baudRate)
+{
+	return port != nullptr && port->setBaudRate(baudRate);
+}
+
+bool AbstractLedDeviceSerial::setSerialDataBits(QSerialPort *port, QSerialPort::DataBits dataBits)
+{
+	return port != nullptr && port->setDataBits(dataBits);
+}
+
+bool AbstractLedDeviceSerial::setSerialDataTerminalReady(QSerialPort *port, bool set)
+{
+	return port != nullptr && port->setDataTerminalReady(set);
+}
+
+bool AbstractLedDeviceSerial::setSerialRequestToSend(QSerialPort *port, bool set)
+{
+	return port != nullptr && port->setRequestToSend(set);
+}
+
+QSerialPort::SerialPortError AbstractLedDeviceSerial::serialPortError(const QSerialPort *port) const
+{
+	return port != nullptr ? port->error() : QSerialPort::NoError;
+}
+
+void AbstractLedDeviceSerial::clearSerialError(QSerialPort *port)
+{
+	if (port != nullptr)
+		port->clearError();
 }
 
 void AbstractLedDeviceSerial::clearSerialOutput(QSerialPort *port)
@@ -313,8 +383,8 @@ void AbstractLedDeviceSerial::flushSerialOutput(QSerialPort *port, int timeoutMs
 		if (remaining <= 0)
 			break;
 		if (!waitForSerialBytesWritten(port, static_cast<int>(remaining))) {
-			if (port->error() == QSerialPort::TimeoutError)
-				port->clearError();
+			if (serialPortError(port) == QSerialPort::TimeoutError)
+				clearSerialError(port);
 			break;
 		}
 	}
@@ -343,6 +413,8 @@ void AbstractLedDeviceSerial::onBytesWritten(qint64 bytes)
 {
 	if (bytes <= 0 || m_serialDevice == nullptr || !m_serialDevice->isOpen())
 		return;
+
+	confirmTxIfNeeded();
 
 	if (m_serialDevice->bytesToWrite() == 0) {
 		if (m_writeStallTimer)
@@ -374,6 +446,14 @@ void AbstractLedDeviceSerial::handleSerialFailure(const QString &reason)
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << m_portName << reason;
 	closeSerialPort(false);
 	emit ioDeviceSuccess(false);
+}
+
+void AbstractLedDeviceSerial::confirmTxIfNeeded()
+{
+	if (m_confirmedTxSinceOpen)
+		return;
+	m_confirmedTxSinceOpen = true;
+	emit ioDeviceSuccess(true);
 }
 
 void AbstractLedDeviceSerial::writeLastWill()
@@ -418,9 +498,13 @@ bool AbstractLedDeviceSerial::writeBuffer(const QByteArray &buff, bool force)
 
 	if (bytesWritten != buff.size()) {
 		qWarning() << Q_FUNC_INFO << "bytesWritten != buff.size():" << bytesWritten << buff.size()
-				   << "error:" << m_serialDevice->error() << m_serialDevice->errorString();
+				   << "error:" << serialPortError(m_serialDevice) << m_serialDevice->errorString();
+		closeSerialPort(false);
 		return false;
 	}
+
+	if (!buff.isEmpty() && m_serialDevice->bytesToWrite() == 0)
+		confirmTxIfNeeded();
 
 	if (!force && m_writeStallTimer) {
 		if (m_serialDevice->bytesToWrite() > 0)
@@ -434,16 +518,20 @@ bool AbstractLedDeviceSerial::writeBuffer(const QByteArray &buff, bool force)
 
 void AbstractLedDeviceSerial::resizeColorsBuffer(int buffSize)
 {
-	if (m_colorsBuffer.count() == buffSize)
+	if (buffSize < 0)
+		buffSize = 0;
+
+	const int maxLeds = qMax(0, maxLedsCount());
+	if (buffSize > maxLeds) {
+		qCritical() << Q_FUNC_INFO << "buffSize > maxLedsCount()" << buffSize << ">" << maxLeds;
+		buffSize = maxLeds;
+	}
+
+	if (static_cast<int>(m_colorsBuffer.size()) == buffSize)
 		return;
 
 	m_colorsBuffer.clear();
-
-	if (buffSize > maxLedsCount()) {
-		qCritical() << Q_FUNC_INFO << "buffSize > maxLedsCount()" << buffSize << ">" << maxLedsCount();
-		buffSize = maxLedsCount();
-	}
-
+	m_colorsBuffer.reserve(buffSize);
 	for (int i = 0; i < buffSize; i++)
 		m_colorsBuffer << StructRgb();
 }
