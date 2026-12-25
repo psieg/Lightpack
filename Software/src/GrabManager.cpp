@@ -275,6 +275,7 @@ void GrabManager::onGrabberTypeChanged(const Grab::GrabberType grabberType)
 		m_grabber->stopGrabbing();
 	}
 
+	clearColorsNew();
 	m_grabber = queryGrabber(grabberType);
 	updateGrabberRunningState();
 

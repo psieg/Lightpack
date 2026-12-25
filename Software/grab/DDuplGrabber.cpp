@@ -390,6 +390,7 @@ namespace {
 		}
 		screen.imgData = NULL;
 		screen.imgDataSize = 0;
+		screen.preserveLastColorWhenEmpty = false;
 	}
 
 	void freeScreenList(QList<GrabbedScreen>& screens)
@@ -660,8 +661,10 @@ namespace {
 							freeScreenList(ws.builtScreens);
 							if (!noRecursion && !isCancelled() && recreateAdaptersOnState(ws))
 								return reallocateOnState(ws, grabScreens, true);
-							ws.state = TransientError;
-							ws.lastRetryCheck = GetTickCount64();
+							if (!isCancelled()) {
+								ws.state = TransientError;
+								ws.lastRetryCheck = GetTickCount64();
+							}
 							return false;
 						}
 					}
@@ -693,8 +696,11 @@ namespace {
 						hr = output5->DuplicateOutput1(device, 0, ARRAYSIZE(kSupportedFormats), kSupportedFormats, &duplication);
 						if (DDuplRecovery::shouldFallbackFromDuplicateOutput1(hr)) {
 							duplication = nullptr;
-							if (!isCancelled())
-								qWarning(Q_FUNC_INFO " DuplicateOutput1 returned 0x%X, falling back to DuplicateOutput", hr);
+							if (isCancelled()) {
+								freeScreenList(ws.builtScreens);
+								return false;
+							}
+							qWarning(Q_FUNC_INFO " DuplicateOutput1 returned 0x%X, falling back to DuplicateOutput", hr);
 							hr = output1->DuplicateOutput(device, &duplication);
 						}
 					} else {
@@ -742,6 +748,7 @@ namespace {
 					grabScreen.imgFormat = BufferFormatArgb;
 					grabScreen.screenInfo = screenInfo;
 					grabScreen.scale = 1.0;
+					grabScreen.preserveLastColorWhenEmpty = true;
 					switch (outputDesc.Rotation) {
 					case DXGI_MODE_ROTATION_ROTATE90:
 						grabScreen.rotation = 3; // If the screen is rotated 90, in the screen coordinates the image is rotated 270
@@ -1046,10 +1053,12 @@ bool DDuplGrabber::runThreadCommand(DWORD timeout) {
 
 void DDuplGrabber::startGrabbing()
 {
+	// Poll before mutating lifecycle flags so a completed pre-stop worker command still runs deferred cleanup.
+	const bool commandPending = pollPendingThreadCommand();
 	m_grabbingRequested = true;
 	m_releaseResourcesOnWorkerComplete = false;
 	m_lastErrorLogMs = 0;
-	if (pollPendingThreadCommand()) {
+	if (commandPending) {
 		m_pendingDisplayReset.store(true);
 		GrabberBase::startGrabbing();
 	} else {
@@ -1336,10 +1345,8 @@ GrabResult DDuplGrabber::returnBlackBuffer()
 			screen.screenInfo.rect.height(),
 			DownscaleMipLevel,
 			screen.rotation);
-		screen.scale = 1.0 / (1 << DownscaleMipLevel);
-		screen.imgFormat = BufferFormatArgb;
-		screen.bytesPerRow = layout.bytesPerRow;
 		const size_t sizeNeeded = layout.totalBytes;
+		screen.preserveLastColorWhenEmpty = false;
 		if (sizeNeeded == 0) {
 			const ULONGLONG nowMs = GetTickCount64();
 			if (DDuplRecovery::shouldRetryCooldown(nowMs, m_lastErrorLogMs, DDuplRecovery::kTransientErrorRetryMs)) {
@@ -1349,6 +1356,9 @@ GrabResult DDuplGrabber::returnBlackBuffer()
 			}
 			return GrabResultError;
 		}
+		screen.scale = 1.0 / (1 << DownscaleMipLevel);
+		screen.imgFormat = BufferFormatArgb;
+		screen.bytesPerRow = layout.bytesPerRow;
 		if (screen.imgData == NULL) {
 			screen.imgData = (unsigned char*)malloc(sizeNeeded);
 		} else if (screen.imgDataSize != sizeNeeded) {
@@ -1358,13 +1368,21 @@ GrabResult DDuplGrabber::returnBlackBuffer()
 				free((void*)screen.imgData);
 				screen.imgData = NULL;
 				screen.imgDataSize = 0;
-				qCritical(Q_FUNC_INFO " Failed to reallocate black buffer");
+				const ULONGLONG nowMs = GetTickCount64();
+				if (DDuplRecovery::shouldRetryCooldown(nowMs, m_lastErrorLogMs, DDuplRecovery::kTransientErrorRetryMs)) {
+					m_lastErrorLogMs = nowMs;
+					qCritical(Q_FUNC_INFO " Failed to reallocate black buffer");
+				}
 				return GrabResultError;
 			}
 			screen.imgData = resized;
 		}
 		if (screen.imgData == NULL) {
-			qCritical(Q_FUNC_INFO " Failed to allocate black buffer");
+			const ULONGLONG nowMs = GetTickCount64();
+			if (DDuplRecovery::shouldRetryCooldown(nowMs, m_lastErrorLogMs, DDuplRecovery::kTransientErrorRetryMs)) {
+				m_lastErrorLogMs = nowMs;
+				qCritical(Q_FUNC_INFO " Failed to allocate black buffer");
+			}
 			screen.imgDataSize = 0;
 			return GrabResultError;
 		}
@@ -1695,6 +1713,7 @@ GrabResult DDuplGrabber::grabScreens()
 				screen.imgFormat = BufferFormatArgb;
 				screen.scale = 1.0 / (1 << effectiveMipLevel);
 				screen.bytesPerRow = dstPitch;
+				screen.preserveLastColorWhenEmpty = false;
 			} else {
 				if (mappedPitch < dstPitch || static_cast<size_t>(texDesc.Height) > maxSize / mappedPitch) {
 					surfaceUnmap.unmapNow();
@@ -1714,6 +1733,7 @@ GrabResult DDuplGrabber::grabScreens()
 				screen.imgFormat = bufferFormat;
 				screen.scale = 1.0 / (1 << effectiveMipLevel);
 				screen.bytesPerRow = mappedPitch;
+				screen.preserveLastColorWhenEmpty = false;
 			}
 
 			texture = nullptr;

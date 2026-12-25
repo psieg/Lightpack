@@ -187,8 +187,14 @@ void GrabberBase::grab()
 				continue;
 			}
 			if (!grabbedScreen->imgData) {
-				// Preserve prior LED color while an idle sibling monitor awaits its next frame.
+				if (grabbedScreen->preserveLastColorWhenEmpty) {
+					// Preserve prior LED color while an idle sibling monitor awaits its first post-realloc frame.
+					DEBUG_HIGH_LEVEL << Q_FUNC_INFO << " grabbedScreen has no image data yet; preserving color";
+					continue;
+				}
+				// Default contract (e.g. MacOSAVGrabber buffer loss): clear missing buffer to black.
 				DEBUG_HIGH_LEVEL << Q_FUNC_INFO << " grabbedScreen has no image data yet";
+				(*_context->grabResult)[i] = qRgb(0, 0, 0);
 				continue;
 			}
 			DEBUG_HIGH_LEVEL << Q_FUNC_INFO << Debug::toString(widgetRect);

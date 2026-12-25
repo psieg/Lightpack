@@ -177,8 +177,13 @@ inline bool shouldRefreshForNullMonitor(
 	std::uint64_t lastFailureMs,
 	std::uint64_t lastNullMonitorCheckMs)
 {
-	if (noRecursion || !sawNullMonitor || (matchedAnyOutput && state == Allocated))
+	if (noRecursion || !sawNullMonitor)
 		return false;
+	if (matchedAnyOutput
+		&& (state == Allocated || state == AccessDeniedDesktop || state == AccessDeniedDuplication))
+	{
+		return false;
+	}
 	return shouldAllowOutputDiscoveryRefresh(state, nowMs, lastFailureMs)
 		&& shouldRetryCooldown(nowMs, lastNullMonitorCheckMs, kTransientErrorRetryMs);
 }

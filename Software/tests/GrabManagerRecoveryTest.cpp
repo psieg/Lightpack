@@ -30,6 +30,7 @@
 #include <QFocusEvent>
 #include <QMetaObject>
 #include <QMouseEvent>
+#include <QScopeGuard>
 #include <QSignalSpy>
 #include <QThread>
 #include <QtTest>
@@ -878,39 +879,72 @@ void GrabManagerRecoveryTest::testGrabberBasePreservesIdleSiblingAndClampsTrunca
 
 	GrabbedScreen s2;
 	s2.screenInfo.rect = r2;
-	s2.imgData = nullptr; // e.g. DXGI_ERROR_WAIT_TIMEOUT on idle sibling monitor
+	s2.imgData = nullptr; // awaiting first post-reallocation frame
 	s2.imgDataSize = 0;
 	s2.bytesPerRow = static_cast<size_t>(r2.width()) * 4u;
 	s2.imgFormat = BufferFormatArgb;
+	s2.preserveLastColorWhenEmpty = true;
 
 	grabber.setScreens({ s1, s2 });
 
-	// 1. Reallocate failure emits GrabResultError without touching grabResult; recovers when reallocate succeeds.
-	QSignalSpy attemptSpy(&grabber, &GrabberBase::frameGrabAttempted);
-	grabber.forceReallocate = true;
-	grabber.reallocateResult = false;
-	grabber.grab();
-	QCOMPARE(attemptSpy.count(), 1);
-	QCOMPARE(attemptSpy.last().at(0).value<GrabResult>(), GrabResultError);
-	QCOMPARE(grabResult[0], qRgb(1, 2, 3));
-	QCOMPARE(grabResult[1], qRgb(11, 22, 33));
+	// 1. Repeated reallocate failures emit GrabResultError without touching grabResult,
+	//    log qCritical only once per failure streak, and reset once reallocate succeeds.
+	{
+		static int s_reallocCriticals = 0;
+		s_reallocCriticals = 0;
+		const QtMessageHandler prevHandler = qInstallMessageHandler([](QtMsgType type, const QMessageLogContext &, const QString &msg) {
+			if (type == QtCriticalMsg && msg.contains(QLatin1String("couldn't reallocate grabbing buffer")))
+				++s_reallocCriticals;
+		});
+		const auto restoreHandler = qScopeGuard([prevHandler]() {
+			qInstallMessageHandler(prevHandler);
+		});
 
-	grabber.reallocateResult = true;
-	grabber.forceReallocate = false;
+		QSignalSpy attemptSpy(&grabber, &GrabberBase::frameGrabAttempted);
+		grabber.forceReallocate = true;
+		grabber.reallocateResult = false;
+		grabber.grab();
+		grabber.grab();
+		QCOMPARE(attemptSpy.count(), 2);
+		QCOMPARE(attemptSpy.last().at(0).value<GrabResult>(), GrabResultError);
+		QCOMPARE(s_reallocCriticals, 1);
+		QCOMPARE(grabResult[0], qRgb(1, 2, 3));
+		QCOMPARE(grabResult[1], qRgb(11, 22, 33));
+
+		grabber.reallocateResult = true;
+		grabber.forceReallocate = false;
+		grabber.grab();
+		QCOMPARE(attemptSpy.last().at(0).value<GrabResult>(), GrabResultOk);
+		QCOMPARE(grabResult.size(), 2);
+		QCOMPARE(grabResult[0], qRgb(240, 120, 60));
+		// Opt-in preserveLastColorWhenEmpty keeps prior color while awaiting first frame.
+		QCOMPARE(grabResult[1], qRgb(11, 22, 33));
+
+		// A new failure streak logs once again after recovery.
+		grabber.forceReallocate = true;
+		grabber.reallocateResult = false;
+		grabber.grab();
+		QCOMPARE(s_reallocCriticals, 2);
+		grabber.forceReallocate = false;
+		grabber.reallocateResult = true;
+	}
+
+	// 2. Default contract (preserveLastColorWhenEmpty == false, e.g. MacOSAVGrabber buffer loss)
+	//    clears missing buffer to black instead of leaving stale LED colors frozen.
+	s2.preserveLastColorWhenEmpty = false;
+	grabber.setScreens({ s1, s2 });
 	grabber.grab();
-	QCOMPARE(attemptSpy.last().at(0).value<GrabResult>(), GrabResultOk);
-	QCOMPARE(grabResult.size(), 2);
 	QCOMPARE(grabResult[0], qRgb(240, 120, 60));
-	// Idle sibling preserves prior color instead of blacking out.
-	QCOMPARE(grabResult[1], qRgb(11, 22, 33));
+	QCOMPARE(grabResult[1], qRgb(0, 0, 0));
 
-	// 2. Truncated buffer (imgData != nullptr, imgDataSize < effectivePitch) clamps to empty and outputs black safely.
+	// 3. Truncated buffer (imgData != nullptr, imgDataSize < effectivePitch) clamps to empty and outputs black safely.
 	std::vector<unsigned char> tinyBuf(4u, 0xFFu);
 	s1.imgData = tinyBuf.data();
 	s1.imgDataSize = tinyBuf.size(); // < pitch1
+	s2.preserveLastColorWhenEmpty = true;
+	grabResult[1] = qRgb(11, 22, 33);
 	grabber.setScreens({ s1, s2 });
 	grabber.grab();
-	QCOMPARE(attemptSpy.last().at(0).value<GrabResult>(), GrabResultOk);
 	QCOMPARE(grabResult[0], qRgb(0, 0, 0));
 	QCOMPARE(grabResult[1], qRgb(11, 22, 33));
 }

@@ -22,6 +22,7 @@
 #include "../grab/include/DDuplRecoveryPolicy.hpp"
 
 #include <QtTest>
+#include <limits>
 
 void DDuplRecoveryTest::testRetryBackoffPolicies()
 {
@@ -284,8 +285,10 @@ void DDuplRecoveryTest::testPostAllocErrorTransitions()
 
 void DDuplRecoveryTest::testNullMonitorAndEmptyOutputRefreshPolicy()
 {
-	// Unrelated NULL-monitor output must not tear down healthy Allocated outputs.
+	// Unrelated NULL-monitor output must not tear down healthy Allocated or AccessDenied* outputs when outputs match.
 	QCOMPARE(DDuplRecovery::shouldRefreshForNullMonitor(Allocated, true, true, false, 10000ULL, 0ULL, 0ULL), false);
+	QCOMPARE(DDuplRecovery::shouldRefreshForNullMonitor(AccessDeniedDesktop, true, true, false, 5000ULL, 1000ULL, 0ULL), false);
+	QCOMPARE(DDuplRecovery::shouldRefreshForNullMonitor(AccessDeniedDuplication, true, true, false, 10000ULL, 1000ULL, 0ULL), false);
 	// NULL-monitor with no matched outputs or non-Allocated state refreshes on cooldown.
 	QCOMPARE(DDuplRecovery::shouldRefreshForNullMonitor(Allocated, true, false, false, 10000ULL, 0ULL, 0ULL), true);
 	QCOMPARE(DDuplRecovery::shouldRefreshForNullMonitor(Allocated, true, false, false, 12000ULL, 0ULL, 10000ULL), false);
