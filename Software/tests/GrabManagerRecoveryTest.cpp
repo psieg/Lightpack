@@ -30,6 +30,7 @@
 #include <QFocusEvent>
 #include <QMetaObject>
 #include <QMouseEvent>
+#include <QScopeGuard>
 #include <QSignalSpy>
 #include <QThread>
 #include <QtTest>
@@ -791,6 +792,161 @@ void GrabManagerRecoveryTest::testGrabberBaseGrabDispatchAndD3d10ScreensWithWidg
 	QCOMPARE(qRed(grabResult[0]), 200);
 	QCOMPARE(qGreen(grabResult[0]), 100);
 	QCOMPARE(qBlue(grabResult[0]), 50);
+}
+
+namespace
+{
+class MultiScreenStubGrabber : public GrabberBase
+{
+public:
+	explicit MultiScreenStubGrabber(QObject *parent, GrabberContext *context)
+		: GrabberBase(parent, context)
+	{}
+
+	const char *name() const override { return "MultiScreenStubGrabber"; }
+
+	void setScreens(const QList<GrabbedScreen> &screens)
+	{
+		_screensWithWidgets = screens;
+	}
+
+	bool forceReallocate = false;
+	bool reallocateResult = true;
+	int reallocateCalls = 0;
+
+protected:
+	QList<ScreenInfo> *screensWithWidgets(QList<ScreenInfo> *result, const QList<GrabWidget *> &grabWidgets) override
+	{
+		Q_UNUSED(grabWidgets);
+		result->clear();
+		for (const GrabbedScreen &s : _screensWithWidgets)
+			result->append(s.screenInfo);
+		return result;
+	}
+
+	bool isReallocationNeeded(const QList<ScreenInfo> &grabScreens) const override
+	{
+		return forceReallocate || GrabberBase::isReallocationNeeded(grabScreens);
+	}
+
+	bool reallocate(const QList<ScreenInfo> &grabScreens) override
+	{
+		Q_UNUSED(grabScreens);
+		++reallocateCalls;
+		return reallocateResult;
+	}
+
+	GrabResult grabScreens() override
+	{
+		return GrabResultOk;
+	}
+};
+} // namespace
+
+void GrabManagerRecoveryTest::testGrabberBasePreservesIdleSiblingAndClampsTruncatedBuffer()
+{
+	GrabWidget w1(0, AllowMove);
+	w1.setGeometry(10, 10, 20, 20);
+	w1.show();
+	GrabWidget w2(1, AllowMove);
+	w2.setGeometry(500, 10, 20, 20);
+	w2.show();
+
+	QList<GrabWidget *> widgets{ &w1, &w2 };
+	QList<QRgb> grabResult{ qRgb(1, 2, 3), qRgb(11, 22, 33) };
+	GrabberContext ctx;
+	ctx.grabWidgets = &widgets;
+	ctx.grabResult = &grabResult;
+
+	MultiScreenStubGrabber grabber(nullptr, &ctx);
+	const QRect r1 = w1.deviceFrameGeometry().adjusted(-4, -4, 4, 4);
+	const QRect r2 = w2.deviceFrameGeometry().adjusted(-4, -4, 4, 4);
+	const size_t pitch1 = static_cast<size_t>(r1.width()) * 4u;
+	std::vector<unsigned char> frame1(pitch1 * static_cast<size_t>(r1.height()));
+	for (size_t i = 0; i < frame1.size(); i += 4u) {
+		frame1[i + 0] = 60u;  // B
+		frame1[i + 1] = 120u; // G
+		frame1[i + 2] = 240u; // R
+		frame1[i + 3] = 255u;
+	}
+
+	GrabbedScreen s1;
+	s1.screenInfo.rect = r1;
+	s1.imgData = frame1.data();
+	s1.imgDataSize = frame1.size();
+	s1.bytesPerRow = pitch1;
+	s1.imgFormat = BufferFormatArgb;
+
+	GrabbedScreen s2;
+	s2.screenInfo.rect = r2;
+	s2.imgData = nullptr; // awaiting first post-reallocation frame
+	s2.imgDataSize = 0;
+	s2.bytesPerRow = static_cast<size_t>(r2.width()) * 4u;
+	s2.imgFormat = BufferFormatArgb;
+	s2.preserveLastColorWhenEmpty = true;
+
+	grabber.setScreens({ s1, s2 });
+
+	// 1. Repeated reallocate failures emit GrabResultError without touching grabResult,
+	//    log qCritical only once per failure streak, and reset once reallocate succeeds.
+	{
+		static int s_reallocCriticals = 0;
+		s_reallocCriticals = 0;
+		const QtMessageHandler prevHandler = qInstallMessageHandler([](QtMsgType type, const QMessageLogContext &, const QString &msg) {
+			if (type == QtCriticalMsg && msg.contains(QLatin1String("couldn't reallocate grabbing buffer")))
+				++s_reallocCriticals;
+		});
+		const auto restoreHandler = qScopeGuard([prevHandler]() {
+			qInstallMessageHandler(prevHandler);
+		});
+
+		QSignalSpy attemptSpy(&grabber, &GrabberBase::frameGrabAttempted);
+		grabber.forceReallocate = true;
+		grabber.reallocateResult = false;
+		grabber.grab();
+		grabber.grab();
+		QCOMPARE(attemptSpy.count(), 2);
+		QCOMPARE(attemptSpy.last().at(0).value<GrabResult>(), GrabResultError);
+		QCOMPARE(s_reallocCriticals, 1);
+		QCOMPARE(grabResult[0], qRgb(1, 2, 3));
+		QCOMPARE(grabResult[1], qRgb(11, 22, 33));
+
+		grabber.reallocateResult = true;
+		grabber.forceReallocate = false;
+		grabber.grab();
+		QCOMPARE(attemptSpy.last().at(0).value<GrabResult>(), GrabResultOk);
+		QCOMPARE(grabResult.size(), 2);
+		QCOMPARE(grabResult[0], qRgb(240, 120, 60));
+		// Opt-in preserveLastColorWhenEmpty keeps prior color while awaiting first frame.
+		QCOMPARE(grabResult[1], qRgb(11, 22, 33));
+
+		// A new failure streak logs once again after recovery.
+		grabber.forceReallocate = true;
+		grabber.reallocateResult = false;
+		grabber.grab();
+		QCOMPARE(s_reallocCriticals, 2);
+		grabber.forceReallocate = false;
+		grabber.reallocateResult = true;
+	}
+
+	// 2. Default contract (preserveLastColorWhenEmpty == false, e.g. MacOSAVGrabber buffer loss)
+	//    clears missing buffer to black instead of leaving stale LED colors frozen.
+	s2.preserveLastColorWhenEmpty = false;
+	grabber.setScreens({ s1, s2 });
+	grabber.grab();
+	QCOMPARE(grabResult[0], qRgb(240, 120, 60));
+	QCOMPARE(grabResult[1], qRgb(0, 0, 0));
+
+	// 3. Truncated buffer (imgData != nullptr, imgDataSize < effectivePitch) clamps to empty and outputs black safely.
+	std::vector<unsigned char> tinyBuf(4u, 0xFFu);
+	s1.imgData = tinyBuf.data();
+	s1.imgDataSize = tinyBuf.size(); // < pitch1
+	s2.preserveLastColorWhenEmpty = true;
+	grabResult[1] = qRgb(11, 22, 33);
+	grabber.setScreens({ s1, s2 });
+	grabber.grab();
+	QCOMPARE(grabResult[0], qRgb(0, 0, 0));
+	QCOMPARE(grabResult[1], qRgb(11, 22, 33));
 }
 
 void GrabManagerRecoveryTest::testPreArmedThreadCleanupNormalAndDetached()

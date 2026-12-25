@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 enum DDuplGrabberState
 {
@@ -46,6 +47,8 @@ constexpr std::uint64_t kDesktopAccessDeniedRetryMs = 1000;
 constexpr std::uint64_t kDuplicationAccessDeniedRetryMs = 5000;
 constexpr std::uint64_t kTransientErrorRetryMs = 5000;
 constexpr std::int32_t kHResultNotImpl = static_cast<std::int32_t>(0x80004001u);
+constexpr std::int32_t kHResultInvalidArg = static_cast<std::int32_t>(0x80070057u);
+constexpr std::int32_t kDxgiErrorUnsupported = static_cast<std::int32_t>(0x887A0004u);
 
 inline bool shouldRetryAllocation(DDuplGrabberState state, std::uint64_t nowMs, std::uint64_t lastFailureMs)
 {
@@ -131,6 +134,92 @@ inline bool shouldRetryCooldown(std::uint64_t nowMs, std::uint64_t lastCheckMs, 
 	return nowMs >= lastCheckMs && (nowMs - lastCheckMs) >= cooldownMs;
 }
 
+inline bool shouldFallbackFromDuplicateOutput1(std::int32_t hr)
+{
+	return hr == kHResultNotImpl || hr == kHResultInvalidArg || hr == kDxgiErrorUnsupported;
+}
+
+struct PostAllocErrorTransition
+{
+	DDuplGrabberState nextState = TransientError;
+	bool adaptersDirty = true;
+	std::uint64_t nextLastRetryCheckMs = 0;
+};
+
+inline PostAllocErrorTransition transitionAfterGrabError(
+	bool isAccessLostOrInvalidCall,
+	bool hadSuccessfulFrameSinceAlloc,
+	std::uint64_t nowMs)
+{
+	if (isAccessLostOrInvalidCall && hadSuccessfulFrameSinceAlloc)
+		return { LostAccess, true, 0 };
+	return { TransientError, true, nowMs };
+}
+
+inline bool shouldAllowOutputDiscoveryRefresh(
+	DDuplGrabberState state,
+	std::uint64_t nowMs,
+	std::uint64_t lastFailureMs)
+{
+	if (state == Unavailable)
+		return false;
+	if (state == TransientError || state == AccessDeniedDesktop || state == AccessDeniedDuplication)
+		return shouldRetryAllocation(state, nowMs, lastFailureMs);
+	return true;
+}
+
+inline bool shouldRefreshForNullMonitor(
+	DDuplGrabberState state,
+	bool sawNullMonitor,
+	bool matchedAnyOutput,
+	bool noRecursion,
+	std::uint64_t nowMs,
+	std::uint64_t lastFailureMs,
+	std::uint64_t lastNullMonitorCheckMs)
+{
+	if (noRecursion || !sawNullMonitor)
+		return false;
+	if (matchedAnyOutput
+		&& (state == Allocated || state == AccessDeniedDesktop || state == AccessDeniedDuplication))
+	{
+		return false;
+	}
+	return shouldAllowOutputDiscoveryRefresh(state, nowMs, lastFailureMs)
+		&& shouldRetryCooldown(nowMs, lastNullMonitorCheckMs, kTransientErrorRetryMs);
+}
+
+inline bool shouldRefreshForEmptyOutputs(
+	DDuplGrabberState state,
+	bool matchedAnyOutput,
+	bool hasGrabWidgets,
+	bool noRecursion,
+	std::uint64_t nowMs,
+	std::uint64_t lastFailureMs,
+	std::uint64_t lastEmptyOutputCheckMs)
+{
+	if (noRecursion || matchedAnyOutput || !hasGrabWidgets)
+		return false;
+	return shouldAllowOutputDiscoveryRefresh(state, nowMs, lastFailureMs)
+		&& shouldRetryCooldown(nowMs, lastEmptyOutputCheckMs, kTransientErrorRetryMs);
+}
+
+struct DisplayConfigCandidate
+{
+	bool targetAvailable = false;
+	bool adapterMatches = false;
+	bool advancedColorEnabled = false;
+	bool whiteScaleOk = false;
+};
+
+inline int scoreDisplayConfigCandidate(const DisplayConfigCandidate& c)
+{
+	if (!c.targetAvailable)
+		return -1;
+	return (c.adapterMatches ? 4 : 0)
+		+ (c.advancedColorEnabled ? 2 : 0)
+		+ (c.whiteScaleOk ? 1 : 0);
+}
+
 inline bool isPermanentDuplicateOutputError(std::int32_t hr)
 {
 	// E_NOTIMPL indicates Desktop Duplication is fundamentally unsupported
@@ -175,7 +264,12 @@ inline BlackBufferLayout calculateBlackBufferLayout(
 	const std::uint8_t clampedShift = downscaleMipLevel < 30 ? downscaleMipLevel : 30;
 	layout.width = (std::max)(1, safeWidth >> clampedShift);
 	layout.height = (std::max)(1, safeHeight >> clampedShift);
+	const std::size_t maxSize = (std::numeric_limits<std::size_t>::max)();
+	if (static_cast<std::size_t>(layout.width) > maxSize / 4u)
+		return { 0, 0, 0, 0 };
 	layout.bytesPerRow = static_cast<std::size_t>(layout.width) * 4u;
+	if (static_cast<std::size_t>(layout.height) > maxSize / layout.bytesPerRow)
+		return { 0, 0, 0, 0 };
 	layout.totalBytes = static_cast<std::size_t>(layout.height) * layout.bytesPerRow;
 	return layout;
 }

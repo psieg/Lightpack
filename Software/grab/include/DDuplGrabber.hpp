@@ -25,7 +25,6 @@
 #pragma once
 
 #include <GrabberBase.hpp>
-#include "DDuplRecoveryPolicy.hpp"
 #ifdef DDUPL_GRAB_SUPPORT
 
 #if !defined NOMINMAX
@@ -41,6 +40,7 @@
 #include <memory>
 
 #include "SystemSession.hpp"
+#include "DDuplRecoveryPolicy.hpp"
 enum DDuplGrabberThreadCommand
 {
 	Exit,
@@ -81,6 +81,8 @@ protected:
 	bool pollPendingThreadCommand();
 	void commitWorkerReallocateResult();
 	void freeScreens();
+	void handlePostAllocError(bool isAccessLostOrInvalidCall);
+	void releaseWorkerAdaptersIfIdle();
 	GrabResult returnBlackBuffer();
 	bool runThreadCommand(DWORD timeout);
 
@@ -89,9 +91,12 @@ private:
 	QList<ScreenInfo> m_cachedScreensWithWidgets;
 	ULONGLONG m_lastEmptyOutputCheck;
 	ULONGLONG m_lastNullMonitorCheck;
+	ULONGLONG m_lastErrorLogMs;
 	bool m_dllsInitialized;
 	bool m_threadCommandPending;
 	bool m_grabbingRequested;
+	bool m_hadFrameSinceAlloc;
+	bool m_releaseResourcesOnWorkerComplete;
 	std::atomic<bool> m_pendingDisplayReset;
 	HANDLE m_thread;
 	bool m_isSessionLocked;

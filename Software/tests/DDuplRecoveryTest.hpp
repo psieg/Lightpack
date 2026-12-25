@@ -38,6 +38,11 @@ private Q_SLOTS:
 	void testSessionResetTriggers();
 	void testBlackBufferLayoutMatchesArgbPitch();
 	void testBlackBufferLayoutEdgeCasesAndRotation();
+	void testDuplicateOutput1FallbackPolicy();
+	void testPostAllocErrorTransitions();
+	void testNullMonitorAndEmptyOutputRefreshPolicy();
+	void testDisplayConfigCandidateRanking();
+	void testBlackBufferLayoutOverflow();
 };
 
 #endif // DDUPLRECOVERYTEST_HPP

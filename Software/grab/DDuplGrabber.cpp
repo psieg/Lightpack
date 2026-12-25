@@ -38,7 +38,9 @@
 #include <atomic>
 #include <cstring>
 #include <cwchar>
+#include <limits>
 #include <memory>
+#include <new>
 #include <vector>
 _COM_SMARTPTR_TYPEDEF(IDXGIFactory1, __uuidof(IDXGIFactory1));
 _COM_SMARTPTR_TYPEDEF(IDXGIAdapter1, __uuidof(IDXGIAdapter1));
@@ -69,8 +71,8 @@ typedef HRESULT(WINAPI *D3D11CreateDeviceFunc)(
 	_Out_opt_ ID3D11DeviceContext** ppImmediateContext);
 
 #define ACQUIRE_TIMEOUT_INTERVAL 0 // timing is done via the timer freqency, so we don't wait again
-#define THREAD_DESTRUCTION_WAIT_TIMEOUT 3000
-#define THREAD_REALLOCATE_WAIT_TIMEOUT 5000
+#define THREAD_DESTRUCTION_WAIT_TIMEOUT 1500
+#define THREAD_REALLOCATE_WAIT_TIMEOUT 1000
 #define SDR_WHITE_REFRESH_INTERVAL_MS 2000
 
 namespace {
@@ -108,14 +110,98 @@ namespace {
 		IDXGIOutputDuplication* duplication{nullptr};
 	};
 
+	struct ScopedSurfaceUnmap
+	{
+		explicit ScopedSurfaceUnmap(IDXGISurface1* s = nullptr)
+			: surface(s)
+		{}
+
+		~ScopedSurfaceUnmap()
+		{
+			unmapNow();
+		}
+
+		void attach(IDXGISurface1* s)
+		{
+			surface = s;
+		}
+
+		void release()
+		{
+			surface = nullptr;
+		}
+
+		void unmapNow()
+		{
+			if (surface) {
+				surface->Unmap();
+				surface = nullptr;
+			}
+		}
+
+		IDXGISurface1* surface{nullptr};
+	};
+
 	struct SdrWhiteLevelRequest
 	{
 		DISPLAYCONFIG_DEVICE_INFO_HEADER header;
 		ULONG sdrWhiteLevel;
 	};
 
-	bool resolveDisplayConfigTarget(const WCHAR* gdiDeviceName, LUID& outAdapterId, UINT32& outTargetId)
+	struct AdvancedColorInfoRequest
 	{
+		DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+		UINT32 value; // bit 0: advancedColorSupported, bit 1: advancedColorEnabled
+		INT32 colorEncoding;
+		UINT32 bitsPerColorChannel;
+	};
+
+	bool tryQueryAdvancedColorEnabled(LUID adapterId, UINT32 targetId, bool& outEnabled)
+	{
+		static constexpr DISPLAYCONFIG_DEVICE_INFO_TYPE kGetAdvancedColorInfo =
+			static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(9); // DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO
+
+		AdvancedColorInfoRequest request = {};
+		request.header.type = kGetAdvancedColorInfo;
+		request.header.size = sizeof(request);
+		request.header.adapterId = adapterId;
+		request.header.id = targetId;
+
+		if (DisplayConfigGetDeviceInfo(&request.header) == ERROR_SUCCESS) {
+			outEnabled = (request.value & 0x2u) != 0;
+			return true;
+		}
+		return false;
+	}
+
+	bool tryQuerySdrWhiteScale(LUID adapterId, UINT32 targetId, float& outScale)
+	{
+		static constexpr DISPLAYCONFIG_DEVICE_INFO_TYPE kGetSdrWhiteLevel =
+			static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(11); // DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL
+
+		SdrWhiteLevelRequest request = {};
+		request.header.type = kGetSdrWhiteLevel;
+		request.header.size = sizeof(request);
+		request.header.adapterId = adapterId;
+		request.header.id = targetId;
+
+		if (DisplayConfigGetDeviceInfo(&request.header) == ERROR_SUCCESS && request.sdrWhiteLevel > 0) {
+			outScale = Grab::HdrToneMapping::sdrWhiteLevelToScale(request.sdrWhiteLevel);
+			return true;
+		}
+		return false;
+	}
+
+	bool resolveDisplayConfigTarget(
+		const WCHAR* gdiDeviceName,
+		const LUID* expectedAdapterLuid,
+		LUID& outAdapterId,
+		UINT32& outTargetId,
+		float* outWhiteScale = nullptr,
+		bool* outHasWhiteScale = nullptr)
+	{
+		if (outHasWhiteScale)
+			*outHasWhiteScale = false;
 		if (!gdiDeviceName || gdiDeviceName[0] == L'\0')
 			return false;
 
@@ -138,40 +224,63 @@ namespace {
 			return false;
 
 		paths.resize(pathCount);
+		bool found = false;
+		int bestScore = -1;
+		LUID bestAdapterId = {};
+		UINT32 bestTargetId = 0;
+		float bestWhiteScale = Grab::HdrToneMapping::kDefaultSdrWhiteScale;
+		bool bestWhiteScaleOk = false;
+
 		for (const DISPLAYCONFIG_PATH_INFO& path : paths) {
+			if (!path.targetInfo.targetAvailable)
+				continue;
+
 			DISPLAYCONFIG_SOURCE_DEVICE_NAME sourceName = {};
 			sourceName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
 			sourceName.header.size = sizeof(sourceName);
 			sourceName.header.adapterId = path.sourceInfo.adapterId;
 			sourceName.header.id = path.sourceInfo.id;
 
-			if (DisplayConfigGetDeviceInfo(&sourceName.header) == ERROR_SUCCESS
-				&& std::wcscmp(sourceName.viewGdiDeviceName, gdiDeviceName) == 0)
+			if (DisplayConfigGetDeviceInfo(&sourceName.header) != ERROR_SUCCESS
+				|| std::wcscmp(sourceName.viewGdiDeviceName, gdiDeviceName) != 0)
 			{
-				outAdapterId = path.targetInfo.adapterId;
-				outTargetId = path.targetInfo.id;
-				return true;
+				continue;
+			}
+
+			const bool adapterMatches = expectedAdapterLuid != nullptr
+				&& ((path.sourceInfo.adapterId.LowPart == expectedAdapterLuid->LowPart
+					&& path.sourceInfo.adapterId.HighPart == expectedAdapterLuid->HighPart)
+				|| (path.targetInfo.adapterId.LowPart == expectedAdapterLuid->LowPart
+					&& path.targetInfo.adapterId.HighPart == expectedAdapterLuid->HighPart));
+			bool advancedColorEnabled = false;
+			tryQueryAdvancedColorEnabled(path.targetInfo.adapterId, path.targetInfo.id, advancedColorEnabled);
+			float queriedScale = Grab::HdrToneMapping::kDefaultSdrWhiteScale;
+			const bool whiteScaleOk = tryQuerySdrWhiteScale(path.targetInfo.adapterId, path.targetInfo.id, queriedScale);
+
+			const int score = DDuplRecovery::scoreDisplayConfigCandidate(
+				{ path.targetInfo.targetAvailable != FALSE, adapterMatches, advancedColorEnabled, whiteScaleOk });
+			if (score > bestScore) {
+				found = true;
+				bestScore = score;
+				bestAdapterId = path.targetInfo.adapterId;
+				bestTargetId = path.targetInfo.id;
+				bestWhiteScale = queriedScale;
+				bestWhiteScaleOk = whiteScaleOk;
+				if (bestScore == 7)
+					break;
 			}
 		}
-		return false;
-	}
 
-	bool tryQuerySdrWhiteScale(LUID adapterId, UINT32 targetId, float& outScale)
-	{
-		static constexpr DISPLAYCONFIG_DEVICE_INFO_TYPE kGetSdrWhiteLevel =
-			static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(11); // DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL
+		if (!found)
+			return false;
 
-		SdrWhiteLevelRequest request = {};
-		request.header.type = kGetSdrWhiteLevel;
-		request.header.size = sizeof(request);
-		request.header.adapterId = adapterId;
-		request.header.id = targetId;
-
-		if (DisplayConfigGetDeviceInfo(&request.header) == ERROR_SUCCESS && request.sdrWhiteLevel > 0) {
-			outScale = Grab::HdrToneMapping::sdrWhiteLevelToScale(request.sdrWhiteLevel);
-			return true;
+		outAdapterId = bestAdapterId;
+		outTargetId = bestTargetId;
+		if (outWhiteScale && outHasWhiteScale && bestWhiteScaleOk) {
+			*outWhiteScale = bestWhiteScale;
+			*outHasWhiteScale = true;
 		}
-		return false;
+		return true;
 	}
 
 	bool isOutputHdrColorSpace(IDXGIOutput* output)
@@ -203,6 +312,7 @@ struct DDuplScreenData
 	ID3D11DeviceContextPtr context{nullptr};
 
 	ID3D11Texture2DPtr textureCopy{nullptr};
+	IDXGISurface1Ptr mappedSurface{nullptr};
 	ID3D11Texture2DPtr scaledTexture{nullptr};
 	ID3D11ShaderResourceViewPtr scaledTextureView{nullptr};
 	UINT cachedMipWidth{0};
@@ -215,6 +325,8 @@ struct DDuplScreenData
 	bool usesHdrBuffer{false};
 	WCHAR deviceName[32]{};
 	bool isHdrOutput{true};
+	bool hasAdapterLuid{false};
+	LUID adapterLuid{};
 	bool hasDisplayConfigTarget{false};
 	LUID displayAdapterId{};
 	UINT32 displayTargetId{0};
@@ -226,15 +338,21 @@ namespace {
 	void refreshSdrWhiteScale(DDuplScreenData& screenData, ULONGLONG nowMs)
 	{
 		screenData.lastSdrWhiteCheckMs = nowMs;
+		const LUID* expectedAdapter = screenData.hasAdapterLuid ? &screenData.adapterLuid : nullptr;
 
 		if (!screenData.hasDisplayConfigTarget) {
 			LUID adapterId = {};
 			UINT32 targetId = 0;
-			if (!resolveDisplayConfigTarget(screenData.deviceName, adapterId, targetId))
+			float resolvedScale = screenData.sdrWhiteScale;
+			bool hasResolvedScale = false;
+			if (!resolveDisplayConfigTarget(screenData.deviceName, expectedAdapter, adapterId, targetId, &resolvedScale, &hasResolvedScale))
 				return;
 			screenData.hasDisplayConfigTarget = true;
 			screenData.displayAdapterId = adapterId;
 			screenData.displayTargetId = targetId;
+			if (hasResolvedScale)
+				screenData.sdrWhiteScale = resolvedScale;
+			return;
 		}
 
 		float queriedScale = screenData.sdrWhiteScale;
@@ -245,19 +363,24 @@ namespace {
 
 		LUID adapterId = {};
 		UINT32 targetId = 0;
-		if (!resolveDisplayConfigTarget(screenData.deviceName, adapterId, targetId)) {
+		float resolvedScale = screenData.sdrWhiteScale;
+		bool hasResolvedScale = false;
+		if (!resolveDisplayConfigTarget(screenData.deviceName, expectedAdapter, adapterId, targetId, &resolvedScale, &hasResolvedScale)) {
 			screenData.hasDisplayConfigTarget = false;
 			return;
 		}
 		screenData.displayAdapterId = adapterId;
 		screenData.displayTargetId = targetId;
-		if (tryQuerySdrWhiteScale(adapterId, targetId, queriedScale)) {
-			screenData.sdrWhiteScale = queriedScale;
-		}
+		if (hasResolvedScale)
+			screenData.sdrWhiteScale = resolvedScale;
 	}
 
 	void releaseScreenImageBuffer(GrabbedScreen& screen, DDuplScreenData* screenData)
 	{
+		if (screenData && screenData->mappedSurface) {
+			screenData->mappedSurface->Unmap();
+			screenData->mappedSurface = nullptr;
+		}
 		if (screenData && screenData->usesHdrBuffer) {
 			screenData->usesHdrBuffer = false;
 		} else if (screenData && screenData->textureCopy) {
@@ -267,6 +390,7 @@ namespace {
 		}
 		screen.imgData = NULL;
 		screen.imgDataSize = 0;
+		screen.preserveLastColorWhenEmpty = false;
 	}
 
 	void freeScreenList(QList<GrabbedScreen>& screens)
@@ -331,6 +455,9 @@ struct DDuplWorkerState
 namespace {
 	bool recreateAdaptersOnState(DDuplWorkerState& ws)
 	{
+		if (ws.cancelRequested.load(std::memory_order_acquire))
+			return false;
+
 		ws.adapters.clear();
 		ws.factory = nullptr;
 
@@ -341,6 +468,8 @@ namespace {
 
 		IDXGIFactory1Ptr factory;
 		HRESULT hr = ((CreateDXGIFactory1Func)ws.createDXGIFactory1Func)(__uuidof(IDXGIFactory1), (void**)&factory);
+		if (ws.cancelRequested.load(std::memory_order_acquire))
+			return false;
 		if (FAILED(hr) || !factory)
 		{
 			qCritical(Q_FUNC_INFO " Failed to CreateDXGIFactory1: 0x%X", hr);
@@ -350,13 +479,19 @@ namespace {
 
 		IDXGIAdapter1Ptr adapter;
 		HRESULT enumHr = S_OK;
-		for (int i = 0; SUCCEEDED(enumHr = factory->EnumAdapters1(i, &adapter)); i++)
+		for (int i = 0; !ws.cancelRequested.load(std::memory_order_acquire) && SUCCEEDED(enumHr = factory->EnumAdapters1(i, &adapter)); i++)
 		{
 			DXGI_ADAPTER_DESC1 desc;
 			if (FAILED(adapter->GetDesc1(&desc)))
 				continue;
-			DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Found Adapter: " << QString::fromWCharArray(desc.Description);
+			if (!ws.cancelRequested.load(std::memory_order_acquire))
+				DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Found Adapter: " << QString::fromWCharArray(desc.Description);
 			ws.adapters.push_back(adapter);
+		}
+		if (ws.cancelRequested.load(std::memory_order_acquire)) {
+			ws.adapters.clear();
+			ws.adaptersDirty = true;
+			return false;
 		}
 		if (enumHr != DXGI_ERROR_NOT_FOUND) {
 			qWarning(Q_FUNC_INFO " EnumAdapters1 stopped unexpectedly: 0x%X", enumHr);
@@ -405,14 +540,30 @@ namespace {
 	// Must be called from DDuplGrabberThreadProc !
 	bool reallocateOnState(DDuplWorkerState& ws, const QList< ScreenInfo > &grabScreens, bool noRecursion = false)
 	{
+		const auto isCancelled = [&ws]() {
+			return ws.cancelRequested.load(std::memory_order_acquire);
+		};
+
+		if (isCancelled()) {
+			freeScreenList(ws.builtScreens);
+			return false;
+		}
+
 		if (!ensureAdaptersReadyOnState(ws, &ws.builtScreens))
 			return false;
 
+		if (isCancelled()) {
+			freeScreenList(ws.builtScreens);
+			return false;
+		}
+
 		freeScreenList(ws.builtScreens);
 
-		HDESK screensaverDesk = OpenInputDesktop(0, true, DESKTOP_SWITCHDESKTOP);
+		HDESK screensaverDesk = OpenInputDesktop(0, FALSE, DESKTOP_SWITCHDESKTOP);
 		if (!screensaverDesk) {
 			DWORD err = GetLastError();
+			if (isCancelled())
+				return false;
 
 			if (err == ERROR_ACCESS_DENIED) {
 				// fake success, see grabScreens
@@ -432,6 +583,8 @@ namespace {
 		BOOL success = SetThreadDesktop(screensaverDesk);
 		DWORD setDesktopErr = success ? ERROR_SUCCESS : GetLastError();
 		CloseDesktop(screensaverDesk);
+		if (isCancelled())
+			return false;
 		if (!success) {
 			ws.state = TransientError;
 			ws.lastRetryCheck = GetTickCount64();
@@ -448,10 +601,13 @@ namespace {
 		};
 
 		if (!noRecursion && ws.factory && ws.factory->IsCurrent() == FALSE) {
-			qWarning(Q_FUNC_INFO " DXGI factory is stale. Recreating adapters");
-			if (!recreateAdaptersOnState(ws)) {
-				ws.state = TransientError;
-				ws.lastRetryCheck = GetTickCount64();
+			if (!isCancelled())
+				qWarning(Q_FUNC_INFO " DXGI factory is stale. Recreating adapters");
+			if (isCancelled() || !recreateAdaptersOnState(ws)) {
+				if (!isCancelled()) {
+					ws.state = TransientError;
+					ws.lastRetryCheck = GetTickCount64();
+				}
 				return false;
 			}
 			return reallocateOnState(ws, grabScreens, true);
@@ -459,14 +615,21 @@ namespace {
 
 		for (const IDXGIAdapter1Ptr& adapter : ws.adapters)
 		{
+			if (isCancelled()) {
+				freeScreenList(ws.builtScreens);
+				return false;
+			}
 			if (ws.builtScreens.size() == grabScreens.size())
 				break;
+
+			DXGI_ADAPTER_DESC1 adapterDesc = {};
+			const bool hasAdapterLuid = SUCCEEDED(adapter->GetDesc1(&adapterDesc));
 
 			ID3D11DevicePtr device;
 			ID3D11DeviceContextPtr context;
 			IDXGIOutputPtr output;
 			HRESULT outHr = S_OK;
-			for (int i = 0; ws.builtScreens.size() < grabScreens.size() && SUCCEEDED(outHr = adapter->EnumOutputs(i, &output)); i++)
+			for (int i = 0; !isCancelled() && ws.builtScreens.size() < grabScreens.size() && SUCCEEDED(outHr = adapter->EnumOutputs(i, &output)); i++)
 			{
 				DXGI_OUTPUT_DESC outputDesc{};
 				if (FAILED(output->GetDesc(&outputDesc)))
@@ -477,6 +640,10 @@ namespace {
 
 				for (const ScreenInfo& screenInfo : grabScreens)
 				{
+					if (isCancelled()) {
+						freeScreenList(ws.builtScreens);
+						return false;
+					}
 					if (screenInfo.handle != outputDesc.Monitor || alreadyMatched(outputDesc.Monitor))
 						continue;
 
@@ -484,14 +651,20 @@ namespace {
 						D3D_FEATURE_LEVEL featureLevel;
 						HRESULT devHr = ((D3D11CreateDeviceFunc)ws.d3d11CreateDeviceFunc)(
 							adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &device, &featureLevel, &context);
+						if (isCancelled()) {
+							freeScreenList(ws.builtScreens);
+							return false;
+						}
 						if (FAILED(devHr))
 						{
 							qCritical(Q_FUNC_INFO " Failed to create D3D11 device: 0x%X", devHr);
 							freeScreenList(ws.builtScreens);
-							if (!noRecursion && recreateAdaptersOnState(ws))
+							if (!noRecursion && !isCancelled() && recreateAdaptersOnState(ws))
 								return reallocateOnState(ws, grabScreens, true);
-							ws.state = TransientError;
-							ws.lastRetryCheck = GetTickCount64();
+							if (!isCancelled()) {
+								ws.state = TransientError;
+								ws.lastRetryCheck = GetTickCount64();
+							}
 							return false;
 						}
 					}
@@ -500,12 +673,15 @@ namespace {
 					HRESULT hr = output->QueryInterface(IID_IDXGIOutput1, (void**)&output1);
 					if (FAILED(hr))
 					{
-						qCritical(Q_FUNC_INFO " Failed to cast output to IDXGIOutput1: 0x%X", hr);
+						if (!isCancelled())
+							qCritical(Q_FUNC_INFO " Failed to cast output to IDXGIOutput1: 0x%X", hr);
 						freeScreenList(ws.builtScreens);
-						if (!noRecursion && recreateAdaptersOnState(ws))
+						if (!noRecursion && !isCancelled() && recreateAdaptersOnState(ws))
 							return reallocateOnState(ws, grabScreens, true);
-						ws.state = TransientError;
-						ws.lastRetryCheck = GetTickCount64();
+						if (!isCancelled()) {
+							ws.state = TransientError;
+							ws.lastRetryCheck = GetTickCount64();
+						}
 						return false;
 					}
 
@@ -518,12 +694,21 @@ namespace {
 					IDXGIOutput5Ptr output5;
 					if (SUCCEEDED(output->QueryInterface(__uuidof(IDXGIOutput5), (void**)&output5))) {
 						hr = output5->DuplicateOutput1(device, 0, ARRAYSIZE(kSupportedFormats), kSupportedFormats, &duplication);
-						if (hr == E_NOTIMPL) {
-							qWarning(Q_FUNC_INFO " DuplicateOutput1 not implemented, falling back to DuplicateOutput");
+						if (DDuplRecovery::shouldFallbackFromDuplicateOutput1(hr)) {
+							duplication = nullptr;
+							if (isCancelled()) {
+								freeScreenList(ws.builtScreens);
+								return false;
+							}
+							qWarning(Q_FUNC_INFO " DuplicateOutput1 returned 0x%X, falling back to DuplicateOutput", hr);
 							hr = output1->DuplicateOutput(device, &duplication);
 						}
 					} else {
 						hr = output1->DuplicateOutput(device, &duplication);
+					}
+					if (isCancelled()) {
+						freeScreenList(ws.builtScreens);
+						return false;
 					}
 					if (hr == E_ACCESSDENIED)
 					{
@@ -546,13 +731,15 @@ namespace {
 						freeScreenList(ws.builtScreens);
 						if (!noRecursion) {
 							qWarning(Q_FUNC_INFO " Failed to duplicate output (0x%X). Recreating adapters", hr);
-							if (recreateAdaptersOnState(ws))
+							if (!isCancelled() && recreateAdaptersOnState(ws))
 								return reallocateOnState(ws, grabScreens, true);
 						} else {
 							qCritical(Q_FUNC_INFO " Failed to duplicate output after adapter recreation: 0x%X", hr);
 						}
-						ws.state = TransientError;
-						ws.lastRetryCheck = GetTickCount64();
+						if (!isCancelled()) {
+							ws.state = TransientError;
+							ws.lastRetryCheck = GetTickCount64();
+						}
 						return false;
 					}
 
@@ -561,6 +748,7 @@ namespace {
 					grabScreen.imgFormat = BufferFormatArgb;
 					grabScreen.screenInfo = screenInfo;
 					grabScreen.scale = 1.0;
+					grabScreen.preserveLastColorWhenEmpty = true;
 					switch (outputDesc.Rotation) {
 					case DXGI_MODE_ROTATION_ROTATE90:
 						grabScreen.rotation = 3; // If the screen is rotated 90, in the screen coordinates the image is rotated 270
@@ -576,6 +764,8 @@ namespace {
 					}
 					grabScreen.bytesPerRow = 0;
 					DDuplScreenData* screenData = new DDuplScreenData(output, duplication, device, context);
+					screenData->hasAdapterLuid = hasAdapterLuid;
+					screenData->adapterLuid = adapterDesc.AdapterLuid;
 					static_assert(sizeof(screenData->deviceName) == sizeof(outputDesc.DeviceName), "DeviceName size mismatch");
 					std::memcpy(screenData->deviceName, outputDesc.DeviceName, sizeof(screenData->deviceName));
 					screenData->deviceName[ARRAYSIZE(screenData->deviceName) - 1] = L'\0';
@@ -590,18 +780,25 @@ namespace {
 					break;
 				}
 			}
-			if (FAILED(outHr) && outHr != DXGI_ERROR_NOT_FOUND) {
+			if (!isCancelled() && FAILED(outHr) && outHr != DXGI_ERROR_NOT_FOUND) {
 				qWarning(Q_FUNC_INFO " EnumOutputs stopped unexpectedly: 0x%X", outHr);
 			}
+		}
+
+		if (isCancelled()) {
+			freeScreenList(ws.builtScreens);
+			return false;
 		}
 
 		if (ws.builtScreens.size() != grabScreens.size()) {
 			qWarning() << Q_FUNC_INFO << "Matched" << ws.builtScreens.size() << "of" << grabScreens.size() << "DXGI outputs during reallocation";
 			freeScreenList(ws.builtScreens);
-			if (!noRecursion && recreateAdaptersOnState(ws))
+			if (!noRecursion && !isCancelled() && recreateAdaptersOnState(ws))
 				return reallocateOnState(ws, grabScreens, true);
-			ws.state = TransientError;
-			ws.lastRetryCheck = GetTickCount64();
+			if (!isCancelled()) {
+				ws.state = TransientError;
+				ws.lastRetryCheck = GetTickCount64();
+			}
 			return false;
 		}
 
@@ -618,10 +815,22 @@ DWORD WINAPI DDuplGrabberThreadProc(LPVOID arg) {
 	std::shared_ptr<DDuplWorkerState> state = *argHolder;
 	argHolder.reset();
 
-	while (!state->cancelRequested.load()) {
+	// Ensure DuplicateOutput1 sees a Per-Monitor DPI aware thread on mixed-DPI setups.
+	if (HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
+		typedef HANDLE(WINAPI *SetThreadDpiAwarenessContextFunc)(HANDLE);
+		if (auto setDpi = reinterpret_cast<SetThreadDpiAwarenessContextFunc>(
+			GetProcAddress(user32, "SetThreadDpiAwarenessContext")))
+		{
+			if (!setDpi(reinterpret_cast<HANDLE>(static_cast<INT_PTR>(-4)))) {
+				setDpi(reinterpret_cast<HANDLE>(static_cast<INT_PTR>(-3)));
+			}
+		}
+	}
+
+	while (!state->cancelRequested.load(std::memory_order_acquire)) {
 		if (WAIT_OBJECT_0 != WaitForSingleObject(state->threadEvent, INFINITE))
 			break;
-		if (state->cancelRequested.load()) {
+		if (state->cancelRequested.load(std::memory_order_acquire)) {
 			SetEvent(state->threadReturnEvent);
 			return 0;
 		}
@@ -634,7 +843,7 @@ DWORD WINAPI DDuplGrabberThreadProc(LPVOID arg) {
 			break;
 		}
 		SetEvent(state->threadReturnEvent);
-		if (state->cancelRequested.load())
+		if (state->cancelRequested.load(std::memory_order_acquire))
 			return 0;
 	}
 	return 0;
@@ -646,9 +855,12 @@ DDuplGrabber::DDuplGrabber(QObject * parent, GrabberContext *context)
 	m_cachedScreensWithWidgets(),
 	m_lastEmptyOutputCheck(0),
 	m_lastNullMonitorCheck(0),
+	m_lastErrorLogMs(0),
 	m_dllsInitialized(false),
 	m_threadCommandPending(false),
 	m_grabbingRequested(false),
+	m_hadFrameSinceAlloc(false),
+	m_releaseResourcesOnWorkerComplete(false),
 	m_pendingDisplayReset(false),
 	m_thread(NULL),
 	m_isSessionLocked(false)
@@ -657,26 +869,10 @@ DDuplGrabber::DDuplGrabber(QObject * parent, GrabberContext *context)
 
 DDuplGrabber::~DDuplGrabber()
 {
-	bool threadExitedCleanly = (m_thread == NULL);
 	if (m_thread) {
-		if (m_threadCommandPending) {
-			if (WAIT_OBJECT_0 == WaitForSingleObject(m_worker->threadReturnEvent, THREAD_DESTRUCTION_WAIT_TIMEOUT)) {
-				m_threadCommandPending = false;
-			}
-		}
-		if (!m_threadCommandPending) {
-			m_worker->command = Exit;
-			if (runThreadCommand(THREAD_DESTRUCTION_WAIT_TIMEOUT)) {
-				if (WAIT_OBJECT_0 == WaitForSingleObject(m_thread, THREAD_DESTRUCTION_WAIT_TIMEOUT)) {
-					threadExitedCleanly = true;
-				}
-			}
-		} else {
-			qWarning(Q_FUNC_INFO " worker thread still busy during destruction");
-		}
-		if (!threadExitedCleanly) {
-			m_worker->cancelRequested.store(true);
-			SetEvent(m_worker->threadEvent);
+		m_worker->cancelRequested.store(true, std::memory_order_release);
+		SetEvent(m_worker->threadEvent);
+		if (WAIT_OBJECT_0 != WaitForSingleObject(m_thread, THREAD_DESTRUCTION_WAIT_TIMEOUT)) {
 			qWarning(Q_FUNC_INFO " detaching stuck worker thread via shared state on shutdown");
 		}
 		CloseHandle(m_thread);
@@ -773,8 +969,38 @@ bool DDuplGrabber::ensureInitialized()
 	return ensureAdaptersReadyOnState(*m_worker, &_screensWithWidgets);
 }
 
+void DDuplGrabber::releaseWorkerAdaptersIfIdle()
+{
+	freeScreenList(m_worker->builtScreens);
+	m_worker->adapters.clear();
+	m_worker->factory = nullptr;
+	m_worker->adaptersDirty = true;
+	if (m_worker->state == Allocated)
+		m_worker->state = Ready;
+}
+
+void DDuplGrabber::handlePostAllocError(bool isAccessLostOrInvalidCall)
+{
+	const ULONGLONG nowMs = GetTickCount64();
+	const auto transition = DDuplRecovery::transitionAfterGrabError(
+		isAccessLostOrInvalidCall, m_hadFrameSinceAlloc, nowMs);
+	m_hadFrameSinceAlloc = false;
+	m_worker->state = transition.nextState;
+	m_worker->adaptersDirty = transition.adaptersDirty;
+	m_worker->lastRetryCheck = transition.nextLastRetryCheckMs;
+}
+
 void DDuplGrabber::commitWorkerReallocateResult()
 {
+	m_hadFrameSinceAlloc = false;
+	if (m_releaseResourcesOnWorkerComplete && !m_grabbingRequested) {
+		m_releaseResourcesOnWorkerComplete = false;
+		m_pendingDisplayReset.store(false);
+		freeScreens();
+		releaseWorkerAdaptersIfIdle();
+		return;
+	}
+
 	freeScreens();
 	_screensWithWidgets.swap(m_worker->builtScreens);
 
@@ -787,6 +1013,7 @@ void DDuplGrabber::commitWorkerReallocateResult()
 			m_worker->lastRetryCheck = 0;
 			m_lastEmptyOutputCheck = 0;
 			m_lastNullMonitorCheck = 0;
+			m_lastErrorLogMs = 0;
 			m_worker->adaptersDirty = true;
 			if (m_worker->state == Allocated || m_worker->state == TransientError || m_worker->state == AccessDeniedDesktop || m_worker->state == AccessDeniedDuplication)
 				m_worker->state = LostAccess;
@@ -826,8 +1053,12 @@ bool DDuplGrabber::runThreadCommand(DWORD timeout) {
 
 void DDuplGrabber::startGrabbing()
 {
+	// Poll before mutating lifecycle flags so a completed pre-stop worker command still runs deferred cleanup.
+	const bool commandPending = pollPendingThreadCommand();
 	m_grabbingRequested = true;
-	if (pollPendingThreadCommand()) {
+	m_releaseResourcesOnWorkerComplete = false;
+	m_lastErrorLogMs = 0;
+	if (commandPending) {
 		m_pendingDisplayReset.store(true);
 		GrabberBase::startGrabbing();
 	} else {
@@ -847,6 +1078,14 @@ void DDuplGrabber::stopGrabbing()
 {
 	m_grabbingRequested = false;
 	GrabberBase::stopGrabbing();
+	m_hadFrameSinceAlloc = false;
+	m_cachedScreensWithWidgets.clear();
+	freeScreens();
+	if (!pollPendingThreadCommand()) {
+		releaseWorkerAdaptersIfIdle();
+	} else {
+		m_releaseResourcesOnWorkerComplete = true;
+	}
 }
 
 bool DDuplGrabber::isGrabbingStarted() const
@@ -891,6 +1130,7 @@ QList< ScreenInfo > * DDuplGrabber::__screensWithWidgets(QList< ScreenInfo > * r
 	if (!ensureInitialized())
 		return result;
 
+	bool sawNullMonitor = false;
 	for (const IDXGIAdapter1Ptr& adapter : m_worker->adapters)
 	{
 		IDXGIOutputPtr output;
@@ -905,24 +1145,7 @@ QList< ScreenInfo > * DDuplGrabber::__screensWithWidgets(QList< ScreenInfo > * r
 				continue;
 
 			if (outputDesc.Monitor == NULL) {
-				if (!noRecursion
-					&& m_worker->state != TransientError
-					&& m_worker->state != AccessDeniedDesktop
-					&& m_worker->state != AccessDeniedDuplication)
-				{
-					const ULONGLONG nowMs = GetTickCount64();
-					if (DDuplRecovery::shouldRetryCooldown(nowMs, m_lastNullMonitorCheck, DDuplRecovery::kTransientErrorRetryMs)) {
-						m_lastNullMonitorCheck = nowMs;
-						qWarning() << Q_FUNC_INFO << "Found an attached monitor with NULL handle. Recreating adapters";
-						if (recreateAdaptersOnState(*m_worker))
-							return __screensWithWidgets(result, grabWidgets, true);
-						freeScreens();
-						m_worker->state = TransientError;
-						m_worker->lastRetryCheck = nowMs;
-						result->clear();
-						return result;
-					}
-				}
+				sawNullMonitor = true;
 				DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Skipping attached monitor with NULL handle";
 				continue;
 			}
@@ -954,20 +1177,32 @@ QList< ScreenInfo > * DDuplGrabber::__screensWithWidgets(QList< ScreenInfo > * r
 		}
 	}
 
-	if (result->isEmpty() && !grabWidgets.isEmpty() && !noRecursion
-		&& m_worker->state != TransientError && m_worker->state != AccessDeniedDesktop && m_worker->state != AccessDeniedDuplication)
+	const ULONGLONG nowMs = GetTickCount64();
+	if (DDuplRecovery::shouldRefreshForNullMonitor(
+		m_worker->state, sawNullMonitor, !result->isEmpty(), noRecursion, nowMs, m_worker->lastRetryCheck, m_lastNullMonitorCheck))
 	{
-		const ULONGLONG nowMs = GetTickCount64();
-		if (DDuplRecovery::shouldRetryCooldown(nowMs, m_lastEmptyOutputCheck, DDuplRecovery::kTransientErrorRetryMs)) {
-			m_lastEmptyOutputCheck = nowMs;
-			qWarning() << Q_FUNC_INFO << "No matching DXGI outputs found for widgets; recreating adapters";
-			if (recreateAdaptersOnState(*m_worker))
-				return __screensWithWidgets(result, grabWidgets, true);
-			freeScreens();
-			m_worker->state = TransientError;
-			m_worker->lastRetryCheck = nowMs;
-			return result;
-		}
+		m_lastNullMonitorCheck = nowMs;
+		qWarning() << Q_FUNC_INFO << "Found an attached monitor with NULL handle requiring adapter refresh; recreating adapters";
+		if (recreateAdaptersOnState(*m_worker))
+			return __screensWithWidgets(result, grabWidgets, true);
+		freeScreens();
+		m_worker->state = TransientError;
+		m_worker->lastRetryCheck = nowMs;
+		result->clear();
+		return result;
+	}
+
+	if (DDuplRecovery::shouldRefreshForEmptyOutputs(
+		m_worker->state, !result->isEmpty(), !grabWidgets.isEmpty(), noRecursion, nowMs, m_worker->lastRetryCheck, m_lastEmptyOutputCheck))
+	{
+		m_lastEmptyOutputCheck = nowMs;
+		qWarning() << Q_FUNC_INFO << "No matching DXGI outputs found for widgets; recreating adapters";
+		if (recreateAdaptersOnState(*m_worker))
+			return __screensWithWidgets(result, grabWidgets, true);
+		freeScreens();
+		m_worker->state = TransientError;
+		m_worker->lastRetryCheck = nowMs;
+		return result;
 	}
 
 	m_cachedScreensWithWidgets = *result;
@@ -993,6 +1228,7 @@ void DDuplGrabber::onSessionChange(SystemSession::Status change)
 			m_worker->lastRetryCheck = 0;
 			m_lastEmptyOutputCheck = 0;
 			m_lastNullMonitorCheck = 0;
+			m_lastErrorLogMs = 0;
 			m_worker->adaptersDirty = true;
 			if (m_worker->state == TransientError || m_worker->state == AccessDeniedDesktop || m_worker->state == AccessDeniedDuplication)
 				m_worker->state = LostAccess;
@@ -1014,6 +1250,7 @@ void DDuplGrabber::onDisplayChange()
 	m_worker->lastRetryCheck = 0;
 	m_lastEmptyOutputCheck = 0;
 	m_lastNullMonitorCheck = 0;
+	m_lastErrorLogMs = 0;
 	m_worker->adaptersDirty = true;
 	if (m_worker->state == Allocated || m_worker->state == TransientError || m_worker->state == AccessDeniedDesktop || m_worker->state == AccessDeniedDuplication)
 		m_worker->state = LostAccess;
@@ -1108,10 +1345,20 @@ GrabResult DDuplGrabber::returnBlackBuffer()
 			screen.screenInfo.rect.height(),
 			DownscaleMipLevel,
 			screen.rotation);
+		const size_t sizeNeeded = layout.totalBytes;
+		screen.preserveLastColorWhenEmpty = false;
+		if (sizeNeeded == 0) {
+			const ULONGLONG nowMs = GetTickCount64();
+			if (DDuplRecovery::shouldRetryCooldown(nowMs, m_lastErrorLogMs, DDuplRecovery::kTransientErrorRetryMs)) {
+				m_lastErrorLogMs = nowMs;
+				qCritical(Q_FUNC_INFO " Black buffer layout overflow for %dx%d",
+					screen.screenInfo.rect.width(), screen.screenInfo.rect.height());
+			}
+			return GrabResultError;
+		}
 		screen.scale = 1.0 / (1 << DownscaleMipLevel);
 		screen.imgFormat = BufferFormatArgb;
 		screen.bytesPerRow = layout.bytesPerRow;
-		const size_t sizeNeeded = layout.totalBytes;
 		if (screen.imgData == NULL) {
 			screen.imgData = (unsigned char*)malloc(sizeNeeded);
 		} else if (screen.imgDataSize != sizeNeeded) {
@@ -1121,13 +1368,21 @@ GrabResult DDuplGrabber::returnBlackBuffer()
 				free((void*)screen.imgData);
 				screen.imgData = NULL;
 				screen.imgDataSize = 0;
-				qCritical(Q_FUNC_INFO " Failed to reallocate black buffer");
+				const ULONGLONG nowMs = GetTickCount64();
+				if (DDuplRecovery::shouldRetryCooldown(nowMs, m_lastErrorLogMs, DDuplRecovery::kTransientErrorRetryMs)) {
+					m_lastErrorLogMs = nowMs;
+					qCritical(Q_FUNC_INFO " Failed to reallocate black buffer");
+				}
 				return GrabResultError;
 			}
 			screen.imgData = resized;
 		}
 		if (screen.imgData == NULL) {
-			qCritical(Q_FUNC_INFO " Failed to allocate black buffer");
+			const ULONGLONG nowMs = GetTickCount64();
+			if (DDuplRecovery::shouldRetryCooldown(nowMs, m_lastErrorLogMs, DDuplRecovery::kTransientErrorRetryMs)) {
+				m_lastErrorLogMs = nowMs;
+				qCritical(Q_FUNC_INFO " Failed to allocate black buffer");
+			}
 			screen.imgDataSize = 0;
 			return GrabResultError;
 		}
@@ -1174,6 +1429,15 @@ GrabResult DDuplGrabber::grabScreens()
 		}
 	}
 
+	const auto shouldLogError = [this]() {
+		const ULONGLONG nowMs = GetTickCount64();
+		if (DDuplRecovery::shouldRetryCooldown(nowMs, m_lastErrorLogMs, DDuplRecovery::kTransientErrorRetryMs)) {
+			m_lastErrorLogMs = nowMs;
+			return true;
+		}
+		return false;
+	};
+
 	try
 	{
 		bool anyUpdate = false;
@@ -1181,8 +1445,7 @@ GrabResult DDuplGrabber::grabScreens()
 		{
 			if (screen.associatedData == NULL)
 			{
-				m_worker->state = LostAccess;
-				m_worker->adaptersDirty = true;
+				handlePostAllocError(false);
 				return GrabResultError;
 			}
 
@@ -1201,16 +1464,15 @@ GrabResult DDuplGrabber::grabScreens()
 			{
 				// in theory, DXGI_ERROR_INVALID_CALL is returned if the frame was not released
 				// it also happens in conjunction with secure desktop (even though the frame was properly released)
-				m_worker->state = LostAccess;
-				m_worker->adaptersDirty = true;
+				handlePostAllocError(true);
 				DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Lost Access to desktop" << screen.screenInfo.handle << ":" << IntToPtr(0xffffffff & hr) << ", requesting realloc";
 				return GrabResultFrameNotReady;
 			}
 			else if (FAILED(hr))
 			{
-				m_worker->state = LostAccess;
-				m_worker->adaptersDirty = true;
-				qCritical(Q_FUNC_INFO " Failed to AcquireNextFrame: 0x%X", hr);
+				handlePostAllocError(false);
+				if (shouldLogError())
+					qCritical(Q_FUNC_INFO " Failed to AcquireNextFrame: 0x%X", hr);
 				return GrabResultError;
 			}
 
@@ -1226,9 +1488,9 @@ GrabResult DDuplGrabber::grabScreens()
 			hr = resource->QueryInterface(IID_ID3D11Texture2D, (void**)&texture);
 			if (FAILED(hr))
 			{
-				m_worker->state = LostAccess;
-				m_worker->adaptersDirty = true;
-				qCritical(Q_FUNC_INFO " Failed to cast resource to ID3D11Texture2D: 0x%X", hr);
+				handlePostAllocError(false);
+				if (shouldLogError())
+					qCritical(Q_FUNC_INFO " Failed to cast resource to ID3D11Texture2D: 0x%X", hr);
 				return GrabResultError;
 			}
 
@@ -1239,13 +1501,14 @@ GrabResult DDuplGrabber::grabScreens()
 			if ((screen.rotation % 2 == 0 && (desc.Width != screen.screenInfo.rect.width() || desc.Height != screen.screenInfo.rect.height()))
 				|| (screen.rotation % 2 == 1 && (desc.Height != screen.screenInfo.rect.width() || desc.Width != screen.screenInfo.rect.height())))
 			{
-				m_worker->state = LostAccess;
-				m_worker->adaptersDirty = true;
-				qCritical(Q_FUNC_INFO " Dimension mismatch: screen %d x %d, texture %d x %d",
-					screen.screenInfo.rect.width(),
-					screen.screenInfo.rect.height(),
-					desc.Width,
-					desc.Height);
+				handlePostAllocError(false);
+				if (shouldLogError()) {
+					qCritical(Q_FUNC_INFO " Dimension mismatch: screen %d x %d, texture %d x %d",
+						screen.screenInfo.rect.width(),
+						screen.screenInfo.rect.height(),
+						desc.Width,
+						desc.Height);
+				}
 				return GrabResultError;
 			}
 			const bool isHdrFp16 = (desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -1302,9 +1565,9 @@ GrabResult DDuplGrabber::grabScreens()
 						screenData->scaledTextureView = nullptr;
 						screenData->scaledTexture = nullptr;
 						screenData->cachedMipFormat = DXGI_FORMAT_UNKNOWN;
-						m_worker->state = LostAccess;
-						m_worker->adaptersDirty = true;
-						qCritical(Q_FUNC_INFO " Failed to CreateTexture2D: 0x%X", hr);
+						handlePostAllocError(false);
+						if (shouldLogError())
+							qCritical(Q_FUNC_INFO " Failed to CreateTexture2D: 0x%X", hr);
 						return GrabResultError;
 					}
 					hr = screenData->device->CreateShaderResourceView(screenData->scaledTexture, NULL, &screenData->scaledTextureView);
@@ -1313,9 +1576,9 @@ GrabResult DDuplGrabber::grabScreens()
 						screenData->scaledTextureView = nullptr;
 						screenData->scaledTexture = nullptr;
 						screenData->cachedMipFormat = DXGI_FORMAT_UNKNOWN;
-						m_worker->state = LostAccess;
-						m_worker->adaptersDirty = true;
-						qCritical(Q_FUNC_INFO " Failed to CreateShaderResourceView: 0x%X", hr);
+						handlePostAllocError(false);
+						if (shouldLogError())
+							qCritical(Q_FUNC_INFO " Failed to CreateShaderResourceView: 0x%X", hr);
 						return GrabResultError;
 					}
 					screenData->cachedCanGenerateMips = true;
@@ -1337,15 +1600,35 @@ GrabResult DDuplGrabber::grabScreens()
 			texDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
 			texDesc.MiscFlags = 0;
 
+			const size_t maxSize = (std::numeric_limits<size_t>::max)();
+			if (static_cast<size_t>(texDesc.Width) > maxSize / 4u) {
+				handlePostAllocError(false);
+				if (shouldLogError())
+					qCritical(Q_FUNC_INFO " Staging buffer width overflow: %u", texDesc.Width);
+				return GrabResultError;
+			}
+			const size_t dstPitch = static_cast<size_t>(texDesc.Width) * 4u;
+			if (static_cast<size_t>(texDesc.Height) > maxSize / dstPitch) {
+				handlePostAllocError(false);
+				if (shouldLogError())
+					qCritical(Q_FUNC_INFO " Staging buffer size overflow: %u x %u", texDesc.Width, texDesc.Height);
+				return GrabResultError;
+			}
+
 			// reset texture and data before getting new one
 			releaseScreenImageBuffer(screen, screenData);
+
+			// Allocate HDR destination buffer before Map() so allocation failure never leaks a mapped surface.
+			if (isHdrFp16) {
+				screenData->hdrConvertedBuffer.resize(static_cast<size_t>(texDesc.Height) * dstPitch);
+			}
 
 			hr = screenData->device->CreateTexture2D(&texDesc, NULL, &screenData->textureCopy);
 			if (FAILED(hr))
 			{
-				m_worker->state = LostAccess;
-				m_worker->adaptersDirty = true;
-				qCritical(Q_FUNC_INFO " Failed to CreateTexture2D: 0x%X", hr);
+				handlePostAllocError(false);
+				if (shouldLogError())
+					qCritical(Q_FUNC_INFO " Failed to CreateTexture2D: 0x%X", hr);
 				return GrabResultError;
 			}
 
@@ -1363,9 +1646,9 @@ GrabResult DDuplGrabber::grabScreens()
 			if (FAILED(hr))
 			{
 				screenData->textureCopy = nullptr;
-				m_worker->state = LostAccess;
-				m_worker->adaptersDirty = true;
-				qCritical(Q_FUNC_INFO " Failed to cast textureCopy to IID_IDXGISurface1: 0x%X", hr);
+				handlePostAllocError(false);
+				if (shouldLogError())
+					qCritical(Q_FUNC_INFO " Failed to cast textureCopy to IID_IDXGISurface1: 0x%X", hr);
 				return GrabResultError;
 			}
 
@@ -1373,23 +1656,26 @@ GrabResult DDuplGrabber::grabScreens()
 			if (FAILED(hr))
 			{
 				screenData->textureCopy = nullptr;
-				m_worker->state = LostAccess;
-				m_worker->adaptersDirty = true;
-				qCritical(Q_FUNC_INFO " Failed to get surface map: 0x%X", hr);
+				handlePostAllocError(false);
+				if (shouldLogError())
+					qCritical(Q_FUNC_INFO " Failed to get surface map: 0x%X", hr);
 				return GrabResultError;
 			}
 
+			ScopedSurfaceUnmap surfaceUnmap(surface.GetInterfacePtr());
 			if (screenData->surfaceMap.Pitch <= 0 || screenData->surfaceMap.pBits == nullptr) {
-				surface->Unmap();
+				surfaceUnmap.unmapNow();
 				screenData->textureCopy = nullptr;
-				m_worker->state = LostAccess;
-				m_worker->adaptersDirty = true;
-				qCritical(Q_FUNC_INFO " Invalid mapped surface: pitch=%d, pBits=%p",
-					screenData->surfaceMap.Pitch,
-					screenData->surfaceMap.pBits);
+				handlePostAllocError(false);
+				if (shouldLogError()) {
+					qCritical(Q_FUNC_INFO " Invalid mapped surface: pitch=%d, pBits=%p",
+						screenData->surfaceMap.Pitch,
+						screenData->surfaceMap.pBits);
+				}
 				return GrabResultError;
 			}
 
+			const size_t mappedPitch = static_cast<size_t>(screenData->surfaceMap.Pitch);
 			if (isHdrFp16) {
 				if (screenData->isHdrOutput) {
 					const ULONGLONG nowMs = GetTickCount64();
@@ -1403,23 +1689,21 @@ GrabResult DDuplGrabber::grabScreens()
 					? screenData->sdrWhiteScale
 					: Grab::HdrToneMapping::kDefaultSdrWhiteScale;
 
-				const size_t dstPitch = static_cast<size_t>(texDesc.Width) * 4u;
-				screenData->hdrConvertedBuffer.resize(static_cast<size_t>(texDesc.Height) * dstPitch);
 				const bool converted = Grab::HdrToneMapping::convertRgba16fToArgb(
 					screenData->surfaceMap.pBits,
-					static_cast<size_t>(screenData->surfaceMap.Pitch),
+					mappedPitch,
 					texDesc.Width,
 					texDesc.Height,
 					effectiveWhiteScale,
 					screenData->hdrConvertedBuffer.data(),
 					dstPitch);
-				surface->Unmap();
+				surfaceUnmap.unmapNow();
 				screenData->textureCopy = nullptr;
 
 				if (!converted) {
-					m_worker->state = LostAccess;
-					m_worker->adaptersDirty = true;
-					qCritical(Q_FUNC_INFO " Failed to tone-map HDR FP16 frame");
+					handlePostAllocError(false);
+					if (shouldLogError())
+						qCritical(Q_FUNC_INFO " Failed to tone-map HDR FP16 frame");
 					return GrabResultError;
 				}
 
@@ -1429,13 +1713,27 @@ GrabResult DDuplGrabber::grabScreens()
 				screen.imgFormat = BufferFormatArgb;
 				screen.scale = 1.0 / (1 << effectiveMipLevel);
 				screen.bytesPerRow = dstPitch;
+				screen.preserveLastColorWhenEmpty = false;
 			} else {
+				if (mappedPitch < dstPitch || static_cast<size_t>(texDesc.Height) > maxSize / mappedPitch) {
+					surfaceUnmap.unmapNow();
+					screenData->textureCopy = nullptr;
+					handlePostAllocError(false);
+					if (shouldLogError()) {
+						qCritical(Q_FUNC_INFO " Invalid SDR mapped buffer geometry: pitch=%zu, width=%u, height=%u",
+							mappedPitch, texDesc.Width, texDesc.Height);
+					}
+					return GrabResultError;
+				}
+				screenData->mappedSurface = surface;
+				surfaceUnmap.release();
 				screenData->usesHdrBuffer = false;
 				screen.imgData = screenData->surfaceMap.pBits;
-				screen.imgDataSize = static_cast<size_t>(texDesc.Height) * static_cast<size_t>(screenData->surfaceMap.Pitch);
+				screen.imgDataSize = static_cast<size_t>(texDesc.Height) * mappedPitch;
 				screen.imgFormat = bufferFormat;
 				screen.scale = 1.0 / (1 << effectiveMipLevel);
-				screen.bytesPerRow = static_cast<size_t>(screenData->surfaceMap.Pitch);
+				screen.bytesPerRow = mappedPitch;
+				screen.preserveLastColorWhenEmpty = false;
 			}
 
 			texture = nullptr;
@@ -1446,14 +1744,23 @@ GrabResult DDuplGrabber::grabScreens()
 		if (!anyUpdate)
 			return GrabResultFrameNotReady;
 	}
+	catch (const std::bad_alloc&)
+	{
+		handlePostAllocError(false);
+		if (shouldLogError())
+			qCritical(Q_FUNC_INFO " Out of memory while converting/mapping captured frame");
+		return GrabResultError;
+	}
 	catch (const _com_error& e)
 	{
-		m_worker->state = LostAccess;
-		m_worker->adaptersDirty = true;
-		qCritical(Q_FUNC_INFO " COM Error: 0x%X", e.Error());
+		handlePostAllocError(false);
+		if (shouldLogError())
+			qCritical(Q_FUNC_INFO " COM Error: 0x%X", e.Error());
 		return GrabResultError;
 	}
 
+	m_hadFrameSinceAlloc = true;
+	m_lastErrorLogMs = 0;
 	return GrabResultOk;
 }
 

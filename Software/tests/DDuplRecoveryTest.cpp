@@ -22,6 +22,7 @@
 #include "../grab/include/DDuplRecoveryPolicy.hpp"
 
 #include <QtTest>
+#include <limits>
 
 void DDuplRecoveryTest::testRetryBackoffPolicies()
 {
@@ -241,4 +242,111 @@ void DDuplRecoveryTest::testBlackBufferLayoutEdgeCasesAndRotation()
 	QCOMPARE(rotate90.height, 240);
 	QCOMPARE(rotate90.bytesPerRow, static_cast<std::size_t>(540));
 	QCOMPARE(rotate90.totalBytes, static_cast<std::size_t>(240 * 540));
+}
+
+void DDuplRecoveryTest::testDuplicateOutput1FallbackPolicy()
+{
+	QCOMPARE(DDuplRecovery::shouldFallbackFromDuplicateOutput1(static_cast<std::int32_t>(0x80004001u)), true); // E_NOTIMPL
+	QCOMPARE(DDuplRecovery::shouldFallbackFromDuplicateOutput1(static_cast<std::int32_t>(0x80070057u)), true); // E_INVALIDARG
+	QCOMPARE(DDuplRecovery::shouldFallbackFromDuplicateOutput1(static_cast<std::int32_t>(0x887A0004u)), true); // DXGI_ERROR_UNSUPPORTED
+
+	QCOMPARE(DDuplRecovery::shouldFallbackFromDuplicateOutput1(static_cast<std::int32_t>(0x80070005u)), false); // E_ACCESSDENIED
+	QCOMPARE(DDuplRecovery::shouldFallbackFromDuplicateOutput1(static_cast<std::int32_t>(0x887A0005u)), false); // DXGI_ERROR_DEVICE_REMOVED
+	QCOMPARE(DDuplRecovery::shouldFallbackFromDuplicateOutput1(0), false); // S_OK
+}
+
+void DDuplRecoveryTest::testPostAllocErrorTransitions()
+{
+	const std::uint64_t nowMs = 12345ULL;
+
+	// Hard post-allocation errors always back off to TransientError even after healthy frames.
+	const auto hardAfterFrame = DDuplRecovery::transitionAfterGrabError(false, true, nowMs);
+	QCOMPARE(hardAfterFrame.nextState, TransientError);
+	QCOMPARE(hardAfterFrame.adaptersDirty, true);
+	QCOMPARE(hardAfterFrame.nextLastRetryCheckMs, nowMs);
+
+	const auto hardImmediate = DDuplRecovery::transitionAfterGrabError(false, false, nowMs);
+	QCOMPARE(hardImmediate.nextState, TransientError);
+	QCOMPARE(hardImmediate.adaptersDirty, true);
+	QCOMPARE(hardImmediate.nextLastRetryCheckMs, nowMs);
+
+	// Immediate ACCESS_LOST/INVALID_CALL with zero frames since alloc backs off to prevent 20-60 Hz storms.
+	const auto accessLostImmediate = DDuplRecovery::transitionAfterGrabError(true, false, nowMs);
+	QCOMPARE(accessLostImmediate.nextState, TransientError);
+	QCOMPARE(accessLostImmediate.adaptersDirty, true);
+	QCOMPARE(accessLostImmediate.nextLastRetryCheckMs, nowMs);
+
+	// ACCESS_LOST/INVALID_CALL after at least one healthy frame recovers immediately via LostAccess.
+	const auto accessLostAfterFrame = DDuplRecovery::transitionAfterGrabError(true, true, nowMs);
+	QCOMPARE(accessLostAfterFrame.nextState, LostAccess);
+	QCOMPARE(accessLostAfterFrame.adaptersDirty, true);
+	QCOMPARE(accessLostAfterFrame.nextLastRetryCheckMs, static_cast<std::uint64_t>(0));
+}
+
+void DDuplRecoveryTest::testNullMonitorAndEmptyOutputRefreshPolicy()
+{
+	// Unrelated NULL-monitor output must not tear down healthy Allocated or AccessDenied* outputs when outputs match.
+	QCOMPARE(DDuplRecovery::shouldRefreshForNullMonitor(Allocated, true, true, false, 10000ULL, 0ULL, 0ULL), false);
+	QCOMPARE(DDuplRecovery::shouldRefreshForNullMonitor(AccessDeniedDesktop, true, true, false, 5000ULL, 1000ULL, 0ULL), false);
+	QCOMPARE(DDuplRecovery::shouldRefreshForNullMonitor(AccessDeniedDuplication, true, true, false, 10000ULL, 1000ULL, 0ULL), false);
+	// NULL-monitor with no matched outputs or states outside Allocated/AccessDenied* (e.g. LostAccess) refreshes on cooldown.
+	QCOMPARE(DDuplRecovery::shouldRefreshForNullMonitor(Allocated, true, false, false, 10000ULL, 0ULL, 0ULL), true);
+	QCOMPARE(DDuplRecovery::shouldRefreshForNullMonitor(Allocated, true, false, false, 12000ULL, 0ULL, 10000ULL), false);
+	QCOMPARE(DDuplRecovery::shouldRefreshForNullMonitor(Allocated, true, false, false, 15000ULL, 0ULL, 10000ULL), true);
+	QCOMPARE(DDuplRecovery::shouldRefreshForNullMonitor(LostAccess, true, true, false, 10000ULL, 0ULL, 0ULL), true);
+	QCOMPARE(DDuplRecovery::shouldRefreshForNullMonitor(Allocated, false, false, false, 10000ULL, 0ULL, 0ULL), false);
+	QCOMPARE(DDuplRecovery::shouldRefreshForNullMonitor(Allocated, true, false, true, 10000ULL, 0ULL, 0ULL), false);
+
+	// Backoff states suppress refresh before expiry and allow refresh once backoff expires.
+	QCOMPARE(DDuplRecovery::shouldRefreshForNullMonitor(TransientError, true, false, false, 5999ULL, 1000ULL, 0ULL), false);
+	QCOMPARE(DDuplRecovery::shouldRefreshForNullMonitor(TransientError, true, false, false, 6000ULL, 1000ULL, 0ULL), true);
+	QCOMPARE(DDuplRecovery::shouldRefreshForNullMonitor(AccessDeniedDesktop, true, false, false, 1999ULL, 1000ULL, 0ULL), false);
+	QCOMPARE(DDuplRecovery::shouldRefreshForNullMonitor(AccessDeniedDesktop, true, false, false, 2000ULL, 1000ULL, 0ULL), true);
+	QCOMPARE(DDuplRecovery::shouldRefreshForNullMonitor(AccessDeniedDuplication, true, false, false, 5999ULL, 1000ULL, 0ULL), false);
+	QCOMPARE(DDuplRecovery::shouldRefreshForNullMonitor(AccessDeniedDuplication, true, false, false, 6000ULL, 1000ULL, 0ULL), true);
+	QCOMPARE(DDuplRecovery::shouldRefreshForNullMonitor(Unavailable, true, false, false, 100000ULL, 0ULL, 0ULL), false);
+
+	// Empty-output refresh mirrors backoff gating and skips when matched or recursion-guarded.
+	QCOMPARE(DDuplRecovery::shouldRefreshForEmptyOutputs(Allocated, true, true, false, 10000ULL, 0ULL, 0ULL), false);
+	QCOMPARE(DDuplRecovery::shouldRefreshForEmptyOutputs(Allocated, false, false, false, 10000ULL, 0ULL, 0ULL), false);
+	QCOMPARE(DDuplRecovery::shouldRefreshForEmptyOutputs(Allocated, false, true, true, 10000ULL, 0ULL, 0ULL), false);
+	QCOMPARE(DDuplRecovery::shouldRefreshForEmptyOutputs(TransientError, false, true, false, 5999ULL, 1000ULL, 0ULL), false);
+	QCOMPARE(DDuplRecovery::shouldRefreshForEmptyOutputs(TransientError, false, true, false, 6000ULL, 1000ULL, 0ULL), true);
+	QCOMPARE(DDuplRecovery::shouldRefreshForEmptyOutputs(TransientError, false, true, false, 8000ULL, 1000ULL, 6000ULL), false);
+	QCOMPARE(DDuplRecovery::shouldRefreshForEmptyOutputs(TransientError, false, true, false, 11000ULL, 1000ULL, 6000ULL), true);
+	QCOMPARE(DDuplRecovery::shouldRefreshForEmptyOutputs(Unavailable, false, true, false, 100000ULL, 0ULL, 0ULL), false);
+}
+
+void DDuplRecoveryTest::testDisplayConfigCandidateRanking()
+{
+	using DDuplRecovery::DisplayConfigCandidate;
+	using DDuplRecovery::scoreDisplayConfigCandidate;
+
+	QVERIFY(scoreDisplayConfigCandidate({ false, true, true, true }) < 0);
+	const int sdrOnly = scoreDisplayConfigCandidate({ true, false, false, true });
+	const int hdrOtherAdapter = scoreDisplayConfigCandidate({ true, false, true, true });
+	const int sdrMatchingAdapter = scoreDisplayConfigCandidate({ true, true, false, true });
+	const int hdrMatchingNoWhite = scoreDisplayConfigCandidate({ true, true, true, false });
+	const int hdrMatchingPerfect = scoreDisplayConfigCandidate({ true, true, true, true });
+
+	QVERIFY(sdrOnly > 0);
+	QVERIFY(hdrOtherAdapter > sdrOnly);
+	QVERIFY(sdrMatchingAdapter > hdrOtherAdapter);
+	QVERIFY(hdrMatchingNoWhite > sdrMatchingAdapter);
+	QVERIFY(hdrMatchingPerfect > hdrMatchingNoWhite);
+	QCOMPARE(hdrMatchingPerfect, 7);
+}
+
+void DDuplRecoveryTest::testBlackBufferLayoutOverflow()
+{
+	const int maxInt = (std::numeric_limits<int>::max)();
+	const auto layout = DDuplRecovery::calculateBlackBufferLayout(maxInt, maxInt, 0);
+	if constexpr (sizeof(std::size_t) == 4) {
+		QCOMPARE(layout.totalBytes, static_cast<std::size_t>(0));
+		QCOMPARE(layout.bytesPerRow, static_cast<std::size_t>(0));
+	} else {
+		const std::size_t expectedPitch = static_cast<std::size_t>(maxInt) * 4u;
+		QCOMPARE(layout.bytesPerRow, expectedPitch);
+		QCOMPARE(layout.totalBytes, static_cast<std::size_t>(maxInt) * expectedPitch);
+	}
 }

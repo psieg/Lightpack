@@ -250,20 +250,28 @@ void HdrToneMappingTest::testLargeFiniteAndWhiteScaleEdgeCases()
 	QCOMPARE(outG, static_cast<std::uint8_t>(255));
 	QCOMPARE(outB, static_cast<std::uint8_t>(255));
 
-	// Invalid SDR white scales (0, negative, NaN, +/-Inf) normalize safely without division-by-zero
-	const float badScales[] = {
-		0.0f,
-		-2.0f,
-		std::numeric_limits<float>::quiet_NaN(),
-		std::numeric_limits<float>::infinity(),
-		-std::numeric_limits<float>::infinity()
-	};
-	for (float scale : badScales) {
-		Grab::HdrToneMapping::toneMapLinearScRgbToSrgb8(1.0f, 0.0f, 0.0f, scale, outR, outG, outB);
+	// Invalid or out-of-range SDR white scales map to distinct clamp targets without div-by-zero.
+	// Using 0.25f linear red distinguishes kMin (0.25 -> 255), kDefault (1.0 -> ~137), and kMax (16.0 -> ~34).
+	for (float lowScale : { 0.0f, -2.0f }) {
+		Grab::HdrToneMapping::toneMapLinearScRgbToSrgb8(0.25f, 0.0f, 0.0f, lowScale, outR, outG, outB);
 		QCOMPARE(outR, static_cast<std::uint8_t>(255));
 		QCOMPARE(outG, static_cast<std::uint8_t>(0));
 		QCOMPARE(outB, static_cast<std::uint8_t>(0));
 	}
+	for (float nonFiniteScale : {
+		std::numeric_limits<float>::quiet_NaN(),
+		std::numeric_limits<float>::infinity(),
+		-std::numeric_limits<float>::infinity()
+	}) {
+		Grab::HdrToneMapping::toneMapLinearScRgbToSrgb8(0.25f, 0.0f, 0.0f, nonFiniteScale, outR, outG, outB);
+		QVERIFY2(outR >= 134 && outR <= 140, qPrintable(QString("Expected default white scale ~137, got %1").arg(outR)));
+		QCOMPARE(outG, static_cast<std::uint8_t>(0));
+		QCOMPARE(outB, static_cast<std::uint8_t>(0));
+	}
+	Grab::HdrToneMapping::toneMapLinearScRgbToSrgb8(0.25f, 0.0f, 0.0f, 100.0f, outR, outG, outB);
+	QVERIFY2(outR >= 32 && outR <= 36, qPrintable(QString("Expected max white scale ~34, got %1").arg(outR)));
+	QCOMPARE(outG, static_cast<std::uint8_t>(0));
+	QCOMPARE(outB, static_cast<std::uint8_t>(0));
 }
 
 void HdrToneMappingTest::testWideGamutNegativeChannelsClamped()
@@ -340,4 +348,8 @@ void HdrToneMappingTest::testConvertRgba16fToArgbRejectsInvalidArgs()
 	QCOMPARE(Grab::HdrToneMapping::convertRgba16fToArgb(src, 32, 4, 0, 1.0f, dst, 16), false);
 	QCOMPARE(Grab::HdrToneMapping::convertRgba16fToArgb(src, 24, 4, 1, 1.0f, dst, 16), false); // srcPitch < 32
 	QCOMPARE(Grab::HdrToneMapping::convertRgba16fToArgb(src, 32, 4, 1, 1.0f, dst, 12), false); // dstPitch < 16
+
+	const std::size_t hugePitch = (std::numeric_limits<std::size_t>::max)() / 2u;
+	QCOMPARE(Grab::HdrToneMapping::convertRgba16fToArgb(src, hugePitch, 4, 3, 1.0f, dst, 16), false);
+	QCOMPARE(Grab::HdrToneMapping::convertRgba16fToArgb(src, 32, 4, 3, 1.0f, dst, hugePitch), false);
 }

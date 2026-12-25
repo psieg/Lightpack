@@ -29,6 +29,7 @@
 #include "src/debug.h"
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <QScreen>
 
 #ifdef Q_OS_WIN
@@ -80,6 +81,7 @@ void GrabberBase::startGrabbing()
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << this->metaObject()->className();
 	grabScreensCount = 0;
 	m_loggedNoScreensWithWidgets = false;
+	m_loggedReallocateFailure = false;
 	m_timer->start();
 }
 
@@ -150,20 +152,28 @@ void GrabberBase::grab()
 	if (isReallocationNeeded(screens2Grab)) {
 		DEBUG_LOW_LEVEL << Q_FUNC_INFO << "reallocating";
 		if (!reallocate(screens2Grab)) {
-			qCritical() << Q_FUNC_INFO << " couldn't reallocate grabbing buffer";
+			if (!m_loggedReallocateFailure) {
+				qCritical() << Q_FUNC_INFO << " couldn't reallocate grabbing buffer";
+				m_loggedReallocateFailure = true;
+			}
 			emit frameGrabAttempted(GrabResultError);
 			return;
 		}
 	}
+	m_loggedReallocateFailure = false;
 	_lastGrabResult = grabScreens();
 
 	if (_lastGrabResult == GrabResultOk) {
 		++grabScreensCount;
-		_context->grabResult->clear();
+		const int widgetCount = _context->grabWidgets->size();
+		while (_context->grabResult->size() < widgetCount)
+			_context->grabResult->append(qRgb(0, 0, 0));
+		if (_context->grabResult->size() > widgetCount)
+			_context->grabResult->resize(widgetCount);
 
-		for (int i = 0; i < _context->grabWidgets->size(); ++i) {
+		for (int i = 0; i < widgetCount; ++i) {
 			if (!_context->grabWidgets->at(i)->isAreaEnabled()) {
-				_context->grabResult->append(qRgb(0,0,0));
+				(*_context->grabResult)[i] = qRgb(0, 0, 0);
 				continue;
 			}
 			const GrabWidget* widget = _context->grabWidgets->at(i);
@@ -173,12 +183,18 @@ void GrabberBase::grab()
 			const GrabbedScreen *grabbedScreen = screenOfWidget(*widget);
 			if (grabbedScreen == NULL) {
 				DEBUG_HIGH_LEVEL << Q_FUNC_INFO << " widget is out of screen " << Debug::toString(widgetRect);
-				_context->grabResult->append(0);
+				(*_context->grabResult)[i] = 0;
 				continue;
 			}
 			if (!grabbedScreen->imgData) {
+				if (grabbedScreen->preserveLastColorWhenEmpty) {
+					// Preserve prior LED color while an idle sibling monitor awaits its first post-realloc frame.
+					DEBUG_HIGH_LEVEL << Q_FUNC_INFO << " grabbedScreen has no image data yet; preserving color";
+					continue;
+				}
+				// Default contract (e.g. MacOSAVGrabber buffer loss): clear missing buffer to black.
 				DEBUG_HIGH_LEVEL << Q_FUNC_INFO << " grabbedScreen has no image data yet";
-				_context->grabResult->append(qRgb(0,0,0));
+				(*_context->grabResult)[i] = qRgb(0, 0, 0);
 				continue;
 			}
 			DEBUG_HIGH_LEVEL << Q_FUNC_INFO << Debug::toString(widgetRect);
@@ -190,7 +206,7 @@ void GrabberBase::grab()
 
 				DEBUG_HIGH_LEVEL << "Widget 'grabme' is out of screen:" << Debug::toString(clippedRect);
 
-				_context->grabResult->append(qRgb(0,0,0));
+				(*_context->grabResult)[i] = qRgb(0, 0, 0);
 				continue;
 			}
 
@@ -236,9 +252,14 @@ void GrabberBase::grab()
 			const size_t effectivePitch = grabbedScreen->bytesPerRow > 0
 				? grabbedScreen->bytesPerRow
 				: static_cast<size_t>((std::max)(0, grabbedScreen->screenInfo.rect.width())) * bytesPerPixel;
-			if (effectivePitch >= static_cast<size_t>(bytesPerPixel) && grabbedScreen->imgDataSize >= effectivePitch) {
-				const int maxBufWidth = static_cast<int>(effectivePitch / bytesPerPixel);
-				const int maxBufHeight = static_cast<int>(grabbedScreen->imgDataSize / effectivePitch);
+			if (effectivePitch < static_cast<size_t>(bytesPerPixel) || grabbedScreen->imgDataSize < effectivePitch) {
+				preparedRect = QRect();
+			} else {
+				const size_t maxBufWidthSz = effectivePitch / static_cast<size_t>(bytesPerPixel);
+				const size_t maxBufHeightSz = grabbedScreen->imgDataSize / effectivePitch;
+				const size_t maxIntSz = static_cast<size_t>((std::numeric_limits<int>::max)());
+				const int maxBufWidth = static_cast<int>((std::min)(maxBufWidthSz, maxIntSz));
+				const int maxBufHeight = static_cast<int>((std::min)(maxBufHeightSz, maxIntSz));
 				preparedRect = preparedRect.intersected(QRect(0, 0, maxBufWidth, maxBufHeight));
 			}
 
@@ -246,7 +267,7 @@ void GrabberBase::grab()
 				qWarning() << Q_FUNC_INFO << " preparedRect is not valid:" << Debug::toString(preparedRect);
 				// width and height can't be negative
 
-				_context->grabResult->append(qRgb(0,0,0));
+				(*_context->grabResult)[i] = qRgb(0, 0, 0);
 				continue;
 			}
 
@@ -254,7 +275,7 @@ void GrabberBase::grab()
 				grabbedScreen->imgData, grabbedScreen->imgFormat,
 				effectivePitch,
 				preparedRect);
-			_context->grabResult->append(avgColor);
+			(*_context->grabResult)[i] = avgColor;
 		}
 
 	}

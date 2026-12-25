@@ -166,7 +166,6 @@ SOURCES += \
     WinAPIRecoveryTest.cpp \
     GrabManagerRecoveryTest.cpp \
     HdrToneMappingTest.cpp \
-    ../grab/HdrToneMapping.cpp \
     WinNightLightParserTest.cpp
 
 FORMS += \
