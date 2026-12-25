@@ -29,6 +29,7 @@
 
 #include <QSharedPointer>
 #include <QMap>
+#include <QVariant>
 
 namespace SettingsScope {
 class Settings;
@@ -41,6 +42,8 @@ struct TransientSettings {
 	QMap<int, QPoint> zonePositions;
 	QMap<int, QSize> zoneSizes;
 	QMap<int, bool> zoneEnabled;
+	// zone placement form values, written to the profile when the wizard finishes
+	QVariantMap zonePlacementValues;
 	int ledCount = 0;
 };
 
