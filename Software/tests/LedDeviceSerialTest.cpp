@@ -7,9 +7,9 @@
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QThread>
+#include <QScopeGuard>
 #include <QTimer>
 #include <QtTest>
-#include <algorithm>
 
 #include "../src/Settings.hpp"
 #include "../src/SystemSession.hpp"
@@ -1023,11 +1023,6 @@ void LedDeviceSerialTest::testSustainedPostOpenSerialFailurePreservesBackoffAndP
 		SerialTestLedDeviceManager mgr(dev);
 		mgr.m_cmdTimeoutMs = 2500;
 
-		QList<bool> ioEvents;
-		connect(&mgr, &LedDeviceManager::ioDeviceSuccess, &mgr, [&ioEvents](bool ok) {
-			ioEvents.append(ok);
-		}, Qt::DirectConnection);
-
 		QSignalSpy openSpy(&mgr, &LedDeviceManager::openDeviceSuccess);
 		mgr.init();
 		QTRY_COMPARE_WITH_TIMEOUT(openSpy.count(), 1, 2000);
@@ -1042,20 +1037,26 @@ void LedDeviceSerialTest::testSustainedPostOpenSerialFailurePreservesBackoffAndP
 		QCoreApplication::processEvents();
 		QCOMPARE(mgr.m_failedCreationAttempts, 0);
 
-		QList<QPair<int, int>> observedBackoffs;
-		connect(mgr.m_recreateTimer, &QTimer::timeout, &mgr, [&]() {
-			observedBackoffs.append(qMakePair(mgr.m_failedCreationAttempts, mgr.m_recreateTimer->interval()));
-			if (observedBackoffs.size() == 3) {
+		QList<bool> ioEvents;
+		connect(&mgr, &LedDeviceManager::ioDeviceSuccess, &mgr, [&](bool ok) {
+			ioEvents.append(ok);
+			if (!ok && ioEvents.size() == 3) {
+				// Flip flags before handleDeviceFailure() calls triggerRecreateLedDevice()
+				// so the worker thread cannot snapshot stale flags on the 4th open.
 				dev->nextEmitErrorOnWrite.store(false);
 				dev->nextAutoDrain.store(true);
 			}
+		}, Qt::DirectConnection);
+
+		QList<QPair<int, int>> observedBackoffs;
+		connect(mgr.m_recreateTimer, &QTimer::timeout, &mgr, [&]() {
+			observedBackoffs.append(qMakePair(mgr.m_failedCreationAttempts, mgr.m_recreateTimer->interval()));
 		}, Qt::DirectConnection);
 
 		// Arm sustained async write failures for reopened ports and fail port 1.
 		dev->nextAutoDrain.store(false);
 		dev->nextEmitErrorOnWrite.store(true);
 		dev->nextWriteError.store(static_cast<int>(QSerialPort::UnknownError));
-		ioEvents.clear();
 		QMetaObject::invokeMethod(dev, [dev]() {
 			if (FakeSerialPort *p = dev->currentPort())
 				p->simulateError(QSerialPort::UnknownError);
@@ -1083,11 +1084,6 @@ void LedDeviceSerialTest::testSustainedPostOpenSerialFailurePreservesBackoffAndP
 		SerialTestLedDeviceManager mgr(dev);
 		mgr.m_cmdTimeoutMs = 2500;
 
-		QList<bool> ioEvents;
-		connect(&mgr, &LedDeviceManager::ioDeviceSuccess, &mgr, [&ioEvents](bool ok) {
-			ioEvents.append(ok);
-		}, Qt::DirectConnection);
-
 		QSignalSpy openSpy(&mgr, &LedDeviceManager::openDeviceSuccess);
 		mgr.init();
 		QTRY_COMPARE_WITH_TIMEOUT(openSpy.count(), 1, 2000);
@@ -1104,15 +1100,21 @@ void LedDeviceSerialTest::testSustainedPostOpenSerialFailurePreservesBackoffAndP
 			2000);
 		QCoreApplication::processEvents();
 
+		QList<bool> ioEvents;
+		connect(&mgr, &LedDeviceManager::ioDeviceSuccess, &mgr, [&](bool ok) {
+			ioEvents.append(ok);
+			if (!ok && ioEvents.size() == 2) {
+				// Flip before triggerRecreateLedDevice() arms the next recreate timer.
+				dev->nextAutoDrain.store(true);
+			}
+		}, Qt::DirectConnection);
+
 		QList<QPair<int, int>> observedBackoffs;
 		connect(mgr.m_recreateTimer, &QTimer::timeout, &mgr, [&]() {
 			observedBackoffs.append(qMakePair(mgr.m_failedCreationAttempts, mgr.m_recreateTimer->interval()));
-			if (observedBackoffs.size() == 2)
-				dev->nextAutoDrain.store(true);
 		}, Qt::DirectConnection);
 
 		dev->nextAutoDrain.store(false);
-		ioEvents.clear();
 		QMetaObject::invokeMethod(dev, [dev]() {
 			if (FakeSerialPort *p = dev->currentPort())
 				p->simulateError(QSerialPort::ResourceError);
@@ -1354,6 +1356,7 @@ void LedDeviceSerialTest::testOverMaxLedsClampedAndZeroLedsHeaderSafe()
 		// Consecutive over-max writes and internal self-replays stay deduplicated to 1 log.
 		dev.setColors(tooMany);
 		dev.updateDeviceSettings();
+		dev.setColors(tooMany);
 		QCOMPARE(s_clampLogCount.load(), 1);
 
 		// A valid frame resets the latch so a subsequent over-max write logs again.
@@ -1466,6 +1469,7 @@ void LedDeviceSerialTest::testAsyncTxConfirmationEdgeCases()
 		QCOMPARE(stats->packetCount(), 1);
 
 		port->autoDrain.store(true);
+		stats->pendingBytes.store(0);
 		dev.close();
 		QCOMPARE(stats->packetCount(), 2);
 		QCOMPARE(stats->closeCount.load(), 1);
