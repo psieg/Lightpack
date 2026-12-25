@@ -130,6 +130,7 @@ QSerialPort *TestableAdalightDevice::createSerialPort()
 	auto stats = std::make_shared<FakePortStats>();
 	auto *port = new FakeSerialPort(stats, this);
 	port->allowOpen.store(nextAllowOpen.load());
+	port->autoDrain.store(nextAutoDrain.load());
 	QMutexLocker locker(&m_portsMutex);
 	m_createdPorts.append(port);
 	m_portStats.append(std::move(stats));
@@ -498,6 +499,10 @@ void LedDeviceSerialTest::testEndToEndManagerRecoveryAfterSerialStall()
 	QCOMPARE(openSpy.at(0).at(0).toBool(), true);
 	QCOMPARE(dev->portCount(), 1);
 
+	// Ensure replacement port 2 drains immediately once opened so scheduling jitter
+	// between replay write and a queued drain call cannot trip the 500 ms watchdog.
+	dev->nextAutoDrain.store(true);
+
 	// Wait for post-open UpdateDeviceSettings replay ack.
 	QTRY_COMPARE_WITH_TIMEOUT(ioSpy.count(), 1, 2000);
 	QCOMPARE(ioSpy.at(0).at(0).toBool(), true);
@@ -532,21 +537,13 @@ void LedDeviceSerialTest::testEndToEndManagerRecoveryAfterSerialStall()
 
 	// Manager replays UpdateDeviceSettings and SetColors(frame2) onto the new port.
 	QTRY_VERIFY_WITH_TIMEOUT(stats2->packetCount() >= 1, 2000);
-	FakeSerialPort *port2 = dev->currentPort();
-	QVERIFY(port2 != nullptr);
-	QVERIFY(stats2->pendingBytes.load() > 0);
-
-	QMetaObject::invokeMethod(port2, [port2]() {
-		port2->autoDrain.store(true);
-		port2->simulateDrain(port2->bytesToWrite());
-	}, Qt::QueuedConnection);
-
-	QTRY_COMPARE_WITH_TIMEOUT(stats2->pendingBytes.load(), qint64(0), 2000);
-	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.last().at(0).toBool() == true, 2000);
+	QCOMPARE(stats2->pendingBytes.load(), qint64(0));
+	QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 4 && ioSpy.at(3).at(0).toBool() == true, 2000);
 
 	QTest::qWait(600);
-	QVERIFY(dev->currentPort() == port2);
+	QCOMPARE(dev->portCount(), 2);
 	QCOMPARE(stats2->closeCount.load(), 0);
+	QVERIFY(!stats2->destroyed.load());
 }
 
 void LedDeviceSerialTest::testSwitchOffAndCloseFlushPendingSerialBytesBeforeClose()

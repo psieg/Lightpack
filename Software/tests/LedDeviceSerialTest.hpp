@@ -76,6 +76,7 @@ public:
 
 	std::atomic<bool> nextAllowOpen{ true };
 	std::atomic<bool> nextAllowConfigure{ true };
+	std::atomic<bool> nextAutoDrain{ false };
 	std::atomic<bool> drainOnWaitForBytesWritten{ false };
 	std::atomic<bool> emitTimeoutErrorOnWaitFailure{ false };
 	std::atomic<int> clearOutputCount{ 0 };
