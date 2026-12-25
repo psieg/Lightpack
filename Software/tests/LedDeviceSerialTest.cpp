@@ -2,6 +2,7 @@
 
 #include <QCoreApplication>
 #include <QMetaObject>
+#include <QPointer>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QThread>
@@ -59,9 +60,11 @@ void FakeSerialPort::simulateDrain(qint64 bytes)
 	qint64 current = m_stats->pendingBytes.load();
 	qint64 drained = 0;
 	while (current > 0) {
-		drained = qMin(bytes, current);
-		if (m_stats->pendingBytes.compare_exchange_weak(current, current - drained))
+		const qint64 step = qMin(bytes, current);
+		if (m_stats->pendingBytes.compare_exchange_weak(current, current - step)) {
+			drained = step;
 			break;
+		}
 	}
 	if (drained > 0)
 		emit bytesWritten(drained);
@@ -406,13 +409,13 @@ void LedDeviceSerialTest::testWriteStallWatchdogWithoutFurtherFrames()
 void LedDeviceSerialTest::testBytesWrittenProgressPreventsSpuriousWatchdog()
 {
 	TestableAdalightDevice dev(QStringLiteral("COM50"), 115200);
-	dev.setStallTimeoutMs(400);
+	dev.setStallTimeoutMs(600);
 	dev.open();
 
 	QSignalSpy ioSpy(&dev, &AbstractLedDevice::ioDeviceSuccess);
-	FakeSerialPort *port = dev.currentPort();
+	QPointer<FakeSerialPort> port = dev.currentPort();
 	const std::shared_ptr<FakePortStats> stats = dev.portStatsAt(0);
-	QVERIFY(port != nullptr);
+	QVERIFY(!port.isNull());
 	QVERIFY(stats != nullptr);
 
 	const QList<QRgb> frame1(44, qRgb(10, 20, 30));
@@ -421,31 +424,35 @@ void LedDeviceSerialTest::testBytesWrittenProgressPreventsSpuriousWatchdog()
 	QCOMPARE(stats->packetCount(), 1);
 	QCOMPARE(stats->pendingBytes.load(), qint64(138));
 
-	// Skip frame 2 while frame 1 is still pending, then partially drain at 200 ms.
+	// Skip frame 2 while frame 1 is still pending, then partially drain at ~250 ms.
 	QTest::qWait(100);
 	dev.setColors(frame2);
 	QCOMPARE(stats->packetCount(), 1);
 
-	QTest::qWait(100);
+	QTest::qWait(150);
+	QVERIFY(!port.isNull());
 	port->simulateDrain(60);
 	QCOMPARE(stats->pendingBytes.load(), qint64(78));
 
-	// Past the original 400 ms deadline (total ~420 ms): partial drain kept watchdog reset.
-	QTest::qWait(220);
+	// Past the original 600 ms deadline (total ~630 ms): partial drain kept watchdog reset.
+	QTest::qWait(380);
 	QCOMPARE(ioSpy.count(), 0);
-	QVERIFY(dev.currentPort() == port);
+	QVERIFY(!port.isNull());
+	QVERIFY(dev.currentPort() == port.data());
 
 	// Drain remaining bytes and let lastWillTimer deliver frame 2 cleanly.
 	port->simulateDrain(78);
 	QCOMPARE(stats->pendingBytes.load(), qint64(0));
 
 	QTRY_COMPARE_WITH_TIMEOUT(stats->packetCount(), 2, 2000);
+	QVERIFY(!port.isNull());
 	port->simulateDrain(138);
 	QCOMPARE(stats->pendingBytes.load(), qint64(0));
 
-	QTest::qWait(450);
+	QTest::qWait(650);
 	QCOMPARE(ioSpy.count(), 0);
-	QVERIFY(dev.currentPort() == port);
+	QVERIFY(!port.isNull());
+	QVERIFY(dev.currentPort() == port.data());
 	QCOMPARE(stats->closeCount.load(), 0);
 }
 

@@ -211,16 +211,25 @@ ApiServer::ApiServer(quint16 port, QObject *parent)
 
 	m_apiPort = port;
 
-	bool ok = listen(QHostAddress::Any, m_apiPort);
+	bool ok = listen(QHostAddress::LocalHost, m_apiPort);
 	if (!ok)
 	{
-		qFatal("%s listen(Any, %d) fail", Q_FUNC_INFO, m_apiPort);
+		qFatal("%s listen(LocalHost, %d) fail", Q_FUNC_INFO, m_apiPort);
 	}
+	m_apiPort = serverPort();
 }
 
 ApiServer::~ApiServer() {
-	m_apiSetColorTaskThread->quit();
-	m_apiSetColorTaskThread->wait();
+	if (isListening() || !m_clients.isEmpty())
+		stopListening();
+	if (m_apiSetColorTaskThread) {
+		m_apiSetColorTaskThread->quit();
+		m_apiSetColorTaskThread->wait();
+	}
+	delete m_apiSetColorTask;
+	m_apiSetColorTask = nullptr;
+	delete m_apiSetColorTaskThread;
+	m_apiSetColorTaskThread = nullptr;
 }
 
 void ApiServer::setInterface(LightpackPluginInterface *lightpackInterface)
@@ -1480,7 +1489,7 @@ void ApiServer::stopListening()
 		QTcpSocket * client = i.key();
 
 		QString sessionKey = m_clients[client].sessionKey;
-		if (lightpack->CheckLock(sessionKey)==1)
+		if (lightpack && lightpack->CheckLock(sessionKey) == 1)
 			lightpack->UnLock(sessionKey);
 
 		disconnect(client, &QTcpSocket::readyRead, this, &ApiServer::clientProcessCommands);

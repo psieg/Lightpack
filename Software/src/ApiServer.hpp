@@ -211,6 +211,7 @@ signals:
 public slots:
 	void apiServerSettingsChanged();
 	void updateApiKey(const QString &key);
+	void stopListening();
 
 protected:
 	void incomingConnection(qintptr socketDescriptor);
@@ -232,7 +233,6 @@ private:
 	void initPrivateVariables();
 	void initApiSetColorTask();
 	void startListening();
-	void stopListening();
 	void abortClient(QTcpSocket *client);
 	static bool isCrossProtocolLine(const QByteArray &line);
 	static bool constantTimeKeyEquals(const QByteArray &candidate, const QString &expected);

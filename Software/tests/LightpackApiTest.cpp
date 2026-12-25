@@ -54,6 +54,47 @@ LightpackApiTest::LightpackApiTest()
 	qRegisterMetaType<Backlight::Status>("Backlight::Status");
 }
 
+LightpackApiTest::~LightpackApiTest()
+{
+	teardownServer();
+}
+
+void LightpackApiTest::teardownServer()
+{
+	if (m_socket)
+	{
+		m_socket->abort();
+		delete m_socket;
+		m_socket = nullptr;
+	}
+	if (m_little)
+	{
+		if (m_apiServer)
+			disconnect(m_little, nullptr, m_apiServer, nullptr);
+		if (m_interfaceApi)
+			disconnect(m_little, nullptr, m_interfaceApi, nullptr);
+	}
+	if (m_interfaceApi && m_little)
+	{
+		disconnect(m_interfaceApi, nullptr, m_little, nullptr);
+	}
+	if (m_apiServer && m_apiServerThread && m_apiServerThread->isRunning())
+	{
+		QMetaObject::invokeMethod(m_apiServer, [this]() {
+			m_apiServer->stopListening();
+			QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		}, Qt::BlockingQueuedConnection);
+		m_apiServerThread->quit();
+		m_apiServerThread->wait();
+	}
+	delete m_apiServer;
+	m_apiServer = nullptr;
+	delete m_apiServerThread;
+	m_apiServerThread = nullptr;
+	delete m_interfaceApi;
+	m_interfaceApi = nullptr;
+}
+
 void LightpackApiTest::initTestCase()
 {
 	m_settingsWasPresentBeforeInit = QFileInfo::exists(QDir::currentPath() + "/main.conf");
@@ -63,7 +104,9 @@ void LightpackApiTest::initTestCase()
 	m_socket = NULL;
 
 	// Start Api Server in separate thread for access by QTcpSocket-s
-	m_apiServer = new ApiServer(3636);
+	m_apiServer = new ApiServer(quint16{0});
+	m_apiPort = m_apiServer->serverPort();
+	QVERIFY(m_apiPort != 0);
 	m_interfaceApi = new LightpackPluginInterface();
 	m_apiServer->setInterface(m_interfaceApi);
 	m_apiServerThread = new QThread();
@@ -73,9 +116,7 @@ void LightpackApiTest::initTestCase()
 
 	m_little = new SettingsWindowMockup(this);
 
-	connect(m_little, SIGNAL(enableApiServer(bool)), m_apiServer, SLOT(enableApiServer(bool)), Qt::DirectConnection);
-	connect(m_little, SIGNAL(updateApiKey(QString)), m_apiServer, SLOT(updateApiKey(QString)), Qt::DirectConnection);
-	connect(m_little, SIGNAL(updateApiPort(int)), m_apiServer, SLOT(updateApiPort(int)), Qt::DirectConnection);
+	connect(m_little, &SettingsWindowMockup::updateApiKey, m_apiServer, &ApiServer::updateApiKey, Qt::BlockingQueuedConnection);
 
 	connect(m_interfaceApi, SIGNAL(requestBacklightStatus()), m_little, SLOT(requestBacklightStatus()), Qt::QueuedConnection);
 	connect(m_little, SIGNAL(resultBacklightStatus(Backlight::Status)), m_interfaceApi, SLOT(resultBacklightStatus(Backlight::Status)));
@@ -90,13 +131,18 @@ void LightpackApiTest::initTestCase()
 	m_little->setApiKey("");
 }
 
+void LightpackApiTest::cleanupTestCase()
+{
+	teardownServer();
+}
+
 void LightpackApiTest::init()
 {
 	if (m_socket == NULL)
 		m_socket = new QTcpSocket(this);
 
 	// Reconnect to host before each test case
-	m_socket->connectToHost("127.0.0.1", 3636);
+	m_socket->connectToHost("127.0.0.1", m_apiPort);
 
 	// Wait 5 second for connected
 	QVERIFY(m_socket->waitForConnected(5000));
@@ -164,7 +210,7 @@ void LightpackApiTest::testCase_GetStatusAPI()
 
 	// Test lock and busy state:
 	QTcpSocket sockLock;
-	sockLock.connectToHost("127.0.0.1", 3636);
+	sockLock.connectToHost("127.0.0.1", m_apiPort);
 	QVERIFY(checkVersion(&sockLock));
 
 	writeCommand(&sockLock, ApiServer::CmdLock);
@@ -242,7 +288,7 @@ void LightpackApiTest::testCase_GetProfile()
 void LightpackApiTest::testCase_Lock()
 {
 	QTcpSocket sockTryLock;
-	sockTryLock.connectToHost("127.0.0.1", 3636);
+	sockTryLock.connectToHost("127.0.0.1", m_apiPort);
 	QVERIFY(checkVersion(&sockTryLock));
 
 	// Test lock success
@@ -275,7 +321,7 @@ void LightpackApiTest::testCase_Unlock()
 void LightpackApiTest::testCase_SetColor()
 {	
 	QTcpSocket sockLock;
-	sockLock.connectToHost("127.0.0.1", 3636);
+	sockLock.connectToHost("127.0.0.1", m_apiPort);
 	QVERIFY(checkVersion(&sockLock));
 
 	// Test lock state in SetColor command:
@@ -723,11 +769,11 @@ void LightpackApiTest::testCase_ProfilePathTraversalRejected()
 	const QString hardenedProfile = QStringLiteral("ValidHardenedProfile");
 	const QString hardenedProfilePath = Settings::getProfilesPath() + hardenedProfile + QStringLiteral(".ini");
 	const auto cleanupProfile = qScopeGuard([&]() {
-		QFile::remove(hardenedProfilePath);
 		if (!prevProfile.isEmpty())
 			Settings::loadOrCreateProfile(prevProfile);
 		QCoreApplication::processEvents();
 		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QFile::remove(hardenedProfilePath);
 	});
 
 	QVERIFY(lock(m_socket));
@@ -746,6 +792,9 @@ void LightpackApiTest::testCase_ProfilePathTraversalRejected()
 	QCOMPARE(Settings::currentProfileThread(), QCoreApplication::instance()->thread());
 	QCOMPARE(Settings::currentProfileThread(), Settings::settingsSingleton()->thread());
 
+	// Dirty the profile without pumping events so an UpdateRequest is pending across delete.
+	Settings::setGrabSlowdown(Settings::getGrabSlowdown() == 50 ? 51 : 50);
+
 	QVERIFY(writeCommandWithCheck(m_socket, QByteArray(ApiServer::CmdDeleteProfile) + "ValidHardenedProfile", ApiServer::CmdSetResult_Ok));
 	QVERIFY(!Settings::isProfileLoaded());
 	QCOMPARE(Settings::currentProfileThread(), static_cast<QThread *>(nullptr));
@@ -754,6 +803,7 @@ void LightpackApiTest::testCase_ProfilePathTraversalRejected()
 	QCoreApplication::processEvents();
 	QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
 	QVERIFY(!Settings::findAllProfiles().contains(hardenedProfile));
+	QVERIFY(!QFileInfo::exists(hardenedProfilePath));
 
 	if (!prevProfile.isEmpty()) {
 		Settings::loadOrCreateProfile(prevProfile);
@@ -766,13 +816,13 @@ void LightpackApiTest::testCase_ProfilePathTraversalRejected()
 void LightpackApiTest::testCase_HttpCrossProtocolRejected()
 {
 	const QByteArray smuggledHttp =
-		"POST / HTTP/1.1\r\n"
-		"Host: 127.0.0.1:3636\r\n"
-		"Content-Type: text/plain\r\n"
-		"Content-Length: 31\r\n"
-		"\r\n"
-		"lock\r\n"
-		"newprofile:SmuggledProf\r\n";
+		QByteArray("POST / HTTP/1.1\r\n"
+			"Host: 127.0.0.1:") + QByteArray::number(m_apiPort) + "\r\n"
+			"Content-Type: text/plain\r\n"
+			"Content-Length: 31\r\n"
+			"\r\n"
+			"lock\r\n"
+			"newprofile:SmuggledProf\r\n";
 
 	m_socket->write(smuggledHttp);
 	m_socket->flush();
@@ -781,7 +831,7 @@ void LightpackApiTest::testCase_HttpCrossProtocolRejected()
 	QVERIFY(!Settings::findAllProfiles().contains("SmuggledProf"));
 
 	QTcpSocket verifySock;
-	verifySock.connectToHost("127.0.0.1", 3636);
+	verifySock.connectToHost("127.0.0.1", m_apiPort);
 	QVERIFY(verifySock.waitForConnected(5000));
 	QVERIFY(checkVersion(&verifySock));
 	QVERIFY(writeCommandWithCheck(&verifySock, ApiServer::CmdGetStatusAPI, ApiServer::CmdResultStatusAPI_Idle));
@@ -791,7 +841,7 @@ void LightpackApiTest::testCase_SessionKeyNoCollisionOnReconnect()
 {
 	// Connect Client 0 (m_socket is already connected) and Client 1
 	QTcpSocket client1;
-	client1.connectToHost("127.0.0.1", 3636);
+	client1.connectToHost("127.0.0.1", m_apiPort);
 	QVERIFY(client1.waitForConnected(5000));
 	QVERIFY(checkVersion(&client1));
 
@@ -806,7 +856,7 @@ void LightpackApiTest::testCase_SessionKeyNoCollisionOnReconnect()
 
 	// Client 2 connects — must NOT inherit Client 1's session key or lock
 	QTcpSocket client2;
-	client2.connectToHost("127.0.0.1", 3636);
+	client2.connectToHost("127.0.0.1", m_apiPort);
 	QVERIFY(client2.waitForConnected(5000));
 	QVERIFY(checkVersion(&client2));
 
@@ -833,7 +883,7 @@ void LightpackApiTest::testCase_KeyRotationRevokesAndRateLimitsAuth()
 
 	// Verify lock was released by connecting a second client and authenticating with the new key
 	QTcpSocket authedSock;
-	authedSock.connectToHost("127.0.0.1", 3636);
+	authedSock.connectToHost("127.0.0.1", m_apiPort);
 	QVERIFY(authedSock.waitForConnected(5000));
 	QVERIFY(checkVersion(&authedSock));
 	QVERIFY(writeCommandWithCheck(&authedSock, "apikey:RotatedSecretKey123", ApiServer::CmdApiKeyResult_Ok));

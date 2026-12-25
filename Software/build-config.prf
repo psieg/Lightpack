@@ -45,22 +45,30 @@ macx {
 #------------------------------------------------------------------------------
 win32:CONFIG(msvc) {
     REPO_ROOT = $$shell_path($$clean_path($$PWD/..))
-    QMAKE_CFLAGS += /experimental:deterministic "\"/pathmap:$${REPO_ROOT}=C:\\src\""
-    QMAKE_CXXFLAGS += /experimental:deterministic "\"/pathmap:$${REPO_ROOT}=C:\\src\""
-    QMAKE_LIBFLAGS += /Brepro
-    QMAKE_LFLAGS_RELEASE += /Brepro /PDBALTPATH:%_PDB% /INCREMENTAL:NO
+    DET_CFLAGS = /experimental:deterministic "\"/pathmap:$${REPO_ROOT}=C:\\src\""
+    DET_LFLAGS = /Brepro /PDBALTPATH:%_PDB% /INCREMENTAL:NO
+    QMAKE_CFLAGS_RELEASE += $$DET_CFLAGS
+    QMAKE_CXXFLAGS_RELEASE += $$DET_CFLAGS
+    QMAKE_CFLAGS_RELEASE_WITH_DEBUGINFO += $$DET_CFLAGS
+    QMAKE_CXXFLAGS_RELEASE_WITH_DEBUGINFO += $$DET_CFLAGS
+    QMAKE_LIBFLAGS_RELEASE += /Brepro
+    QMAKE_LFLAGS_RELEASE += $$DET_LFLAGS
+    QMAKE_LFLAGS_RELEASE_WITH_DEBUGINFO += $$DET_LFLAGS
 }
 
-unix {
+# Skip Xcode generator (QTBUG-54791 copies *_RELEASE flags into Debug) and
+# sanitizer builds so Debug/ASan/UBSan stack traces keep full source paths.
+unix:!equals(MAKEFILE_GENERATOR, XCODE):!CONFIG(sanitizers) {
     REPO_ROOT = $$clean_path($$PWD/..)
-    equals(MAKEFILE_GENERATOR, XCODE) {
-        QMAKE_CFLAGS += "-ffile-prefix-map=$${REPO_ROOT}=."
-        QMAKE_CXXFLAGS += "-ffile-prefix-map=$${REPO_ROOT}=."
-        macx:QMAKE_LFLAGS += "-Wl,-oso_prefix,$${REPO_ROOT}/"
-    } else {
-        QMAKE_CFLAGS += $$shell_quote("-ffile-prefix-map=$${REPO_ROOT}=.")
-        QMAKE_CXXFLAGS += $$shell_quote("-ffile-prefix-map=$${REPO_ROOT}=.")
-        macx:QMAKE_LFLAGS += $$shell_quote("-Wl,-oso_prefix,$${REPO_ROOT}/")
+    DET_PREFIX_FLAG = $$shell_quote("-ffile-prefix-map=$${REPO_ROOT}=.")
+    QMAKE_CFLAGS_RELEASE += $$DET_PREFIX_FLAG
+    QMAKE_CXXFLAGS_RELEASE += $$DET_PREFIX_FLAG
+    QMAKE_CFLAGS_RELEASE_WITH_DEBUGINFO += $$DET_PREFIX_FLAG
+    QMAKE_CXXFLAGS_RELEASE_WITH_DEBUGINFO += $$DET_PREFIX_FLAG
+    macx {
+        DET_OSO_FLAG = $$shell_quote("-Wl,-oso_prefix,$${REPO_ROOT}/")
+        QMAKE_LFLAGS_RELEASE += $$DET_OSO_FLAG
+        QMAKE_LFLAGS_RELEASE_WITH_DEBUGINFO += $$DET_OSO_FLAG
     }
 }
 

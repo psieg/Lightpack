@@ -27,9 +27,11 @@ class LightpackApiTest : public QObject
 
 public:
 	LightpackApiTest();
+	~LightpackApiTest();
 
 private Q_SLOTS:
 	void initTestCase();
+	void cleanupTestCase();
 
 	void init();
 	void cleanup();
@@ -89,15 +91,17 @@ private:
 	bool lock(QTcpSocket * socket);
 	bool unlock(QTcpSocket * socket);
 	bool setGamma(QTcpSocket * socket, QString gammaStr);
+	void teardownServer();
 
 private:
-	ApiServer *m_apiServer;
-	QThread *m_apiServerThread;
-	LightpackPluginInterface *m_interfaceApi;
-	SettingsWindowMockup *m_little;
+	ApiServer *m_apiServer = nullptr;
+	QThread *m_apiServerThread = nullptr;
+	LightpackPluginInterface *m_interfaceApi = nullptr;
+	SettingsWindowMockup *m_little = nullptr;
 
-	QTcpSocket * m_socket;
-	bool m_sockReadLineOk;
+	QTcpSocket * m_socket = nullptr;
+	quint16 m_apiPort = 0;
+	bool m_sockReadLineOk = false;
 	bool m_settingsWasPresentBeforeInit = false;
 	QString m_initialConfigApiKey;
 };
