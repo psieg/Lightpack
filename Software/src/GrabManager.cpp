@@ -159,6 +159,16 @@ GrabManager::~GrabManager()
 	delete m_grabberContext;
 }
 
+void GrabManager::advanceGrabEpoch(bool willGrab)
+{
+	const std::uint64_t epoch = m_frameEpochGate.advance(willGrab);
+	if (epoch != 0) {
+		QMetaObject::invokeMethod(this, [this, epoch]() {
+			m_frameEpochGate.tryAccept(epoch);
+		}, Qt::QueuedConnection);
+	}
+}
+
 bool GrabManager::shouldGrab() const
 {
 	return m_isGrabbingStarted
@@ -222,6 +232,7 @@ void GrabManager::start(bool isGrabEnabled)
 	m_isGrabbingStarted = isGrabEnabled;
 	m_isGrabbingSuspendedDueToDeviceError = false; // Don't restart after device recovery if the user stopped
 
+	advanceGrabEpoch(shouldGrab());
 	const bool stoppedRunning = updateGrabberRunningState();
 	if (!isGrabEnabled && !stoppedRunning && m_grabber != NULL)
 		emit ambilightTimeOfUpdatingColors(0);
@@ -240,6 +251,7 @@ void GrabManager::setSessionPaused(bool isPaused)
 	}
 	m_dragPauseTracker.reset();
 	clearColorsNew();
+	advanceGrabEpoch(shouldGrab());
 	updateGrabberRunningState();
 }
 
@@ -249,12 +261,14 @@ void GrabManager::ledDeviceCallSuccess(bool isSuccess) {
 			DEBUG_LOW_LEVEL << Q_FUNC_INFO << "stopping grabbing while device is not available";
 			m_isGrabbingSuspendedDueToDeviceError = true;
 			clearColorsNew();
+			advanceGrabEpoch(shouldGrab());
 			updateGrabberRunningState();
 		}
 	} else if (m_isGrabbingSuspendedDueToDeviceError) {
 		m_isGrabbingSuspendedDueToDeviceError = false;
 		clearColorsNew();
 		DEBUG_LOW_LEVEL << Q_FUNC_INFO << "device available again, resuming grabbing";
+		advanceGrabEpoch(shouldGrab());
 		updateGrabberRunningState();
 	}
 }
@@ -277,6 +291,7 @@ void GrabManager::onGrabberTypeChanged(const Grab::GrabberType grabberType)
 
 	clearColorsNew();
 	m_grabber = queryGrabber(grabberType);
+	advanceGrabEpoch(shouldGrab());
 	updateGrabberRunningState();
 
 	QApplication::restoreOverrideCursor();
@@ -801,6 +816,7 @@ void GrabManager::reinitDx1011Grabber() {
 		m_d3d10Grabber->init();
 	}
 
+	advanceGrabEpoch(shouldGrab());
 	updateGrabberRunningState();
 
 	QApplication::restoreOverrideCursor();
@@ -826,7 +842,7 @@ GrabberBase *GrabManager::queryGrabber(Grab::GrabberType grabberType)
 }
 
 void GrabManager::onFrameGrabAttempted(GrabResult grabResult) {
-	if (grabResult == GrabResultOk && shouldGrab()) {
+	if (grabResult == GrabResultOk && m_frameEpochGate.isAcceptingFrames() && shouldGrab()) {
 		handleGrabbedColors();
 	}
 }

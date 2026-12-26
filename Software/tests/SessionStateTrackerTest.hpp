@@ -41,6 +41,12 @@ private Q_SLOTS:
 	void testBacklightTurnedOffWhileLockedDoesNotTurnOnAfterUnlock();
 	void testDuplicateLockPreservesRestoreIntent();
 	void testEndingPausesGrabbingWithoutLedChange();
+	void testDefaultPolicyKeepLightsOnAfterScreenOffMatchesSettingsDefaults();
+	void testEndingAndEndingCancelledRecovery();
+	void testReissuedSwitchOffAndNoteBacklightEnabledRecordRestoreIntent();
+	void testClearSessionPauseInteractiveRecovery();
+	void testMacOSSleepToLockWakeKeepsGrabbingPaused();
+	void testNoteBacklightEnabledWhileSuspendedDoesNotRestoreBeforeWake();
 };
 
 #endif // SESSIONSTATETRACKERTEST_HPP

@@ -25,6 +25,7 @@
  */
 
 #include <QtAlgorithms>
+#include <QScopedValueRollback>
 #include <QStatusBar>
 #include <QMenu>
 #include "LightpackApplication.hpp"
@@ -754,6 +755,7 @@ void SettingsWindow::backlightOn()
 {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO;
 
+	emit interactiveBacklightAction();
 	m_backlightStatus = Backlight::StatusOn;
 	emit backlightStatusChanged(m_backlightStatus);
 	startBacklight();
@@ -787,6 +789,9 @@ void SettingsWindow::toggleBacklight()
 		qWarning() << Q_FUNC_INFO << "m_backlightStatus contains crap =" << m_backlightStatus;
 		break;
 	}
+
+	if (m_backlightStatus != Backlight::StatusOff)
+		emit interactiveBacklightAction();
 
 	emit backlightStatusChanged(m_backlightStatus);
 
@@ -1489,6 +1494,9 @@ void SettingsWindow::onLightpackModes_currentIndexChanged(int index)
 
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << index << sender();
 
+	if (m_backlightStatus != Backlight::StatusOff)
+		emit interactiveBacklightAction();
+
 	using namespace Lightpack;
 
 	switch (index) {
@@ -1509,6 +1517,7 @@ void SettingsWindow::onLightpackModes_currentIndexChanged(int index)
 void SettingsWindow::onLightpackModeChanged(Lightpack::Mode mode)
 {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << mode << ui->comboBox_LightpackModes->currentIndex();
+	QScopedValueRollback<bool> updatingGuard(updatingFromSettings, true);
 
 	switch (mode)
 	{

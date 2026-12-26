@@ -16,6 +16,7 @@ namespace SystemSession {
     
     enum Status : int {
         Ending,
+        EndingCancelled,
         Locking,
         Unlocking,
         Sleeping,
@@ -36,6 +37,7 @@ namespace SystemSession {
         virtual ~EventFilter() = default;
         
         static EventFilter* create();
+        virtual bool isInitiallyLocked() const { return false; }
 
     signals:
         void sessionChangeDetected(Status status);

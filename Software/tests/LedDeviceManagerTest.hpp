@@ -120,6 +120,8 @@ private Q_SLOTS:
 	void testSwitchOffLedsSyncBoundedTimeoutWhenStalled();
 	void testPrepareForSleepSyncFlushesOffAndCloseBeforeReturn();
 	void testPrepareForSleepSyncBoundedTimeoutWhenStalled();
+	void testPrepareForShutdownSyncFlushesOffClosesAndRecoversOnCancel();
+	void testPrepareForSleepAndShutdownEdgeCases();
 	void testRealDevicesSingleAckAndCleanDestructor();
 	void testDisabledLedsExcludedFromColorModifications();
 	void testDisabledLedsSkippedInDithering();

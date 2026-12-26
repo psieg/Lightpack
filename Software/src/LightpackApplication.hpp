@@ -31,6 +31,10 @@
 #include "SessionStateTracker.hpp"
 #include "qtsingleapplication.h"
 
+#ifndef QT_NO_SESSIONMANAGER
+#include <QSessionManager>
+#endif
+
 #include <memory>
 
 #define getLightpackApp() static_cast<LightpackApplication *>(QCoreApplication::instance())
@@ -54,9 +58,12 @@ public:
 	SettingsWindow * settingsWnd() { return m_settingsWindow; }
 	const SettingsScope::Settings * settings() { return SettingsScope::Settings::settingsSingleton(); }
 	/*!
-		Stops frame generators and synchronously turns off LEDs before exit or OS shutdown.
+		Stops frame generators and synchronously turns off LEDs and closes the
+		LED device before exit or OS shutdown.
+		When \a isFinalQuit is false (cancelable OS shutdown query), leaves frame
+		generators and LEDs running if KeepLightsOnAfterExit is enabled.
 	*/
-	void prepareForShutdown();
+	void prepareForShutdown(bool isFinalQuit = true);
 	enum ErrorCodes {
 		OK_ErrorCode							= 0,
 		WrongCommandLineArgument_ErrorCode		= 1,
@@ -89,6 +96,7 @@ private slots:
 //	void handleConnectedDeviceChange(const SupportedDevices::DeviceType);
 	void onFocusChanged(QWidget *, QWidget *);
 	void quitFromWizard(int result);
+	void onInteractiveBacklightAction();
 	void onSessionChange(SystemSession::Status change);
 #ifndef QT_NO_SESSIONMANAGER
 	void commitData(QSessionManager &sessionManager);
@@ -104,6 +112,7 @@ private:
 	void initGrabManager();
 	void startPluginManager();
 	void startBacklight();
+	SessionStateTracker::Policy currentSessionPolicy() const;
 	void prepareForSleep(bool shouldSwitchOff);
 
 	void runWizardLoop(bool isInitFromSettings);
@@ -142,4 +151,6 @@ private:
 
 	SessionStateTracker m_sessionState;
 	bool m_isPreparingForShutdown = false;
+	bool m_needsBacklightRestartAfterResume = false;
+	bool m_isFinalQuit = false;
 };

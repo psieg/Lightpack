@@ -5,6 +5,8 @@
 //  Created by zomfg on 27/12/2018.
 //
 
+#include <optional>
+#include <ApplicationServices/ApplicationServices.h>
 #include <Foundation/Foundation.h>
 #include <AppKit/AppKit.h>
 #include "MacOSSession.h"
@@ -12,6 +14,31 @@
 
 namespace SystemSession {
     static const char* NSNotificationEventType = "mac_generic_NSNotification";
+
+    static std::optional<bool> queryMacOSSessionLockedOrInactive()
+    {
+        CFDictionaryRef sessionDict = CGSessionCopyCurrentDictionary();
+        if (!sessionDict)
+            return std::nullopt;
+
+        bool lockedOrInactive = false;
+        CFTypeRef lockedRef = CFDictionaryGetValue(sessionDict, CFSTR("CGSSessionScreenIsLocked"));
+        if (lockedRef && CFGetTypeID(lockedRef) == CFBooleanGetTypeID()
+            && CFBooleanGetValue(static_cast<CFBooleanRef>(lockedRef)))
+        {
+            lockedOrInactive = true;
+        }
+
+        CFTypeRef onConsoleRef = CFDictionaryGetValue(sessionDict, kCGSessionOnConsoleKey);
+        if (onConsoleRef && CFGetTypeID(onConsoleRef) == CFBooleanGetTypeID()
+            && !CFBooleanGetValue(static_cast<CFBooleanRef>(onConsoleRef)))
+        {
+            lockedOrInactive = true;
+        }
+
+        CFRelease(sessionDict);
+        return lockedOrInactive;
+    }
 }
 
 @interface MacOSNativeEventListener : NSObject
@@ -113,6 +140,11 @@ namespace SystemSession
         _wrapper = nullptr;
     }
 
+    bool MacOSEventFilter::isInitiallyLocked() const
+    {
+        return queryMacOSSessionLockedOrInactive().value_or(false);
+    }
+
     #if (QT_VERSION >= QT_VERSION_CHECK(6, 0, 0))
     bool MacOSEventFilter::nativeEventFilter(const QByteArray& eventType, void* message, qintptr* result)
     #else
@@ -128,6 +160,11 @@ namespace SystemSession
         if ([notif.name isEqualToString:NSWorkspaceDidWakeNotification])
         {
             DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Session: machine wakes from sleep";
+            if (queryMacOSSessionLockedOrInactive().value_or(false))
+            {
+                DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Session: wake occurred while locked/inactive; marking session locked";
+                emit sessionChangeDetected(Locking);
+            }
             emit sessionChangeDetected(Resuming);
         }
         else if ([notif.name isEqualToString:NSWorkspaceWillSleepNotification])
@@ -140,16 +177,36 @@ namespace SystemSession
             DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Session: user has requested a logout or that the machine be powered off";
             emit sessionChangeDetected(Ending);
         }
-        else if ([notif.name isEqualToString:NSWorkspaceSessionDidBecomeActiveNotification]
-            || [notif.name isEqualToString:@"com.apple.screenIsUnlocked"])
+        else if ([notif.name isEqualToString:NSWorkspaceSessionDidBecomeActiveNotification])
         {
-            DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Session: user session is unlocked or switched in";
+            DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Session: user session switched in";
             emit sessionChangeDetected(Unlocking);
         }
-        else if ([notif.name isEqualToString:NSWorkspaceSessionDidResignActiveNotification]
-            || [notif.name isEqualToString:@"com.apple.screenIsLocked"])
+        else if ([notif.name isEqualToString:@"com.apple.screenIsUnlocked"])
         {
-            DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Session: user session is locked or switched out";
+            const std::optional<bool> locked = queryMacOSSessionLockedOrInactive();
+            if (locked.has_value() && *locked)
+            {
+                DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Session: ignoring spoofed/stale screenIsUnlocked while session is locked/inactive";
+                return false;
+            }
+            DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Session: user session is unlocked";
+            emit sessionChangeDetected(Unlocking);
+        }
+        else if ([notif.name isEqualToString:NSWorkspaceSessionDidResignActiveNotification])
+        {
+            DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Session: user session switched out";
+            emit sessionChangeDetected(Locking);
+        }
+        else if ([notif.name isEqualToString:@"com.apple.screenIsLocked"])
+        {
+            const std::optional<bool> locked = queryMacOSSessionLockedOrInactive();
+            if (locked.has_value() && !*locked)
+            {
+                DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Session: ignoring spoofed/stale screenIsLocked while session is active and unlocked";
+                return false;
+            }
+            DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Session: user session is locked";
             emit sessionChangeDetected(Locking);
         }
         else if ([notif.name isEqualToString:NSWorkspaceScreensDidSleepNotification])
@@ -160,6 +217,11 @@ namespace SystemSession
         else if ([notif.name isEqualToString:NSWorkspaceScreensDidWakeNotification])
         {
             DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Session: screens wake";
+            if (queryMacOSSessionLockedOrInactive().value_or(false))
+            {
+                DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Session: screens woke while locked/inactive; marking session locked";
+                emit sessionChangeDetected(Locking);
+            }
             emit sessionChangeDetected(DisplayOn);
         }
         return false;

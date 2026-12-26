@@ -54,6 +54,11 @@ namespace SystemSession
 			DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Session is ending";
 			emit sessionChangeDetected(Ending);
 		}
+		else if (msg->message == WM_ENDSESSION && msg->wParam == FALSE)
+		{
+			DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Session ending cancelled";
+			emit sessionChangeDetected(EndingCancelled);
+		}
 		else if (msg->message == WM_WTSSESSION_CHANGE)
 		{
 			if (msg->wParam == WTS_SESSION_LOCK)

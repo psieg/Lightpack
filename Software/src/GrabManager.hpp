@@ -110,6 +110,7 @@ private:
 	void clearColorsNew();
 	void clearColorsCurrent();
 	void initLedWidgets(int numberOfLeds);
+	void advanceGrabEpoch(bool willGrab);
 	bool shouldGrab() const;
 	bool updateGrabberRunningState();
 
@@ -145,6 +146,7 @@ private:
 	bool m_isGrabbingStarted{ false };
 	bool m_isGrabbingSuspendedDueToDeviceError{ false };
 	bool m_isGrabbingPausedBySession{ false };
+	GrabManagerPolicy::FrameEpochGate m_frameEpochGate;
 	int m_overBrighten;
 	bool m_isApplyBlueLightReduction;
 	bool m_isApplyColorTemperature;
