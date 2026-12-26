@@ -26,6 +26,7 @@
 #include "AbstractLedDeviceSerial.hpp"
 #include "debug.h"
 #include <QElapsedTimer>
+#include <QScopedValueRollback>
 #include <QtSerialPort/QSerialPortInfo>
 #include <chrono>
 
@@ -58,11 +59,7 @@ void AbstractLedDeviceSerial::close()
 
 void AbstractLedDeviceSerial::closeSerialPort(bool sendLastWill, bool clearOutput)
 {
-	struct ClosingGuard {
-		bool &flag;
-		explicit ClosingGuard(bool &f) : flag(f) { flag = true; }
-		~ClosingGuard() { flag = false; }
-	} closingGuard(m_isClosing);
+	QScopedValueRollback<bool> closingGuard(m_isClosing, true);
 
 	if (m_writeStallTimer)
 		m_writeStallTimer->stop();

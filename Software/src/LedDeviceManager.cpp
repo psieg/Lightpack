@@ -519,11 +519,14 @@ void LedDeviceManager::onCommandSucceeded()
 	m_inFlightCmd.reset();
 
 	// For async serial devices, defer outbound ioDeviceSuccess(true) until real TX
-	// bytes drain — except when no non-empty frame is saved yet (e.g. initial startup,
-	// startup-error -> lock -> reconnect, or 0-LED config, where GrabManager/SettingsWindow
-	// must not stay stranded, while still keeping m_failedCreationAttempts un-reset).
-	const bool hasSavedNonEmptyFrame = m_isColorsSaved && !m_savedColors.isEmpty();
-	if (!awaitAsyncIo || !hasSavedNonEmptyFrame)
+	// bytes drain — except when the current device has no non-empty frame to send
+	// (e.g. initial startup, 0-LED config, or StatusOff before any non-empty SetColors
+	// reached this device), avoiding stranding GrabManager/SettingsWindow while still
+	// keeping m_failedCreationAttempts un-reset.
+	const bool expectsAsyncTx = (m_backlightStatus == Backlight::StatusOff)
+		? m_deviceHasNonEmptyColors.value(m_ledDevice, false)
+		: (m_isColorsSaved && !m_savedColors.isEmpty());
+	if (!awaitAsyncIo || !expectsAsyncTx)
 		emit ioDeviceSuccess(true);
 
 	cmdQueueProcessNext();
@@ -803,6 +806,8 @@ void LedDeviceManager::sendCommand(LedDeviceCommands::Cmd cmd)
 		break;
 
 	case LedDeviceCommands::SetColors:
+		if (m_ledDevice != nullptr)
+			m_deviceHasNonEmptyColors[m_ledDevice] = !m_savedColors.isEmpty();
 		emit ledDeviceSetColors(m_savedColors);
 		break;
 

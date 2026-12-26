@@ -1529,4 +1529,56 @@ void LedDeviceSerialTest::testAsyncTxConfirmationEdgeCases()
 			2000);
 		QVERIFY(mgr.m_failedCreationAttempts >= 1);
 	}
+
+	// 7. Pre-first-TX setColors(nonEmpty) -> switchOffLeds() -> reopen on Adalight
+	//    unblocks ioDeviceSuccess(true) without resetting backoff.
+	{
+		auto *dev = new TestableAdalightDevice(QStringLiteral("COM50"), 115200);
+		dev->nextAllowOpen.store(false);
+		dev->nextAutoDrain.store(true);
+		SerialTestLedDeviceManager mgr(dev);
+		mgr.m_cmdTimeoutMs = 2500;
+		QSignalSpy ioSpy(&mgr, &LedDeviceManager::ioDeviceSuccess);
+
+		mgr.init();
+		QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() == 1 && !ioSpy.at(0).at(0).toBool(), 2000);
+		QCOMPARE(mgr.m_failedCreationAttempts, 1);
+
+		mgr.setColors(frame); // saved on manager while Closed; never dispatched to dev
+		mgr.switchOffLeds();
+		dev->nextAllowOpen.store(true);
+
+		QTRY_VERIFY_WITH_TIMEOUT(
+			ioSpy.count() >= 2
+			&& ioSpy.at(1).at(0).toBool()
+			&& mgr.m_linkState == LedDeviceManager::LinkState::Ready,
+			2000);
+		QVERIFY(mgr.m_failedCreationAttempts >= 1);
+	}
+
+	// 8. Re-entrant closeSerialPort(true) -> writeLastWill(true) sync failure ->
+	//    closeSerialPort(false) rolls back m_isClosing cleanly via QScopedValueRollback.
+	{
+		TestableAdalightDevice dev(QStringLiteral("COM50"), 115200);
+		QSignalSpy ioSpy(&dev, &AbstractLedDevice::ioDeviceSuccess);
+		dev.open();
+		FakeSerialPort *port = dev.currentPort();
+		const std::shared_ptr<FakePortStats> stats = dev.portStatsAt(0);
+		QVERIFY(port != nullptr && stats != nullptr);
+
+		dev.setColors(frame);
+		dev.setColors(QList<QRgb>(44, qRgb(40, 50, 60))); // skipped while pending, arms m_lastWillTimer
+		port->failNextWrite.store(true);
+		dev.close();
+		QCOMPARE(stats->closeCount.load(), 1);
+		QVERIFY(stats->destroyed.load());
+		QCOMPARE(ioSpy.count(), 0);
+
+		dev.nextAutoDrain.store(true);
+		dev.open();
+		dev.setColors(frame);
+		QCOMPARE(ioSpy.count(), 1);
+		QCOMPARE(ioSpy.at(0).at(0).toBool(), true);
+		dev.close();
+	}
 }
