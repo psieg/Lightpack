@@ -4,8 +4,11 @@
 #include <QCoreApplication>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QFileInfo>
+#include <QGuiApplication>
 #include <QPair>
 #include <QScopeGuard>
+#include <QScreen>
 #include <QTemporaryDir>
 #include <QSignalSpy>
 #include <QTimer>
@@ -2742,8 +2745,10 @@ void LedDeviceManagerTest::testSettingsLoadOrCreateProfileConcurrentIntegrity()
 		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
 		QThread::msleep(5);
 	}
+	const bool workerTimedOut = !workerDone.load();
 	stopRequested.store(true, std::memory_order_relaxed);
 	QVERIFY(worker->wait(30000));
+	QVERIFY2(!workerTimedOut, "Worker timed out before completing iterations");
 	QVERIFY(!sawEmptyProfileInited.load(std::memory_order_relaxed));
 
 	// ProfileLast must stay consistent with whichever profile (if any) won the race
@@ -2760,10 +2765,16 @@ void LedDeviceManagerTest::testSettingsRenameCurrentProfileFailureAndSuccess()
 	const QString prevProfile = Settings::getCurrentProfileName();
 	const QString srcName = QStringLiteral("RenameSrcProf");
 	const QString collisionName = QStringLiteral("RenameCollisionProf");
+	const QString symlinkName = QStringLiteral("RenameSymlinkProf");
 	const QString destName = QStringLiteral("RenameDestProf");
+	const QString caseOnlyName = QStringLiteral("renamedestprof");
+	const QString missingDestName = QStringLiteral("RenameAfterRemoveProf");
 	const QString srcPath = Settings::getProfilesPath() + srcName + QStringLiteral(".ini");
 	const QString collisionPath = Settings::getProfilesPath() + collisionName + QStringLiteral(".ini");
+	const QString symlinkPath = Settings::getProfilesPath() + symlinkName + QStringLiteral(".ini");
 	const QString destPath = Settings::getProfilesPath() + destName + QStringLiteral(".ini");
+	const QString caseOnlyPath = Settings::getProfilesPath() + caseOnlyName + QStringLiteral(".ini");
+	const QString missingDestPath = Settings::getProfilesPath() + missingDestName + QStringLiteral(".ini");
 
 	const auto cleanup = qScopeGuard([&]() {
 		if (!prevProfile.isEmpty())
@@ -2772,12 +2783,18 @@ void LedDeviceManagerTest::testSettingsRenameCurrentProfileFailureAndSuccess()
 		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
 		QFile::remove(srcPath);
 		QFile::remove(collisionPath);
+		QFile::remove(symlinkPath);
 		QFile::remove(destPath);
+		QFile::remove(caseOnlyPath);
+		QFile::remove(missingDestPath);
 	});
 
 	QFile::remove(srcPath);
 	QFile::remove(collisionPath);
+	QFile::remove(symlinkPath);
 	QFile::remove(destPath);
+	QFile::remove(caseOnlyPath);
+	QFile::remove(missingDestPath);
 
 	Settings::loadOrCreateProfile(collisionName);
 	Settings::setGrabSlowdown(33);
@@ -2801,7 +2818,16 @@ void LedDeviceManagerTest::testSettingsRenameCurrentProfileFailureAndSuccess()
 	QCOMPARE(renameSpy.count(), 0);
 	QCOMPARE(Settings::getCurrentProfileName(), srcName);
 
-	// 3. Valid non-colliding rename succeeds, moves the file, preserves values, and emits signal
+	// 3. Symlink target must be rejected when symlinks are supported by the platform
+	if (QFile::link(collisionPath, symlinkPath)) {
+		QCOMPARE(Settings::renameCurrentProfile(symlinkName), false);
+		QCOMPARE(renameSpy.count(), 0);
+		QCOMPARE(Settings::getCurrentProfileName(), srcName);
+		QCOMPARE(Settings::getLastProfileName(), srcName);
+		QFile::remove(symlinkPath);
+	}
+
+	// 4. Valid non-colliding rename succeeds, moves the file, preserves values, and emits signal
 	QCOMPARE(Settings::renameCurrentProfile(destName), true);
 	QCOMPARE(renameSpy.count(), 1);
 	QCOMPARE(renameSpy.takeFirst().at(0).toString(), destName);
@@ -2810,6 +2836,30 @@ void LedDeviceManagerTest::testSettingsRenameCurrentProfileFailureAndSuccess()
 	QCOMPARE(Settings::getGrabSlowdown(), 77);
 	QVERIFY(!QFileInfo::exists(srcPath));
 	QVERIFY(QFileInfo::exists(destPath));
+
+	// 5. Case-only rename: must either succeed cleanly or return false without retiring/corrupting active profile
+	QString activeName = destName;
+	QString activePath = destPath;
+	if (Settings::renameCurrentProfile(caseOnlyName)) {
+		QCOMPARE(renameSpy.count(), 1);
+		QCOMPARE(renameSpy.takeFirst().at(0).toString(), caseOnlyName);
+		activeName = caseOnlyName;
+		activePath = caseOnlyPath;
+	} else {
+		QCOMPARE(renameSpy.count(), 0);
+	}
+	QCOMPARE(Settings::getCurrentProfileName(), activeName);
+	QCOMPARE(Settings::getLastProfileName(), activeName);
+	QCOMPARE(Settings::getGrabSlowdown(), 77);
+	QVERIFY(QFileInfo::exists(activePath));
+
+	// 6. Underlying QFile::rename() failure (source INI removed externally) must return false and keep profile intact
+	QVERIFY(QFile::remove(activePath));
+	QCOMPARE(Settings::renameCurrentProfile(missingDestName), false);
+	QCOMPARE(renameSpy.count(), 0);
+	QCOMPARE(Settings::getCurrentProfileName(), activeName);
+	QCOMPARE(Settings::getLastProfileName(), activeName);
+	QVERIFY(!QFileInfo::exists(missingDestPath));
 
 	// Verify colliding profile was completely untouched
 	Settings::loadOrCreateProfile(collisionName);
@@ -2834,14 +2884,28 @@ void LedDeviceManagerTest::testSettingsCrossThreadMigrateProfileCoordinates()
 
 	QFile::remove(legacyPath);
 	QFile::remove(backupPath);
+
+	// Capture screen geometry/DPR and expected default position on the GUI thread before spawning worker
+	QPoint expectedOrigin(0, 0);
+	qreal expectedDpr = 1.0;
+	if (QScreen *primary = QGuiApplication::primaryScreen()) {
+		expectedOrigin = primary->geometry().topLeft();
+		expectedDpr = primary->devicePixelRatio();
+	}
+	const QPoint expectedDefaultPos = Settings::getDefaultPosition(0);
+	const QPoint physicalPos = expectedOrigin + QPoint(100, 200);
+	const QSize physicalSize(150, 150);
+
 	{
 		QSettings raw(legacyPath, QSettings::IniFormat);
-		raw.setValue(QStringLiteral("LED_1/Position"), QPoint(100, 200));
-		raw.setValue(QStringLiteral("LED_1/Size"), QSize(150, 150));
+		raw.setValue(QStringLiteral("LED_1/Position"), physicalPos);
+		raw.setValue(QStringLiteral("LED_1/Size"), physicalSize);
 		raw.sync();
 	}
 
-	std::unique_ptr<QThread> worker(QThread::create([legacyName]() {
+	QPoint workerDefaultPos;
+	std::unique_ptr<QThread> worker(QThread::create([legacyName, &workerDefaultPos]() {
+		workerDefaultPos = Settings::getDefaultPosition(0);
 		Settings::loadOrCreateProfile(legacyName);
 	}));
 	QVERIFY(worker != nullptr);
@@ -2852,12 +2916,31 @@ void LedDeviceManagerTest::testSettingsCrossThreadMigrateProfileCoordinates()
 	worker->start();
 	QVERIFY(worker->wait(30000));
 
+	QCOMPARE(workerDefaultPos, expectedDefaultPos);
 	QCOMPARE(Settings::getCurrentProfileName(), legacyName);
 	QCOMPARE(Settings::currentProfileThread(), QCoreApplication::instance()->thread());
 	QVERIFY(Settings::getLedSize(0).width() >= 1);
 	QVERIFY(Settings::getLedSize(0).height() >= 1);
+
+#if (QT_VERSION >= QT_VERSION_CHECK(6, 0, 0))
 	{
 		QSettings verify(legacyPath, QSettings::IniFormat);
 		QCOMPARE(verify.value(QStringLiteral("CoordinateFormat")).toString(), QStringLiteral("Logical"));
 	}
+#if !defined(Q_OS_MACOS)
+	const QPoint expectedLogicalPos = expectedOrigin
+		+ QPoint(qRound(100.0 / expectedDpr), qRound(200.0 / expectedDpr));
+	const QSize expectedLogicalSize(
+		qMax(1, qRound(physicalSize.width() / expectedDpr)),
+		qMax(1, qRound(physicalSize.height() / expectedDpr)));
+	QCOMPARE(Settings::getLedPosition(0), expectedLogicalPos);
+	QCOMPARE(Settings::getLedSize(0), expectedLogicalSize);
+	QVERIFY(QFileInfo::exists(backupPath));
+	{
+		QSettings backup(backupPath, QSettings::IniFormat);
+		QCOMPARE(backup.value(QStringLiteral("LED_1/Position")).toPoint(), physicalPos);
+		QCOMPARE(backup.value(QStringLiteral("LED_1/Size")).toSize(), physicalSize);
+	}
+#endif
+#endif
 }

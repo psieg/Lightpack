@@ -41,7 +41,7 @@ RCC_DIR     = stuff
 
 DEFINES += SRCDIR=\\\"$$PWD/\\\"
 
-LIBS += -L../lib -lprismatik-math -lgrab
+LIBS += -L../lib -lgrab -lprismatik-math
 CONFIG(msvc) {
     PRE_TARGETDEPS += ../lib/prismatik-math.lib ../lib/grab.lib
 } else {

@@ -37,6 +37,7 @@
 #include "debug.h"
 #include "types.h"
 
+class QScreen;
 class QThread;
 
 namespace SettingsScope
@@ -283,8 +284,13 @@ private:
 	static void setValidLedCoef(int ledIndex, const QString & keyCoef, double coef);
 	static double getValidLedCoef(int ledIndex, const QString & keyCoef);
 
+	void installScreenSnapshotHooks();
+	void hookScreenSignals(QScreen *screen);
+	void onScreenAdded(QScreen *screen);
+	void refreshScreenSnapshot();
+
 	static void initCurrentProfile(bool isResetDefault);
-	static void populateProfileDefaultsLocked(QSettings *profile, bool isResetDefault);
+	static int populateProfileDefaultsLocked(QSettings *profile, bool isResetDefault);
 	static void initDevicesMap();
 
 	static void migrateSettings();

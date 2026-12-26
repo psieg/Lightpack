@@ -161,8 +161,41 @@ ScreenSnapshot &cachedScreenSnapshot()
 
 bool isOnGuiThread()
 {
-	return QGuiApplication::instance() != nullptr
-		&& QThread::currentThread() == QGuiApplication::instance()->thread();
+	auto *guiApp = qobject_cast<QGuiApplication *>(QCoreApplication::instance());
+	return guiApp != nullptr && QThread::currentThread() == guiApp->thread();
+}
+
+QString normalizeFilePath(const QString &path)
+{
+	return QDir::cleanPath(QDir::fromNativeSeparators(path));
+}
+
+QPoint defaultLedPositionForRect(int ledIndex, const QRect &screen)
+{
+	QPoint result;
+
+	if (ledIndex > (MaximumNumberOfLeds::Default - 1))
+	{
+		int x = (ledIndex - MaximumNumberOfLeds::Default) * 10 /* px */;
+		return QPoint(x, 0);
+	}
+
+	int ledsCountDiv2 = MaximumNumberOfLeds::Default / 2;
+
+	if (ledIndex < ledsCountDiv2)
+	{
+		result.setX(0);
+	} else {
+		result.setX(screen.width() - SettingsScope::Profile::Led::SizeDefault.width());
+	}
+
+	int height = ledsCountDiv2 * SettingsScope::Profile::Led::SizeDefault.height();
+
+	int y = screen.height() / 2 - height / 2;
+
+	result.setY(y + (ledIndex % ledsCountDiv2) * SettingsScope::Profile::Led::SizeDefault.height());
+
+	return result;
 }
 
 ScreenSnapshot captureScreenSnapshotOnGuiThread()
@@ -195,46 +228,30 @@ ScreenSnapshot getScreenSnapshot()
 	return cachedScreenSnapshot();
 }
 
-void installScreenSnapshotHooks(SettingsScope::Settings *singleton)
-{
-	if (!isOnGuiThread() || singleton == nullptr)
-		return;
-
-	static bool hooked = false;
-	if (hooked)
-		return;
-	if (auto *guiApp = qobject_cast<QGuiApplication *>(QCoreApplication::instance())) {
-		hooked = true;
-		QObject::connect(guiApp, &QGuiApplication::screenAdded, singleton, [](QScreen *) {
-			captureScreenSnapshotOnGuiThread();
-		});
-		QObject::connect(guiApp, &QGuiApplication::screenRemoved, singleton, [](QScreen *) {
-			captureScreenSnapshotOnGuiThread();
-		});
-		QObject::connect(guiApp, &QGuiApplication::primaryScreenChanged, singleton, [](QScreen *) {
-			captureScreenSnapshotOnGuiThread();
-		});
-	}
-}
-
-void setNewOptionLocked(QSettings *settings, const QString &name, const QVariant &value, bool isForceSetOption)
+bool setNewOptionLocked(QSettings *settings, const QString &name, const QVariant &value,
+	bool isForceSetOption, bool quietLog = false)
 {
 	if (settings == nullptr)
-		return;
+		return false;
 
 	if (isForceSetOption)
 	{
 		settings->setValue(name, value);
-	} else {
-		if (settings->contains(name) == false)
+		return true;
+	}
+	if (settings->contains(name) == false)
+	{
+		if (!quietLog)
 		{
 			DEBUG_LOW_LEVEL << "Settings:"<< name << "not found."
 					<< "Set it to default value: " << value.toString();
-
-			settings->setValue(name, value);
 		}
-		// else option exists do nothing
+
+		settings->setValue(name, value);
+		return true;
 	}
+	// else option exists do nothing
+	return false;
 }
 
 bool isPathReparseOrSymlink(const QString &rawPath)
@@ -519,8 +536,9 @@ bool Settings::Initialize( const QString & applicationDirPath, bool isDebugLevel
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO;
 
 	if (isOnGuiThread()) {
+		if (m_this != nullptr)
+			m_this->installScreenSnapshotHooks();
 		captureScreenSnapshotOnGuiThread();
-		installScreenSnapshotHooks(m_this);
 	}
 
 	if(!m_configDirPath.isEmpty())
@@ -789,6 +807,8 @@ void Settings::loadOrCreateProfile(const QString & profileName)
 	}
 
 	QString initedProfileName;
+	QString loadedProfileFileName;
+	int updatedKeys = 0;
 	{
 		QMutexLocker locker(&m_mutex);
 		QString currentProfileFileName;
@@ -796,17 +816,27 @@ void Settings::loadOrCreateProfile(const QString & profileName)
 			currentProfileFileName = m_currentProfile->fileName();
 
 		const QString profileNewPath = QStringLiteral("%1%2.ini").arg(getProfilesPath(), profileName);
+		const QString normalizedCurrent = normalizeFilePath(currentProfileFileName);
+		const QString normalizedNew = normalizeFilePath(profileNewPath);
 
 		if (!currentProfileFileName.isEmpty()
-			&& currentProfileFileName.compare(profileNewPath) == 0)
+			&& normalizedCurrent.compare(normalizedNew) == 0)
 			return; //nothing to change, profile is already loaded
+
+		if (isPathReparseOrSymlink(profileNewPath)
+			|| (!currentProfileFileName.isEmpty() && isPathReparseOrSymlink(currentProfileFileName)))
+		{
+			qWarning() << Q_FUNC_INFO << "Refusing to load or copy symlink/reparse profile:"
+					   << currentProfileFileName << "->" << profileNewPath;
+			return;
+		}
 
 		if (!currentProfileFileName.isEmpty())
 		{
 			m_currentProfile->sync();
 
 			// Copy current settings to new one
-			if (currentProfileFileName != profileNewPath)
+			if (normalizedCurrent != normalizedNew)
 				QFile::copy(currentProfileFileName, profileNewPath);
 
 			retireSettings(m_currentProfile);
@@ -814,16 +844,17 @@ void Settings::loadOrCreateProfile(const QString & profileName)
 
 		SynchronizedSettings *newProfile = createSynchronizedSettings(
 			profileNewPath, &m_mutex, settingsOwnerThread(m_this), true);
-		populateProfileDefaultsLocked(newProfile, false);
+		updatedKeys = populateProfileDefaultsLocked(newProfile, false);
 		m_currentProfile = newProfile;
-
-		DEBUG_LOW_LEVEL << "Settings file:" << m_currentProfile->fileName();
+		loadedProfileFileName = m_currentProfile->fileName();
 
 		if (m_mainConfig != nullptr)
 			m_mainConfig->setValue(Main::Key::ProfileLast, profileName);
 
-		initedProfileName = QFileInfo(m_currentProfile->fileName()).completeBaseName();
+		initedProfileName = QFileInfo(loadedProfileFileName).completeBaseName();
 	}
+
+	DEBUG_LOW_LEVEL << "Settings file:" << loadedProfileFileName << "updatedKeys =" << updatedKeys;
 
 	if (!initedProfileName.isEmpty() && m_this != nullptr)
 		emit m_this->currentProfileInited(initedProfileName);
@@ -852,7 +883,7 @@ bool Settings::renameCurrentProfile(const QString & profileName)
 		const QString oldPath = m_currentProfile->fileName();
 		const QString profileNewPath = QFileInfo(oldPath).absoluteDir().filePath(profileName + QStringLiteral(".ini"));
 
-		if (oldPath == profileNewPath)
+		if (normalizeFilePath(oldPath) == normalizeFilePath(profileNewPath))
 		{
 			m_currentProfile->sync();
 			return true;
@@ -986,33 +1017,10 @@ QString Settings::getMainConfigPath()
 
 QPoint Settings::getDefaultPosition(int ledIndex)
 {
-	QPoint result;
-
 	if (ledIndex > (MaximumNumberOfLeds::Default - 1))
-	{
-		int x = (ledIndex - MaximumNumberOfLeds::Default) * 10 /* px */;
-		return QPoint(x, 0);
-	}
+		return defaultLedPositionForRect(ledIndex, QRect());
 
-	const ScreenSnapshot snap = getScreenSnapshot();
-	const QRect screen = snap.primaryGeometry;
-
-	int ledsCountDiv2 = MaximumNumberOfLeds::Default / 2;
-
-	if (ledIndex < ledsCountDiv2)
-	{
-		result.setX(0);
-	} else {
-		result.setX(screen.width() - Profile::Led::SizeDefault.width());
-	}
-
-	int height = ledsCountDiv2 * Profile::Led::SizeDefault.height();
-
-	int y = screen.height() / 2 - height / 2;
-
-	result.setY(y + (ledIndex % ledsCountDiv2) * Profile::Led::SizeDefault.height());
-
-	return result;
+	return defaultLedPositionForRect(ledIndex, getScreenSnapshot().primaryGeometry);
 }
 
 QString Settings::getLastProfileName()
@@ -2503,84 +2511,131 @@ void Settings::setAutoUpdatingVersion(const QString & version) {
 	setValueMain(Main::Key::AutoUpdatingVersion, version);
 }
 
+void Settings::hookScreenSignals(QScreen *screen)
+{
+	if (screen == nullptr)
+		return;
+	QObject::connect(screen, &QScreen::geometryChanged, this,
+		&Settings::refreshScreenSnapshot, Qt::UniqueConnection);
+	QObject::connect(screen, &QScreen::logicalDotsPerInchChanged, this,
+		&Settings::refreshScreenSnapshot, Qt::UniqueConnection);
+	QObject::connect(screen, &QScreen::physicalDotsPerInchChanged, this,
+		&Settings::refreshScreenSnapshot, Qt::UniqueConnection);
+}
+
+void Settings::installScreenSnapshotHooks()
+{
+	if (!isOnGuiThread())
+		return;
+
+	if (auto *guiApp = qobject_cast<QGuiApplication *>(QCoreApplication::instance())) {
+		QObject::connect(guiApp, &QGuiApplication::screenAdded, this,
+			&Settings::onScreenAdded, Qt::UniqueConnection);
+		QObject::connect(guiApp, &QGuiApplication::screenRemoved, this,
+			&Settings::refreshScreenSnapshot, Qt::UniqueConnection);
+		QObject::connect(guiApp, &QGuiApplication::primaryScreenChanged, this,
+			&Settings::refreshScreenSnapshot, Qt::UniqueConnection);
+		const QList<QScreen *> screens = QGuiApplication::screens();
+		for (QScreen *screen : screens)
+			hookScreenSignals(screen);
+	}
+}
+
+void Settings::onScreenAdded(QScreen *screen)
+{
+	hookScreenSignals(screen);
+	captureScreenSnapshotOnGuiThread();
+}
+
+void Settings::refreshScreenSnapshot()
+{
+	captureScreenSnapshotOnGuiThread();
+}
+
 //
 //	Check and/or initialize settings
 //
-void Settings::populateProfileDefaultsLocked(QSettings *profile, bool isResetDefault)
+int Settings::populateProfileDefaultsLocked(QSettings *profile, bool isResetDefault)
 {
 	if (profile == nullptr)
-		return;
+		return 0;
+
+	int updatedKeys = 0;
+	auto applyDefault = [&](const QString &key, const QVariant &val) {
+		if (setNewOptionLocked(profile, key, val, isResetDefault, /*quietLog=*/true))
+			++updatedKeys;
+	};
 
 	// [General]
-	setNewOptionLocked(profile, Profile::Key::LightpackMode,						Profile::LightpackModeDefault, isResetDefault);
-	setNewOptionLocked(profile, Profile::Key::IsBacklightEnabled,					Profile::IsBacklightEnabledDefault, isResetDefault);
+	applyDefault(Profile::Key::LightpackMode,						Profile::LightpackModeDefault);
+	applyDefault(Profile::Key::IsBacklightEnabled,					Profile::IsBacklightEnabledDefault);
 #if (QT_VERSION >= QT_VERSION_CHECK(6, 0, 0))
-	setNewOptionLocked(profile, Profile::Key::CoordinateFormat,						Profile::Value::CoordinateFormat::Logical, isResetDefault);
+	applyDefault(Profile::Key::CoordinateFormat,					Profile::Value::CoordinateFormat::Logical);
 #endif
 	// [Grab]
-	setNewOptionLocked(profile, Profile::Key::Grab::Grabber,						Profile::Grab::GrabberDefaultString, isResetDefault);
-	setNewOptionLocked(profile, Profile::Key::Grab::IsAvgColorsEnabled,				Profile::Grab::IsAvgColorsEnabledDefault, isResetDefault);
-	setNewOptionLocked(profile, Profile::Key::Grab::OverBrighten,					Profile::Grab::OverBrightenDefault, isResetDefault);
-	setNewOptionLocked(profile, Profile::Key::Grab::IsSendDataOnlyIfColorsChanges,	Profile::Grab::IsSendDataOnlyIfColorsChangesDefault, isResetDefault);
-	setNewOptionLocked(profile, Profile::Key::Grab::Slowdown,						Profile::Grab::SlowdownDefault, isResetDefault);
-	setNewOptionLocked(profile, Profile::Key::Grab::LuminosityThreshold,			Profile::Grab::LuminosityThresholdDefault, isResetDefault);
-	setNewOptionLocked(profile, Profile::Key::Grab::IsMinimumLuminosityEnabled,		Profile::Grab::IsMinimumLuminosityEnabledDefault, isResetDefault);
-	setNewOptionLocked(profile, Profile::Key::Grab::IsDx1011GrabberEnabled,			Profile::Grab::IsDx1011GrabberEnabledDefault, isResetDefault);
-	setNewOptionLocked(profile, Profile::Key::Grab::IsDx9GrabbingEnabled,			Profile::Grab::IsDx9GrabbingEnabledDefault, isResetDefault);
-	setNewOptionLocked(profile, Profile::Key::Grab::IsApplyBlueLightReductionEnabled,	Profile::Grab::IsApplyBlueLightReductionEnabledDefault, isResetDefault);
-	setNewOptionLocked(profile, Profile::Key::Grab::IsApplyColorTemperatureEnabled,	Profile::Grab::IsApplyColorTemperatureEnabledDefault, isResetDefault);
-	setNewOptionLocked(profile, Profile::Key::Grab::ColorTemperature,				Profile::Grab::ColorTemperatureDefault, isResetDefault);
-	setNewOptionLocked(profile, Profile::Key::Grab::Gamma,							Profile::Grab::GammaDefault, isResetDefault);
+	applyDefault(Profile::Key::Grab::Grabber,						Profile::Grab::GrabberDefaultString);
+	applyDefault(Profile::Key::Grab::IsAvgColorsEnabled,			Profile::Grab::IsAvgColorsEnabledDefault);
+	applyDefault(Profile::Key::Grab::OverBrighten,					Profile::Grab::OverBrightenDefault);
+	applyDefault(Profile::Key::Grab::IsSendDataOnlyIfColorsChanges,	Profile::Grab::IsSendDataOnlyIfColorsChangesDefault);
+	applyDefault(Profile::Key::Grab::Slowdown,						Profile::Grab::SlowdownDefault);
+	applyDefault(Profile::Key::Grab::LuminosityThreshold,			Profile::Grab::LuminosityThresholdDefault);
+	applyDefault(Profile::Key::Grab::IsMinimumLuminosityEnabled,	Profile::Grab::IsMinimumLuminosityEnabledDefault);
+	applyDefault(Profile::Key::Grab::IsDx1011GrabberEnabled,		Profile::Grab::IsDx1011GrabberEnabledDefault);
+	applyDefault(Profile::Key::Grab::IsDx9GrabbingEnabled,			Profile::Grab::IsDx9GrabbingEnabledDefault);
+	applyDefault(Profile::Key::Grab::IsApplyBlueLightReductionEnabled,	Profile::Grab::IsApplyBlueLightReductionEnabledDefault);
+	applyDefault(Profile::Key::Grab::IsApplyColorTemperatureEnabled,	Profile::Grab::IsApplyColorTemperatureEnabledDefault);
+	applyDefault(Profile::Key::Grab::ColorTemperature,				Profile::Grab::ColorTemperatureDefault);
+	applyDefault(Profile::Key::Grab::Gamma,							Profile::Grab::GammaDefault);
 	// [MoodLamp]
-	setNewOptionLocked(profile, Profile::Key::MoodLamp::IsLiquidMode,				Profile::MoodLamp::IsLiquidModeDefault, isResetDefault);
-	setNewOptionLocked(profile, Profile::Key::MoodLamp::Color,						Profile::MoodLamp::ColorDefault, isResetDefault);
-	setNewOptionLocked(profile, Profile::Key::MoodLamp::Speed,						Profile::MoodLamp::SpeedDefault, isResetDefault);
-	setNewOptionLocked(profile, Profile::Key::MoodLamp::Lamp,						Profile::MoodLamp::LampDefault, isResetDefault);
+	applyDefault(Profile::Key::MoodLamp::IsLiquidMode,				Profile::MoodLamp::IsLiquidModeDefault);
+	applyDefault(Profile::Key::MoodLamp::Color,						Profile::MoodLamp::ColorDefault);
+	applyDefault(Profile::Key::MoodLamp::Speed,						Profile::MoodLamp::SpeedDefault);
+	applyDefault(Profile::Key::MoodLamp::Lamp,						Profile::MoodLamp::LampDefault);
 #ifdef SOUNDVIZ_SUPPORT
 	// [SoundVisualizer]
-	setNewOptionLocked(profile, Profile::Key::SoundVisualizer::Device,				Profile::SoundVisualizer::DeviceDefault, isResetDefault);
+	applyDefault(Profile::Key::SoundVisualizer::Device,				Profile::SoundVisualizer::DeviceDefault);
 #ifdef Q_OS_WIN
-	setNewOptionLocked(profile, Profile::Key::SoundVisualizer::DeviceId,			Profile::SoundVisualizer::DeviceIdDefault, isResetDefault);
+	applyDefault(Profile::Key::SoundVisualizer::DeviceId,			Profile::SoundVisualizer::DeviceIdDefault);
 #endif
-	setNewOptionLocked(profile, Profile::Key::SoundVisualizer::Visualizer,			Profile::SoundVisualizer::VisualizerDefault, isResetDefault);
-	setNewOptionLocked(profile, Profile::Key::SoundVisualizer::MinColor,			Profile::SoundVisualizer::MinColorDefault, isResetDefault);
-	setNewOptionLocked(profile, Profile::Key::SoundVisualizer::MaxColor,			Profile::SoundVisualizer::MaxColorDefault, isResetDefault);
-	setNewOptionLocked(profile, Profile::Key::SoundVisualizer::IsLiquidMode,		Profile::SoundVisualizer::IsLiquidModeDefault, isResetDefault);
-	setNewOptionLocked(profile, Profile::Key::SoundVisualizer::LiquidSpeed,			Profile::SoundVisualizer::LiquidSpeedDefault, isResetDefault);
+	applyDefault(Profile::Key::SoundVisualizer::Visualizer,			Profile::SoundVisualizer::VisualizerDefault);
+	applyDefault(Profile::Key::SoundVisualizer::MinColor,			Profile::SoundVisualizer::MinColorDefault);
+	applyDefault(Profile::Key::SoundVisualizer::MaxColor,			Profile::SoundVisualizer::MaxColorDefault);
+	applyDefault(Profile::Key::SoundVisualizer::IsLiquidMode,		Profile::SoundVisualizer::IsLiquidModeDefault);
+	applyDefault(Profile::Key::SoundVisualizer::LiquidSpeed,		Profile::SoundVisualizer::LiquidSpeedDefault);
 #endif
 	// [Device]
-	setNewOptionLocked(profile, Profile::Key::Device::RefreshDelay,					Profile::Device::RefreshDelayDefault, isResetDefault);
-	setNewOptionLocked(profile, Profile::Key::Device::IsUsbPowerLedDisabled,		Profile::Device::IsUsbPowerLedDisabledDefault, isResetDefault);
-	setNewOptionLocked(profile, Profile::Key::Device::Brightness,					Profile::Device::BrightnessDefault, isResetDefault);
-	setNewOptionLocked(profile, Profile::Key::Device::BrightnessCap,				Profile::Device::BrightnessCapDefault, isResetDefault);
-	setNewOptionLocked(profile, Profile::Key::Device::Smooth,						Profile::Device::SmoothDefault, isResetDefault);
-	setNewOptionLocked(profile, Profile::Key::Device::Gamma,						Profile::Device::GammaDefault, isResetDefault);
-	setNewOptionLocked(profile, Profile::Key::Device::ColorDepth,					Profile::Device::ColorDepthDefault, isResetDefault);
-	setNewOptionLocked(profile, Profile::Key::Device::IsDitheringEnabled,			Profile::Device::IsDitheringEnabledDefault, isResetDefault);
+	applyDefault(Profile::Key::Device::RefreshDelay,				Profile::Device::RefreshDelayDefault);
+	applyDefault(Profile::Key::Device::IsUsbPowerLedDisabled,		Profile::Device::IsUsbPowerLedDisabledDefault);
+	applyDefault(Profile::Key::Device::Brightness,					Profile::Device::BrightnessDefault);
+	applyDefault(Profile::Key::Device::BrightnessCap,				Profile::Device::BrightnessCapDefault);
+	applyDefault(Profile::Key::Device::Smooth,						Profile::Device::SmoothDefault);
+	applyDefault(Profile::Key::Device::Gamma,						Profile::Device::GammaDefault);
+	applyDefault(Profile::Key::Device::ColorDepth,					Profile::Device::ColorDepthDefault);
+	applyDefault(Profile::Key::Device::IsDitheringEnabled,			Profile::Device::IsDitheringEnabledDefault);
 
-	QPoint ledPosition;
+	const QRect primaryGeometry = getScreenSnapshot().primaryGeometry;
 
 	for (int i = 0; i < MaximumNumberOfLeds::AbsoluteMaximum; i++)
 	{
-		ledPosition = getDefaultPosition(i);
+		const QPoint ledPosition = defaultLedPositionForRect(i, primaryGeometry);
 
-		setNewOptionLocked(profile, QStringLiteral("%1%2/%3").arg(Profile::Key::Led::Prefix, QString::number(i + 1), Profile::Key::Led::IsEnabled),
-						Profile::Led::IsEnabledDefault, isResetDefault);
-		setNewOptionLocked(profile, QStringLiteral("%1%2/%3").arg(Profile::Key::Led::Prefix, QString::number(i + 1), Profile::Key::Led::Position),
-						ledPosition, isResetDefault);
-		setNewOptionLocked(profile, QStringLiteral("%1%2/%3").arg(Profile::Key::Led::Prefix, QString::number(i + 1), Profile::Key::Led::Size),
-						Profile::Led::SizeDefault, isResetDefault);
+		applyDefault(QStringLiteral("%1%2/%3").arg(Profile::Key::Led::Prefix, QString::number(i + 1), Profile::Key::Led::IsEnabled),
+					 Profile::Led::IsEnabledDefault);
+		applyDefault(QStringLiteral("%1%2/%3").arg(Profile::Key::Led::Prefix, QString::number(i + 1), Profile::Key::Led::Position),
+					 ledPosition);
+		applyDefault(QStringLiteral("%1%2/%3").arg(Profile::Key::Led::Prefix, QString::number(i + 1), Profile::Key::Led::Size),
+					 Profile::Led::SizeDefault);
 
-		setNewOptionLocked(profile, QStringLiteral("%1%2/%3").arg(Profile::Key::Led::Prefix, QString::number(i + 1), Profile::Key::Led::CoefRed),
-						Profile::Led::CoefDefault, isResetDefault);
-		setNewOptionLocked(profile, QStringLiteral("%1%2/%3").arg(Profile::Key::Led::Prefix, QString::number(i + 1), Profile::Key::Led::CoefGreen),
-						Profile::Led::CoefDefault, isResetDefault);
-		setNewOptionLocked(profile, QStringLiteral("%1%2/%3").arg(Profile::Key::Led::Prefix, QString::number(i + 1), Profile::Key::Led::CoefBlue),
-						Profile::Led::CoefDefault, isResetDefault);
+		applyDefault(QStringLiteral("%1%2/%3").arg(Profile::Key::Led::Prefix, QString::number(i + 1), Profile::Key::Led::CoefRed),
+					 Profile::Led::CoefDefault);
+		applyDefault(QStringLiteral("%1%2/%3").arg(Profile::Key::Led::Prefix, QString::number(i + 1), Profile::Key::Led::CoefGreen),
+					 Profile::Led::CoefDefault);
+		applyDefault(QStringLiteral("%1%2/%3").arg(Profile::Key::Led::Prefix, QString::number(i + 1), Profile::Key::Led::CoefBlue),
+					 Profile::Led::CoefDefault);
 	}
 
-	DEBUG_LOW_LEVEL << Q_FUNC_INFO << "led";
 	profile->sync();
+	return updatedKeys;
 }
 
 void Settings::initCurrentProfile(bool isResetDefault)
@@ -2588,13 +2643,16 @@ void Settings::initCurrentProfile(bool isResetDefault)
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << isResetDefault;
 
 	QString initedProfileName;
+	int updatedKeys = 0;
 	{
 		QMutexLocker locker(&m_mutex);
 		if (m_currentProfile == nullptr)
 			return;
-		populateProfileDefaultsLocked(m_currentProfile, isResetDefault);
+		updatedKeys = populateProfileDefaultsLocked(m_currentProfile, isResetDefault);
 		initedProfileName = QFileInfo(m_currentProfile->fileName()).completeBaseName();
 	}
+
+	DEBUG_LOW_LEVEL << Q_FUNC_INFO << "led, updatedKeys =" << updatedKeys;
 
 	if (!initedProfileName.isEmpty() && m_this != nullptr)
 		emit m_this->currentProfileInited(initedProfileName);
