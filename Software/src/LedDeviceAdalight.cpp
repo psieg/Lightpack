@@ -63,25 +63,28 @@ void LedDeviceAdalight::updateDeviceSettings()
 
 void LedDeviceAdalight::resizeColorsBuffer(int buffSize)
 {
-	if (m_colorsBuffer.count() == buffSize)
-		return;
-
+	const int prevCount = static_cast<int>(m_colorsBuffer.size());
 	AbstractLedDeviceSerial::resizeColorsBuffer(buffSize);
-	reinitBufferHeader(m_colorsBuffer.count());
+	const int newCount = static_cast<int>(m_colorsBuffer.size());
+	if (newCount != prevCount || (newCount > 0 && m_writeBufferHeader.isEmpty()))
+		reinitBufferHeader(newCount);
 }
 
 void LedDeviceAdalight::reinitBufferHeader(int ledsCount)
 {
 	m_writeBufferHeader.clear();
+	if (ledsCount <= 0)
+		return;
 
 	// Initialize buffer header
-	const int ledsCountHi = ((ledsCount - 1) >> 8) & 0xff;
-	const int ledsCountLo = (ledsCount - 1) & 0xff;
+	const unsigned int encodedCount = static_cast<unsigned int>(ledsCount - 1);
+	const unsigned int ledsCountHi = (encodedCount >> 8) & 0xffu;
+	const unsigned int ledsCountLo = encodedCount & 0xffu;
 
 	m_writeBufferHeader.append(static_cast<char>('A'));
 	m_writeBufferHeader.append(static_cast<char>('d'));
 	m_writeBufferHeader.append(static_cast<char>('a'));
 	m_writeBufferHeader.append(static_cast<char>(ledsCountHi));
 	m_writeBufferHeader.append(static_cast<char>(ledsCountLo));
-	m_writeBufferHeader.append(static_cast<char>(ledsCountHi ^ ledsCountLo ^ 0x55));
+	m_writeBufferHeader.append(static_cast<char>(ledsCountHi ^ ledsCountLo ^ 0x55u));
 }

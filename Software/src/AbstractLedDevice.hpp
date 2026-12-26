@@ -44,6 +44,13 @@ public:
 	virtual int defaultLedsCount() = 0;
 	virtual int maxLedsCount() = 0;
 
+	/*!
+		Returns true if the device buffers writes asynchronously and reports
+		actual TX drain health via ioDeviceSuccess(true) rather than confirming
+		I/O synchronously inside commandCompleted(true).
+	*/
+	virtual bool confirmsIoAsynchronously() const { return false; }
+
 signals:
 	void openDeviceSuccess(bool isSuccess);
 	void ioDeviceSuccess(bool isSuccess);
