@@ -194,10 +194,27 @@ void LedDeviceManager::switchOffLeds()
 {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Is last command completed:" << m_isLastCommandCompleted;
 
+	if (m_isPreparingForSleep || m_isPreparingForShutdown) {
+		m_backlightStatus = Backlight::StatusOff;
+		m_cmdQueue.removeAll(LedDeviceCommands::SetColors);
+		return;
+	}
+
 	enqueueSwitchOffLeds();
 }
 
 void LedDeviceManager::switchOffLedsSync(int timeoutMs)
+{
+	if (m_isPreparingForSleep || m_isPreparingForShutdown) {
+		m_backlightStatus = Backlight::StatusOff;
+		m_cmdQueue.removeAll(LedDeviceCommands::SetColors);
+		return;
+	}
+
+	switchOffLedsSyncInternal(timeoutMs);
+}
+
+void LedDeviceManager::switchOffLedsSyncInternal(int timeoutMs)
 {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << "timeoutMs:" << timeoutMs
 					<< "linkState:" << static_cast<int>(m_linkState)
@@ -289,7 +306,7 @@ void LedDeviceManager::prepareForSuspendOrShutdownSync(bool switchOff, int timeo
 				this, &LedDeviceManager::ledDeviceOffLeds,
 				this, [&offLedsDispatched]() { offLedsDispatched = true; },
 				Qt::DirectConnection);
-			switchOffLedsSync(timeoutMs);
+			switchOffLedsSyncInternal(timeoutMs);
 			disconnect(offConn);
 		} else {
 			m_backlightStatus = Backlight::StatusOff;
@@ -804,6 +821,8 @@ void LedDeviceManager::enqueueOrSendCommand(LedDeviceCommands::Cmd cmd)
 {
 	if (m_linkState != LinkState::Ready)
 		return;
+	if ((m_isPreparingForSleep || m_isPreparingForShutdown) && cmd != LedDeviceCommands::OffLeds)
+		return;
 
 	if (m_isLastCommandCompleted)
 		sendCommand(cmd);
@@ -955,6 +974,8 @@ void LedDeviceManager::onSessionChange(SystemSession::Status status)
 		if (m_isSleeping || m_isPreparingForSleep || m_isPreparingForShutdown)
 			return;
 		if (m_isShuttingDown) {
+			if (!Settings::isKeepLightsOnAfterSuspend())
+				m_backlightStatus = Backlight::StatusOff;
 			m_isSleeping = true;
 			return;
 		}
@@ -1004,8 +1025,10 @@ void LedDeviceManager::onSessionChange(SystemSession::Status status)
 			m_isSleeping = false;
 			if (wakeFromShutdown)
 				m_isShuttingDown = false;
-			m_failedCreationAttempts = 0;
-			recreateLedDevice();
+			if (!m_isShuttingDown) {
+				m_failedCreationAttempts = 0;
+				recreateLedDevice();
+			}
 		}
 	}
 }

@@ -61,6 +61,9 @@ LightpackApplication::LightpackApplication(int &argc, char **argv)
 
 LightpackApplication::~LightpackApplication()
 {
+	m_isFinalQuit = true;
+	m_needsRestartAfterShutdownCancel = false;
+
 	for (const auto &filter : m_EventFilters) {
 		if (filter)
 			this->removeNativeEventFilter(filter.data());
@@ -326,9 +329,13 @@ void LightpackApplication::startBacklight()
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << "m_backlightStatus =" << m_backlightStatus
 					<< "m_deviceLockStatus =" << m_deviceLockStatus;
 
+	if (m_isFinalQuit)
+		return;
+
 	bool isBacklightEnabled = (m_backlightStatus == Backlight::StatusOn || m_backlightStatus == Backlight::StatusDeviceError);
 	bool isCanStart = (isBacklightEnabled && m_deviceLockStatus == DeviceLocked::Unlocked);
 	const SessionStateTracker::Policy sessionPolicy = currentSessionPolicy();
+	m_needsRestartAfterShutdownCancel = false;
 	if (isBacklightEnabled) {
 		m_isPreparingForShutdown = false;
 		if (m_sessionState.isEnding()) {
@@ -379,7 +386,7 @@ void LightpackApplication::startBacklight()
 
 	if (m_backlightStatus == Backlight::StatusOff)
 		QMetaObject::invokeMethod(m_ledDeviceManager, "switchOffLeds", Qt::QueuedConnection);
-	else if (m_sessionState.shouldHoldLightsOff(sessionPolicy))
+	else if (m_sessionState.shouldHoldLightsOff(sessionPolicy) || m_sessionState.isSuspending())
 		m_sessionState.noteBacklightEnabledWhileHeldOff();
 	else
 		QMetaObject::invokeMethod(m_ledDeviceManager, "switchOnLeds", Qt::QueuedConnection);
@@ -441,21 +448,33 @@ SessionStateTracker::Policy LightpackApplication::currentSessionPolicy() const
 void LightpackApplication::onInteractiveBacklightAction()
 {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO;
+	if (m_isFinalQuit)
+		return;
+	const bool needsDeviceWake = m_isPreparingForShutdown
+		|| m_needsRestartAfterShutdownCancel
+		|| m_sessionState.isEnding()
+		|| m_sessionState.isSuspending()
+		|| m_sessionState.isLightsTurnedOffBySessionChange();
 	m_isPreparingForShutdown = false;
+	m_needsRestartAfterShutdownCancel = false;
 	m_sessionState.clearSessionPause();
 	if (m_grabManager)
 		m_grabManager->setSessionPaused(false);
+	if (needsDeviceWake && m_backlightStatus != Backlight::StatusOff && m_ledDeviceManager)
+		QMetaObject::invokeMethod(m_ledDeviceManager, "switchOnLeds", Qt::QueuedConnection);
 }
 
 void LightpackApplication::onSessionChange(SystemSession::Status change)
 {
+	if (m_isFinalQuit)
+		return;
+
 	if (change == SystemSession::Status::Ending)
 	{
 		prepareForShutdown(false);
 		return;
 	}
 
-	const bool wasPreparingForShutdown = m_isPreparingForShutdown;
 	if (change == SystemSession::Status::EndingCancelled
 		|| change == SystemSession::Status::Unlocking
 		|| change == SystemSession::Status::Resuming
@@ -474,8 +493,19 @@ void LightpackApplication::onSessionChange(SystemSession::Status change)
 	{
 		if (m_grabManager)
 			m_grabManager->setSessionPaused(result.shouldPauseGrabbing);
-		if (wasPreparingForShutdown && m_backlightStatus != Backlight::StatusOff)
-			startBacklight();
+		if (m_needsRestartAfterShutdownCancel)
+		{
+			if (!m_sessionState.isSuspending())
+			{
+				m_needsRestartAfterShutdownCancel = false;
+				if (m_backlightStatus != Backlight::StatusOff)
+					startBacklight();
+			}
+			else if (m_backlightStatus != Backlight::StatusOff)
+			{
+				m_sessionState.noteBacklightEnabledWhileHeldOff();
+			}
+		}
 	}
 	else if (change == SystemSession::Status::Sleeping)
 	{
@@ -488,9 +518,13 @@ void LightpackApplication::onSessionChange(SystemSession::Status change)
 		if (m_grabManager)
 			m_grabManager->setSessionPaused(result.shouldPauseGrabbing);
 
-		if (wasPreparingForShutdown && !m_isPreparingForShutdown && m_backlightStatus != Backlight::StatusOff)
+		if (m_needsRestartAfterShutdownCancel
+			&& !m_isPreparingForShutdown
+			&& !m_sessionState.isSuspending())
 		{
-			startBacklight();
+			m_needsRestartAfterShutdownCancel = false;
+			if (m_backlightStatus != Backlight::StatusOff)
+				startBacklight();
 		}
 		else if (m_ledDeviceManager)
 		{
@@ -932,6 +966,11 @@ void LightpackApplication::prepareForShutdown(bool isFinalQuit)
 {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << "isFinalQuit:" << isFinalQuit;
 
+	if (isFinalQuit) {
+		m_isFinalQuit = true;
+		m_needsRestartAfterShutdownCancel = false;
+	}
+
 	const bool keepLightsOn = SettingsScope::Settings::isKeepLightsOnAfterExit();
 	if (!isFinalQuit && keepLightsOn)
 		return;
@@ -941,6 +980,7 @@ void LightpackApplication::prepareForShutdown(bool isFinalQuit)
 	m_isPreparingForShutdown = true;
 
 	if (!isFinalQuit) {
+		m_needsRestartAfterShutdownCancel = true;
 		const auto result = m_sessionState.onSessionChange(
 			SystemSession::Status::Ending,
 			m_backlightStatus != Backlight::StatusOff,
@@ -996,6 +1036,9 @@ void LightpackApplication::settingsChanged()
 {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO;
 
+	if (m_isFinalQuit)
+		return;
+
 	m_pluginInterface->changeProfile(Settings::getCurrentProfileName());
 
 	m_grabManager->onSendDataOnlyIfColorsEnabledChanged(Settings::isSendDataOnlyIfColorsChanges());
@@ -1010,8 +1053,9 @@ void LightpackApplication::settingsChanged()
 
 	bool isBacklightEnabled = Settings::isBacklightEnabled();
 	bool isCanStart = (isBacklightEnabled && m_deviceLockStatus == DeviceLocked::Unlocked);
-	const bool wasPreparingForShutdown = m_isPreparingForShutdown;
+	const bool wasPreparingForShutdown = m_isPreparingForShutdown || m_needsRestartAfterShutdownCancel;
 	const SessionStateTracker::Policy sessionPolicy = currentSessionPolicy();
+	m_needsRestartAfterShutdownCancel = false;
 	if (isBacklightEnabled) {
 		m_isPreparingForShutdown = false;
 		if (m_sessionState.isEnding()) {
@@ -1059,7 +1103,7 @@ void LightpackApplication::settingsChanged()
 	}
 
 	if (wasPreparingForShutdown && isBacklightEnabled && m_ledDeviceManager) {
-		if (m_sessionState.shouldHoldLightsOff(sessionPolicy))
+		if (m_sessionState.shouldHoldLightsOff(sessionPolicy) || m_sessionState.isSuspending())
 			m_sessionState.noteBacklightEnabledWhileHeldOff();
 		else
 			QMetaObject::invokeMethod(m_ledDeviceManager, "switchOnLeds", Qt::QueuedConnection);

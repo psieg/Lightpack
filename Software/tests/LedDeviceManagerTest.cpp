@@ -1430,8 +1430,10 @@ void LedDeviceManagerTest::testPrepareForShutdownSyncFlushesOffClosesAndRecovers
 		QTRY_VERIFY(openSpy.count() == 1 && mgr.m_linkState == LedDeviceManager::LinkState::Ready);
 
 		// Turning LEDs back on restores colors
+		dev->takeEvents();
 		mgr.switchOnLeds();
 		QTRY_VERIFY(mgr.m_isLastCommandCompleted && mgr.m_backlightStatus == Backlight::StatusOn);
+		QVERIFY(dev->eventsSnapshot().contains(QStringLiteral("setColors")));
 	}
 
 	// 2. prepareForShutdownSync(false) closes without OffLeds; switchOnLeds() recovers from m_isShuttingDown
@@ -1615,6 +1617,101 @@ void LedDeviceManagerTest::testPrepareForSleepAndShutdownEdgeCases()
 		const QStringList events = dev->eventsSnapshot();
 		QCOMPARE(events.count(QStringLiteral("open")), 0);
 		QCOMPARE(events.count(QStringLiteral("close")), 1);
+	}
+
+	// 4. Queued non-OffLeds commands and re-entrant switchOffLeds/switchOffLedsSync during nested QEventLoop
+	//    must not enqueue post-OffLeds commands or enter a second nested loop
+	{
+		MockLedDevice *dev = new MockLedDevice();
+		TestableLedDeviceManager mgr(dev);
+		const auto unblockDev = qScopeGuard([dev]() {
+			dev->holdOffLeds.store(false);
+			dev->offLedsReleaseSem.release(4);
+		});
+		mgr.m_cmdTimeoutMs = 5000;
+
+		QSignalSpy openSpy(&mgr, &LedDeviceManager::openDeviceSuccess);
+		QSignalSpy ioSpy(&mgr, &LedDeviceManager::ioDeviceSuccess);
+		mgr.init();
+		QTRY_VERIFY(openSpy.count() == 1 && ioSpy.count() >= 1
+			&& mgr.m_linkState == LedDeviceManager::LinkState::Ready
+			&& mgr.m_isLastCommandCompleted);
+
+		dev->takeEvents();
+		dev->holdOffLeds.store(true);
+
+		bool nestedSlotsRan = false;
+		QMetaObject::invokeMethod(&mgr, [&mgr, dev, &nestedSlotsRan]() {
+			nestedSlotsRan = true;
+			QVERIFY(mgr.m_isPreparingForSleep);
+			mgr.setRefreshDelay(50);
+			mgr.switchOffLeds();
+			mgr.switchOffLedsSync(500);
+			QVERIFY(!mgr.m_cmdQueue.contains(LedDeviceCommands::SetRefreshDelay));
+			QVERIFY(!mgr.m_cmdQueue.contains(LedDeviceCommands::OffLeds));
+			// Release held OffLeds so prepareForSleepSync finishes cleanly without timing out
+			dev->holdOffLeds.store(false);
+			dev->offLedsReleaseSem.release();
+		}, Qt::QueuedConnection);
+
+		mgr.prepareForSleepSync(true, 1000);
+		QVERIFY(nestedSlotsRan);
+		QVERIFY(mgr.m_isSleeping);
+		QCOMPARE(mgr.m_linkState, LedDeviceManager::LinkState::Closed);
+		QCOMPARE(mgr.m_savedRefreshDelay, 50);
+
+		const QStringList events = dev->eventsSnapshot();
+		QCOMPARE(events.count(QStringLiteral("offLeds")), 1);
+		QCOMPARE(events.count(QStringLiteral("setRefreshDelay")), 0);
+		QCOMPARE(events.count(QStringLiteral("close")), 1);
+		QVERIFY(events.indexOf(QStringLiteral("close")) > events.indexOf(QStringLiteral("offLeds")));
+	}
+
+	// 5. ResumingAutomatic with m_isSleeping && m_isShuttingDown must not clear m_isShuttingDown or reopen;
+	//    onSessionChange(Sleeping) while m_isShuttingDown must still honor !KeepLightsOnAfterSuspend
+	{
+		const bool prevKeepSuspend = Settings::isKeepLightsOnAfterSuspend();
+		const auto restoreSetting = qScopeGuard([prevKeepSuspend]() {
+			Settings::setKeepLightsOnAfterSuspend(prevKeepSuspend);
+		});
+		Settings::setKeepLightsOnAfterSuspend(false);
+
+		MockLedDevice *dev = new MockLedDevice();
+		TestableLedDeviceManager mgr(dev);
+		mgr.m_cmdTimeoutMs = 5000;
+
+		QSignalSpy openSpy(&mgr, &LedDeviceManager::openDeviceSuccess);
+		QSignalSpy ioSpy(&mgr, &LedDeviceManager::ioDeviceSuccess);
+		mgr.init();
+		QTRY_VERIFY(openSpy.count() == 1 && ioSpy.count() >= 1
+			&& mgr.m_linkState == LedDeviceManager::LinkState::Ready
+			&& mgr.m_isLastCommandCompleted);
+
+		// Enter shutdown first (keeping StatusOn), then Sleeping via onSessionChange -> StatusOff + both flags set
+		mgr.prepareForShutdownSync(false, 1000);
+		QVERIFY(mgr.m_isShuttingDown);
+		QCOMPARE(mgr.m_backlightStatus, Backlight::StatusOn);
+
+		mgr.onSessionChange(SystemSession::Status::Sleeping);
+		QVERIFY(mgr.m_isSleeping);
+		QVERIFY(mgr.m_isShuttingDown);
+		QCOMPARE(mgr.m_backlightStatus, Backlight::StatusOff);
+
+		// Unattended wake clears m_isSleeping only and must NOT reopen while m_isShuttingDown
+		dev->takeEvents();
+		openSpy.clear();
+		mgr.onSessionChange(SystemSession::Status::ResumingAutomatic);
+		QVERIFY(!mgr.m_isSleeping);
+		QVERIFY(mgr.m_isShuttingDown);
+		QCOMPARE(mgr.m_linkState, LedDeviceManager::LinkState::Closed);
+		QCoreApplication::processEvents();
+		QCOMPARE(openSpy.count(), 0);
+		QCOMPARE(dev->eventsSnapshot().count(QStringLiteral("open")), 0);
+
+		// Cancelled shutdown now reopens cleanly
+		mgr.onSessionChange(SystemSession::Status::EndingCancelled);
+		QVERIFY(!mgr.m_isShuttingDown);
+		QTRY_VERIFY(openSpy.count() == 1 && mgr.m_linkState == LedDeviceManager::LinkState::Ready);
 	}
 }
 

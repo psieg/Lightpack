@@ -161,12 +161,10 @@ GrabManager::~GrabManager()
 
 void GrabManager::advanceGrabEpoch(bool willGrab)
 {
-	const quint64 epoch = ++m_grabEpoch;
-	m_acceptingFrames = false;
-	if (willGrab) {
+	const std::uint64_t epoch = m_frameEpochGate.advance(willGrab);
+	if (epoch != 0) {
 		QMetaObject::invokeMethod(this, [this, epoch]() {
-			if (m_grabEpoch == epoch)
-				m_acceptingFrames = true;
+			m_frameEpochGate.tryAccept(epoch);
 		}, Qt::QueuedConnection);
 	}
 }
@@ -844,7 +842,7 @@ GrabberBase *GrabManager::queryGrabber(Grab::GrabberType grabberType)
 }
 
 void GrabManager::onFrameGrabAttempted(GrabResult grabResult) {
-	if (grabResult == GrabResultOk && m_acceptingFrames && shouldGrab()) {
+	if (grabResult == GrabResultOk && m_frameEpochGate.isAcceptingFrames() && shouldGrab()) {
 		handleGrabbedColors();
 	}
 }

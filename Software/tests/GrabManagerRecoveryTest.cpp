@@ -1023,3 +1023,55 @@ void GrabManagerRecoveryTest::testPreArmedThreadCleanupNormalAndDetached()
 		QCoreApplication::processEvents();
 	}
 }
+
+void GrabManagerRecoveryTest::testFrameEpochGateDiscardsStaleQueuedFrames()
+{
+	GrabManagerPolicy::FrameEpochGate gate;
+	QObject receiver;
+	QList<int> acceptedFrames;
+
+	auto postFrame = [&](int frameId) {
+		QMetaObject::invokeMethod(&receiver, [&gate, &acceptedFrames, frameId]() {
+			if (gate.isAcceptingFrames())
+				acceptedFrames.append(frameId);
+		}, Qt::QueuedConnection);
+	};
+	auto advanceEpoch = [&](bool willGrab) {
+		const std::uint64_t epoch = gate.advance(willGrab);
+		if (epoch != 0) {
+			QMetaObject::invokeMethod(&receiver, [&gate, epoch]() {
+				gate.tryAccept(epoch);
+			}, Qt::QueuedConnection);
+		}
+	};
+
+	// Initially closed until started
+	QVERIFY(!gate.isAcceptingFrames());
+	postFrame(1);
+	QCoreApplication::processEvents();
+	QVERIFY(acceptedFrames.isEmpty());
+
+	// Start grabbing -> fence opens gate for subsequent frames
+	advanceEpoch(true);
+	postFrame(2);
+	QCoreApplication::processEvents();
+	QCOMPARE(acceptedFrames, QList<int>({ 2 }));
+
+	// Rapid pause + resume burst with a stale pre-pause frame already queued:
+	// stale frame 3 sits ahead of the resume fence and must be discarded; post-resume frame 4 accepted.
+	postFrame(3);
+	advanceEpoch(false);
+	advanceEpoch(true);
+	postFrame(4);
+	QCoreApplication::processEvents();
+	QCOMPARE(acceptedFrames, QList<int>({ 2, 4 }));
+
+	// Resume followed immediately by pause before the queued fence runs:
+	// earlier fence must be ignored and frame 5 must not be accepted.
+	advanceEpoch(true);
+	advanceEpoch(false);
+	postFrame(5);
+	QCoreApplication::processEvents();
+	QVERIFY(!gate.isAcceptingFrames());
+	QCOMPARE(acceptedFrames, QList<int>({ 2, 4 }));
+}

@@ -146,8 +146,7 @@ private:
 	bool m_isGrabbingStarted{ false };
 	bool m_isGrabbingSuspendedDueToDeviceError{ false };
 	bool m_isGrabbingPausedBySession{ false };
-	quint64 m_grabEpoch{ 0 };
-	bool m_acceptingFrames{ false };
+	GrabManagerPolicy::FrameEpochGate m_frameEpochGate;
 	int m_overBrighten;
 	bool m_isApplyBlueLightReduction;
 	bool m_isApplyColorTemperature;

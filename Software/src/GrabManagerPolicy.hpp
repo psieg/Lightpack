@@ -23,6 +23,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <set>
 
 namespace GrabManagerPolicy
@@ -63,6 +64,41 @@ public:
 
 private:
 	std::set<int> m_activeWidgetIds;
+};
+
+class FrameEpochGate
+{
+public:
+	std::uint64_t advance(bool willGrab)
+	{
+		m_acceptingFrames = false;
+		++m_epoch;
+		return willGrab ? m_epoch : 0;
+	}
+
+	bool tryAccept(std::uint64_t epoch)
+	{
+		if (epoch != 0 && epoch == m_epoch)
+		{
+			m_acceptingFrames = true;
+			return true;
+		}
+		return false;
+	}
+
+	bool isAcceptingFrames() const
+	{
+		return m_acceptingFrames;
+	}
+
+	std::uint64_t epoch() const
+	{
+		return m_epoch;
+	}
+
+private:
+	std::uint64_t m_epoch{ 0 };
+	bool m_acceptingFrames{ false };
 };
 
 struct RunningStatePlan

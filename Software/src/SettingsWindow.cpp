@@ -25,6 +25,7 @@
  */
 
 #include <QtAlgorithms>
+#include <QScopedValueRollback>
 #include <QStatusBar>
 #include <QMenu>
 #include "LightpackApplication.hpp"
@@ -1493,7 +1494,8 @@ void SettingsWindow::onLightpackModes_currentIndexChanged(int index)
 
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << index << sender();
 
-	emit interactiveBacklightAction();
+	if (m_backlightStatus == Backlight::StatusOn)
+		emit interactiveBacklightAction();
 
 	using namespace Lightpack;
 
@@ -1515,6 +1517,7 @@ void SettingsWindow::onLightpackModes_currentIndexChanged(int index)
 void SettingsWindow::onLightpackModeChanged(Lightpack::Mode mode)
 {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << mode << ui->comboBox_LightpackModes->currentIndex();
+	QScopedValueRollback<bool> updatingGuard(updatingFromSettings, true);
 
 	switch (mode)
 	{

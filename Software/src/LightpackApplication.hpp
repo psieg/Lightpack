@@ -151,4 +151,6 @@ private:
 
 	SessionStateTracker m_sessionState;
 	bool m_isPreparingForShutdown = false;
+	bool m_needsRestartAfterShutdownCancel = false;
+	bool m_isFinalQuit = false;
 };

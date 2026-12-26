@@ -144,6 +144,7 @@ private:
 	static constexpr int kMaxConsecutiveOpenTimeouts = 3;
 
 	void initLedDevice();
+	void switchOffLedsSyncInternal(int timeoutMs);
 	void prepareForSuspendOrShutdownSync(bool switchOff, int timeoutMs, bool isShutdown);
 	void connectSignalSlotsLedDevice();
 	void disconnectSignalSlotsLedDevice();

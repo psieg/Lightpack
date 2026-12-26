@@ -44,4 +44,5 @@ private slots:
 	void testGrabberBaseGrabDispatchAndD3d10ScreensWithWidgets();
 	void testGrabberBasePreservesIdleSiblingAndClampsTruncatedBuffer();
 	void testPreArmedThreadCleanupNormalAndDetached();
+	void testFrameEpochGateDiscardsStaleQueuedFrames();
 };
