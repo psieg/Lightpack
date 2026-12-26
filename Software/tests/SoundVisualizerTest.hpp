@@ -39,4 +39,10 @@ private Q_SLOTS:
 	void testPrismatikSingleLedAndLowSampleRate();
 	void testPrismatikZeroSampleRateFallsBackToDefault();
 	void testTwinPeaksScalesSensitiveRangeBySampleRate();
+	void testPrismatikBoundaryBinsAreDisjoint();
+	void testTwinPeaksClearResetsPeakStateAndSanitizesNonFinite();
+	void testWindowsSoundManagerPolicy();
+#if defined(PULSEAUDIO_SUPPORT) || defined(WASAPI_SOUND_SUPPORT)
+	void testSoundManagerBaseRecoveryAndForceColorUpdate();
+#endif
 };

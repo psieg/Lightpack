@@ -26,8 +26,9 @@
 #pragma once
 
 #include <QTimer>
+#include <cstdint>
 #include <future>
-#include <mutex>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -40,18 +41,20 @@ class WindowsSoundManager : public SoundManagerBase
 	Q_OBJECT
 public:
 	WindowsSoundManager(int hWnd, QObject *parent = 0);
-	virtual ~WindowsSoundManager();
+	~WindowsSoundManager() override;
 
 public:
-	virtual void start(bool isEnabled);
+	void start(bool isEnabled) override;
 
 protected:
-	virtual bool init();
-	virtual bool usesStableDeviceId() const override { return true; }
-	virtual void populateDeviceList(QList<SoundManagerDeviceInfo>& devices, int& recommended);
-	virtual void updateFft();
+	bool init() override;
+	bool usesStableDeviceId() const override { return true; }
+	void populateDeviceList(QList<SoundManagerDeviceInfo>& devices, int& recommended) override;
+	void updateFft() override;
 
 private:
+	struct CaptureSession;
+
 	struct CaptureStartResult
 	{
 		bool ok{false};
@@ -66,14 +69,20 @@ private:
 	};
 
 	std::vector<WasapiDevice> enumerateDevices() const;
-	void stopCapture();
-	void captureThreadMain(std::wstring endpointId, bool isLoopback, bool useDefault, std::promise<CaptureStartResult> readyPromise);
+	void stopCapture(unsigned long joinTimeoutMs = 1000);
+	void onCaptureStateChanged(uint64_t generation, bool active, unsigned int sampleRate);
+	void onCaptureThreadExited(uint64_t generation);
+	static void captureThreadMain(
+		std::shared_ptr<CaptureSession> session,
+		std::wstring endpointId,
+		bool isLoopback,
+		bool useDefault,
+		std::promise<CaptureStartResult> readyPromise);
 
 	QTimer m_timer;
-	std::mutex m_bufferMutex;
 	PrismatikMath::RealFftAnalyzer m_fftAnalyzer;
-	PrismatikMath::AudioRingBuffer m_ringBuffer;
 	std::vector<float> m_timeDomain;
+	std::shared_ptr<CaptureSession> m_session;
 	std::thread m_captureThread;
-	void* m_stopEvent{nullptr};
+	uint64_t m_captureGeneration{0};
 };

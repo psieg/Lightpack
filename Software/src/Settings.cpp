@@ -102,7 +102,7 @@ SynchronizedSettings *createSynchronizedSettings(const QString &fileName, QMutex
 
 	if (migrateCoordinates) {
 		SettingsScope::Settings::migrateProfileCoordinates(settings);
-#ifdef Q_OS_WIN
+#if defined(Q_OS_WIN) && defined(SOUNDVIZ_SUPPORT)
 		SettingsScope::Settings::migrateProfileSoundVisualizerDevice(settings);
 #endif
 	}
@@ -2773,7 +2773,7 @@ void Settings::migrateProfileCoordinates(QSettings *profile)
 
 void Settings::migrateProfileSoundVisualizerDevice(QSettings *profile)
 {
-	if (!profile)
+	if (!profile || !profile->isWritable())
 		return;
 
 	const QString existingId = profile->value(Profile::Key::SoundVisualizer::DeviceId).toString().trimmed();

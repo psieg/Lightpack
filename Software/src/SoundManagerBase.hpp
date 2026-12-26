@@ -111,10 +111,12 @@ protected:
 	QList<QRgb> m_colors;
 
 	bool	m_isEnabled{false};
+	bool	m_isRequested{false};
 	bool	m_isInited{false};
 	int		m_device{-1};
 	QString	m_deviceId{ SoundManagerDeviceInfo::defaultOutputKey() };
 	bool	m_isSendDataOnlyIfColorsChanged{false};
+	bool	m_forceColorsUpdate{false};
 
 	float*	m_fft{nullptr};
 	unsigned int m_sampleRate{ SoundVisualizerBase::kDefaultSampleRateHz };

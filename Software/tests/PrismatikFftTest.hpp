@@ -38,4 +38,5 @@ private Q_SLOTS:
 	void testRingBufferSilenceAndReset();
 	void testRingBufferPcmDecodersAndDownmix();
 	void testRingBufferOversizedPush();
+	void testNonFiniteSamplesSanitized();
 };

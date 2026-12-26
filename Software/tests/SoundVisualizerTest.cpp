@@ -28,11 +28,16 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <memory>
 #include <vector>
 
 #include "../src/Settings.hpp"
 #include "../src/SoundVisualizer.hpp"
+#include "../src/WindowsSoundManagerPolicy.hpp"
+#if defined(PULSEAUDIO_SUPPORT) || defined(WASAPI_SOUND_SUPPORT)
+#include "../src/SoundManagerBase.hpp"
+#endif
 
 using namespace SettingsScope;
 
@@ -522,3 +527,383 @@ void SoundVisualizerTest::testTwinPeaksScalesSensitiveRangeBySampleRate()
 	QCOMPARE(litOutOfBand, 1);
 	QVERIFY(litInBand > litOutOfBand);
 }
+
+void SoundVisualizerTest::testPrismatikBoundaryBinsAreDisjoint()
+{
+	constexpr int kNumLeds = 60;
+	const QList<bool> prevEnabled = enableLedsForTest(kNumLeds);
+	const auto restore = qScopeGuard([&prevEnabled]() { restoreLedStates(prevEnabled); });
+
+	// Test bins well above the sub-bass floor where LEDs span multiple bins each:
+	// a single-bin impulse must light at most ONE LED (no boundary double-counting).
+	for (const unsigned int sr : { 44100u, 192000u }) {
+		const double binHz = static_cast<double>(sr) / (2.0 * static_cast<double>(kFftSize));
+		const size_t maxTargetBin = std::min(kFftSize - 1, static_cast<size_t>(std::round(11025.0 / binHz)));
+		const size_t binSpanStart = std::max(size_t{20}, maxTargetBin / 6);
+
+		for (size_t probeBin = binSpanStart; probeBin <= maxTargetBin; ++probeBin) {
+			auto visualizer = createPrismatikVisualizer();
+			QVERIFY(visualizer != nullptr);
+			visualizer->clear(kNumLeds);
+
+			std::vector<float> impulse(kFftSize, 0.0f);
+			impulse[probeBin] = 1.0f;
+			QList<QRgb> colors(kNumLeds, 0);
+			visualizer->visualize(impulse.data(), impulse.size(), colors, sr);
+
+			int litCount = 0;
+			for (int i = 0; i < kNumLeds; ++i) {
+				if (colors[i] != qRgb(0, 0, 0))
+					++litCount;
+			}
+			QCOMPARE(litCount, 1);
+		}
+	}
+}
+
+void SoundVisualizerTest::testTwinPeaksClearResetsPeakStateAndSanitizesNonFinite()
+{
+	constexpr int kNumLeds = 12;
+	constexpr int kHalfLeds = kNumLeds / 2;
+	const QList<bool> prevEnabled = enableLedsForTest(kNumLeds);
+	const auto restore = qScopeGuard([&prevEnabled]() { restoreLedStates(prevEnabled); });
+
+	auto visualizer = createTwinPeaksVisualizer(false, Qt::red, Qt::blue);
+	QVERIFY(visualizer != nullptr);
+
+	QList<QRgb> colors(kNumLeds, 0);
+	std::vector<float> loudFft(kFftSize, 0.0f);
+	loudFft[10] = 100.0f;
+	QVERIFY(visualizer->visualize(loudFft.data(), loudFft.size(), colors, 44100u));
+
+	// Without clear(), a 1.0f impulse against m_previousPeak=100.0f lights 0 LEDs.
+	// Calling clear() must reset m_previousPeak so the 1.0f impulse lights all halfLeds.
+	visualizer->clear(kNumLeds);
+	std::fill(colors.begin(), colors.end(), 0);
+	std::vector<float> quietFft(kFftSize, 0.0f);
+	quietFft[10] = 1.0f;
+	QVERIFY(visualizer->visualize(quietFft.data(), quietFft.size(), colors, 192000u));
+	for (int i = 0; i < kNumLeds; ++i) {
+		QVERIFY(colors[i] != QRgb(0));
+	}
+
+	// Non-finite and negative FFT entries must be ignored without poisoning m_previousPeak
+	visualizer->clear(kNumLeds);
+	std::fill(colors.begin(), colors.end(), 0);
+	std::vector<float> hostileFft(kFftSize, 0.0f);
+	hostileFft[5] = std::numeric_limits<float>::quiet_NaN();
+	hostileFft[10] = std::numeric_limits<float>::infinity();
+	hostileFft[15] = -std::numeric_limits<float>::infinity();
+	hostileFft[20] = -5.0f;
+	visualizer->visualize(hostileFft.data(), hostileFft.size(), colors, 44100u);
+	for (int i = 0; i < kNumLeds; ++i) {
+		QCOMPARE(colors[i], QRgb(0));
+	}
+
+	// Normal signal immediately after hostile frame still lights the full strip cleanly
+	QVERIFY(visualizer->visualize(quietFft.data(), quietFft.size(), colors, 44100u));
+	for (int i = 0; i < kHalfLeds; ++i) {
+		QVERIFY(colors[i] != QRgb(0));
+	}
+
+	// PrismatikSoundVisualizer must clamp huge finite magnitudes without float->int overflow UB
+	// and ignore NaN / Inf bins cleanly.
+	{
+		auto prismatik = createPrismatikVisualizer();
+		QVERIFY(prismatik != nullptr);
+		prismatik->clear(kNumLeds);
+		std::vector<float> hugeFft(kFftSize, 0.0f);
+		hugeFft[10] = 1e30f;
+		hugeFft[50] = std::numeric_limits<float>::quiet_NaN();
+		hugeFft[100] = std::numeric_limits<float>::infinity();
+		QList<QRgb> pColors(kNumLeds, 0);
+		QVERIFY(prismatik->visualize(hugeFft.data(), hugeFft.size(), pColors, 44100u));
+		int brightCount = 0;
+		for (QRgb px : pColors) {
+			if (px == qRgb(255, 255, 255))
+				++brightCount;
+			else
+				QCOMPARE(px, qRgb(0, 0, 0));
+		}
+		QCOMPARE(brightCount, 1);
+	}
+
+	// Decay step must never push m_previousPeak below currentPeak
+	visualizer->clear(kNumLeds);
+	std::fill(colors.begin(), colors.end(), 0);
+	std::vector<float> tinyPeakA(kFftSize, 0.0f);
+	tinyPeakA[10] = 0.002f;
+	std::vector<float> tinyPeakB(kFftSize, 0.0f);
+	tinyPeakB[10] = 0.0019f;
+	QVERIFY(visualizer->visualize(tinyPeakA.data(), tinyPeakA.size(), colors, 44100u));
+	std::fill(colors.begin(), colors.end(), 0);
+	QVERIFY(visualizer->visualize(tinyPeakB.data(), tinyPeakB.size(), colors, 44100u));
+	for (int i = 0; i < kNumLeds; ++i) {
+		QVERIFY(colors[i] != QRgb(0));
+	}
+}
+
+void SoundVisualizerTest::testWindowsSoundManagerPolicy()
+{
+	using namespace WindowsSoundManagerPolicy;
+
+	// 1. Valid formats (IEEE float, PCM 16/24/32, EXTENSIBLE PCM & Float)
+	{
+		WaveFormatDescriptor f32{ kWaveFormatIeeeFloat, 2, 32, 8, 0, false, false };
+		QCOMPARE(detectSampleFormat(f32), SampleFormat::Float32);
+
+		WaveFormatDescriptor i16{ kWaveFormatPcm, 2, 16, 4, 0, false, false };
+		QCOMPARE(detectSampleFormat(i16), SampleFormat::Int16);
+
+		WaveFormatDescriptor i24{ kWaveFormatPcm, 2, 24, 6, 0, false, false };
+		QCOMPARE(detectSampleFormat(i24), SampleFormat::Int24);
+
+		WaveFormatDescriptor i32{ kWaveFormatPcm, 6, 32, 24, 0, false, false };
+		QCOMPARE(detectSampleFormat(i32), SampleFormat::Int32);
+
+		WaveFormatDescriptor extFloat{ kWaveFormatExtensible, 2, 32, 8, kMinExtensibleCbSize, false, true };
+		QCOMPARE(detectSampleFormat(extFloat), SampleFormat::Float32);
+
+		WaveFormatDescriptor extPcm24{ kWaveFormatExtensible, 2, 24, 6, kMinExtensibleCbSize, true, false };
+		QCOMPARE(detectSampleFormat(extPcm24), SampleFormat::Int24);
+
+		// Truncated cbSize on EXTENSIBLE must be rejected
+		WaveFormatDescriptor extShortCb{ kWaveFormatExtensible, 2, 32, 8, 10, false, true };
+		QCOMPARE(detectSampleFormat(extShortCb), SampleFormat::Unknown);
+	}
+
+	// 2. Malformed WORD-truncation header: 16385 * 4 = 65540 == 4 (mod 65536) must be REJECTED
+	{
+		WaveFormatDescriptor truncated{ kWaveFormatIeeeFloat, 16385, 32, 4, 0, false, false };
+		QCOMPARE(detectSampleFormat(truncated), SampleFormat::Unknown);
+
+		WaveFormatDescriptor zeroCh{ kWaveFormatIeeeFloat, 0, 32, 0, 0, false, false };
+		QCOMPARE(detectSampleFormat(zeroCh), SampleFormat::Unknown);
+
+		WaveFormatDescriptor badBits{ kWaveFormatPcm, 2, 12, 3, 0, false, false };
+		QCOMPARE(detectSampleFormat(badBits), SampleFormat::Unknown);
+	}
+
+	// 3. DeviceId parsing
+	{
+		const auto empty = parseWasapiDeviceId(QString());
+		QVERIFY(empty.useDefault && empty.isLoopback && empty.recognized);
+
+		const auto defOut = parseWasapiDeviceId(QStringLiteral("  default_output  "));
+		QVERIFY(defOut.useDefault && defOut.isLoopback && defOut.recognized);
+
+		const auto defIn = parseWasapiDeviceId(QStringLiteral("default_input"));
+		QVERIFY(defIn.useDefault && !defIn.isLoopback && defIn.recognized);
+
+		const auto lb = parseWasapiDeviceId(QStringLiteral("loopback:{0.0.0.0}.{abc}"));
+		QVERIFY(!lb.useDefault && lb.isLoopback && lb.recognized);
+		QCOMPARE(lb.endpointId, QStringLiteral("{0.0.0.0}.{abc}"));
+
+		const auto inp = parseWasapiDeviceId(QStringLiteral("input:{0.0.1.0}.{def}"));
+		QVERIFY(!inp.useDefault && !inp.isLoopback && inp.recognized);
+		QCOMPARE(inp.endpointId, QStringLiteral("{0.0.1.0}.{def}"));
+
+		const auto barePrefix = parseWasapiDeviceId(QStringLiteral("loopback:"));
+		QVERIFY(barePrefix.useDefault && barePrefix.isLoopback && !barePrefix.recognized);
+
+		const auto unknown = parseWasapiDeviceId(QStringLiteral("garbage_id"));
+		QVERIFY(unknown.useDefault && unknown.isLoopback && !unknown.recognized);
+	}
+
+	// 4. Error classification and bounded backoff schedule
+	{
+		QCOMPARE(classifyWasapiError(kAudclntEDeviceInvalidated), ErrorAction::ReopenImmediately);
+		QCOMPARE(classifyWasapiError(kAudclntEResourcesInvalidated), ErrorAction::ReopenImmediately);
+		QCOMPARE(classifyWasapiError(kAudclntEServiceNotRunning), ErrorAction::ReopenWithBackoff);
+		QCOMPARE(classifyWasapiError(kAudclntEDeviceInUse), ErrorAction::ReopenWithBackoff);
+		QCOMPARE(classifyWasapiError(kWinErrorNotFoundHr), ErrorAction::ReopenWithBackoff);
+
+		QCOMPARE(reopenBackoffMs(0), 0u);
+		QCOMPARE(reopenBackoffMs(1), 100u);
+		QCOMPARE(reopenBackoffMs(2), 250u);
+		QCOMPARE(reopenBackoffMs(3), 500u);
+		QCOMPARE(reopenBackoffMs(4), 1000u);
+		QCOMPARE(reopenBackoffMs(5), 2000u);
+		QCOMPARE(reopenBackoffMs(50), 2000u);
+
+		QVERIFY(!shouldResetFailureCount(0u));
+		QVERIFY(!shouldResetFailureCount(kHealthyStreamResetMs - 1u));
+		QVERIFY(shouldResetFailureCount(kHealthyStreamResetMs));
+		QVERIFY(shouldResetFailureCount(kHealthyStreamResetMs + 5000u));
+	}
+}
+
+#if defined(PULSEAUDIO_SUPPORT) || defined(WASAPI_SOUND_SUPPORT)
+namespace {
+
+class TestSoundManager : public SoundManagerBase
+{
+public:
+	explicit TestSoundManager(bool stableId, QObject* parent = nullptr)
+		: SoundManagerBase(parent)
+		, m_stableId(stableId)
+	{
+	}
+
+	~TestSoundManager() override = default;
+
+	bool m_stableId{ false };
+	QString m_failDeviceId;
+	int m_failDeviceIndex{ -999 };
+	int m_startTrueCalls{ 0 };
+	int m_startFalseCalls{ 0 };
+	QList<SoundManagerDeviceInfo> m_stubDevices;
+
+	void start(bool isEnabled) override
+	{
+		m_isRequested = isEnabled;
+		if (m_isEnabled == isEnabled)
+			return;
+		m_isEnabled = isEnabled;
+		if (isEnabled) {
+			++m_startTrueCalls;
+			const bool shouldFail = m_stableId
+				? (!m_failDeviceId.isEmpty() && m_deviceId == m_failDeviceId)
+				: (m_device == m_failDeviceIndex);
+			if (shouldFail) {
+				m_isEnabled = false;
+				return;
+			}
+			if (m_visualizer)
+				m_visualizer->start();
+		} else {
+			++m_startFalseCalls;
+			if (m_visualizer)
+				m_visualizer->stop();
+		}
+	}
+
+	bool isEnabledForTest() const { return m_isEnabled; }
+	bool isRequestedForTest() const { return m_isRequested; }
+	QList<QRgb>& colorsForTest() { return m_colors; }
+
+protected:
+	bool init() override { m_isInited = true; return true; }
+	bool usesStableDeviceId() const override { return m_stableId; }
+	void populateDeviceList(QList<SoundManagerDeviceInfo>& devices, int& recommended) override
+	{
+		devices = m_stubDevices;
+		recommended = SoundManagerDeviceInfo::DefaultOutputId;
+	}
+};
+
+} // namespace
+
+void SoundVisualizerTest::testSoundManagerBaseRecoveryAndForceColorUpdate()
+{
+	constexpr int kNumLeds = 12;
+	const QList<bool> prevEnabled = enableLedsForTest(kNumLeds);
+	const auto restore = qScopeGuard([&prevEnabled]() { restoreLedStates(prevEnabled); });
+
+	// 1. Stable-ID mode (Windows WASAPI): failed start(true) on default_input still recovers on switch back
+	{
+		TestSoundManager mgr(true);
+		mgr.m_failDeviceId = SoundManagerDeviceInfo::defaultInputKey();
+		mgr.setDeviceId(SoundManagerDeviceInfo::defaultOutputKey());
+		mgr.start(true);
+		QVERIFY(mgr.isEnabledForTest());
+		QVERIFY(mgr.isRequestedForTest());
+
+		mgr.setDeviceId(SoundManagerDeviceInfo::defaultInputKey());
+		QVERIFY(!mgr.isEnabledForTest());
+		QVERIFY(mgr.isRequestedForTest());
+
+		mgr.setDeviceId(SoundManagerDeviceInfo::defaultOutputKey());
+		QVERIFY(mgr.isEnabledForTest());
+		QVERIFY(mgr.isRequestedForTest());
+
+		// Explicit start(false) while failed clears m_isRequested so later device change does NOT restart
+		mgr.setDeviceId(SoundManagerDeviceInfo::defaultInputKey());
+		QVERIFY(!mgr.isEnabledForTest());
+		mgr.start(false);
+		QVERIFY(!mgr.isRequestedForTest());
+		mgr.setDeviceId(SoundManagerDeviceInfo::defaultOutputKey());
+		QVERIFY(!mgr.isEnabledForTest());
+	}
+
+	// 2. Index mode (PulseAudio/macOS): same recovery across failed device index
+	{
+		TestSoundManager mgr(false);
+		mgr.m_failDeviceIndex = SoundManagerDeviceInfo::DefaultInputId;
+		mgr.setDevice(SoundManagerDeviceInfo::DefaultOutputId);
+		mgr.start(true);
+		QVERIFY(mgr.isEnabledForTest());
+
+		mgr.setDevice(SoundManagerDeviceInfo::DefaultInputId);
+		QVERIFY(!mgr.isEnabledForTest());
+		QVERIFY(mgr.isRequestedForTest());
+
+		mgr.setDevice(SoundManagerDeviceInfo::DefaultOutputId);
+		QVERIFY(mgr.isEnabledForTest());
+		// Deliberately leave mgr.isEnabledForTest() == true to verify ~SoundManagerBase() does not assert!
+	}
+
+	// 3. setVisualizer() forces one updateLedsColors emission during silence even when SendDataOnlyIfColorsChanged is true
+	{
+		TestSoundManager mgr(true);
+		mgr.setNumberOfLeds(kNumLeds);
+		mgr.setSendDataOnlyIfColorsChanged(true);
+		mgr.setVisualizer(0);
+		std::fill(mgr.colorsForTest().begin(), mgr.colorsForTest().end(), qRgb(255, 0, 0));
+
+		QList<QList<QRgb>> emittedFrames;
+		QObject::connect(&mgr, &SoundManagerBase::updateLedsColors, &mgr, [&emittedFrames](const QList<QRgb>& c) {
+			emittedFrames.append(c);
+		});
+
+		// Switch to Twin Peaks during silence (m_fft is all zeros)
+		mgr.setVisualizer(1);
+		mgr.updateColors();
+		QCOMPARE(emittedFrames.size(), 1);
+		for (QRgb px : emittedFrames.first())
+			QCOMPARE(px, QRgb(0));
+
+		// Subsequent silent update must be suppressed while SendDataOnlyIfColorsChanged is enabled
+		mgr.updateColors();
+		QCOMPARE(emittedFrames.size(), 1);
+
+		// setSampleRate() resets Twin Peaks peak state via clear()
+		mgr.setMinColor(Qt::red);
+		mgr.setMaxColor(Qt::blue);
+		mgr.setLiquidMode(false);
+		mgr.fft()[10] = 100.0f;
+		mgr.updateColors();
+		mgr.setSampleRate(192000u);
+		std::fill(mgr.colorsForTest().begin(), mgr.colorsForTest().end(), QRgb(0));
+		mgr.fft()[10] = 1.0f;
+		mgr.updateColors();
+		for (QRgb px : mgr.colorsForTest())
+			QVERIFY(px != QRgb(0));
+	}
+
+	// 4. requestDeviceList() groups Default -> Loopback -> Input and naturally sorts numeric suffixes
+	{
+		TestSoundManager mgr(true);
+		mgr.m_stubDevices = {
+			SoundManagerDeviceInfo(QStringLiteral("Mic 10"), 10, SoundManagerDeviceInfo::Input),
+			SoundManagerDeviceInfo(QStringLiteral("Speakers 10 (loopback)"), 20, SoundManagerDeviceInfo::Loopback),
+			SoundManagerDeviceInfo(QStringLiteral("Default output (loopback)"), SoundManagerDeviceInfo::DefaultOutputId, SoundManagerDeviceInfo::Default),
+			SoundManagerDeviceInfo(QStringLiteral("Default input"), SoundManagerDeviceInfo::DefaultInputId, SoundManagerDeviceInfo::Default),
+			SoundManagerDeviceInfo(QStringLiteral("Mic 2"), 2, SoundManagerDeviceInfo::Input),
+			SoundManagerDeviceInfo(QStringLiteral("Speakers 2 (loopback)"), 19, SoundManagerDeviceInfo::Loopback),
+		};
+		QList<SoundManagerDeviceInfo> sorted;
+		QObject::connect(&mgr, &SoundManagerBase::deviceList, &mgr, [&sorted](const QList<SoundManagerDeviceInfo>& list, int) {
+			sorted = list;
+		});
+		mgr.requestDeviceList();
+		QCOMPARE(sorted.size(), 6);
+		QCOMPARE(sorted[0].id, SoundManagerDeviceInfo::DefaultOutputId);
+		QCOMPARE(sorted[1].id, SoundManagerDeviceInfo::DefaultInputId);
+		QCOMPARE(sorted[2].name, QStringLiteral("Speakers 2 (loopback)"));
+		QCOMPARE(sorted[3].name, QStringLiteral("Speakers 10 (loopback)"));
+		QCOMPARE(sorted[4].name, QStringLiteral("Mic 2"));
+		QCOMPARE(sorted[5].name, QStringLiteral("Mic 10"));
+	}
+}
+#endif

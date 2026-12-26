@@ -8,9 +8,9 @@
 
 TARGET      = Prismatik
 CONFIG(msvc) {
-    PRE_TARGETDEPS += ../lib/grab.lib
+    PRE_TARGETDEPS += ../lib/grab.lib ../lib/prismatik-math.lib
 } else {
-    PRE_TARGETDEPS += ../lib/libgrab.a
+    PRE_TARGETDEPS += ../lib/libgrab.a ../lib/libprismatik-math.a
 }
 DESTDIR     = ../bin
 TEMPLATE    = app
@@ -362,7 +362,7 @@ win32 {
 
     contains(DEFINES,SOUNDVIZ_SUPPORT) {
         SOURCES += WindowsSoundManager.cpp
-        HEADERS += WindowsSoundManager.hpp
+        HEADERS += WindowsSoundManager.hpp WindowsSoundManagerPolicy.hpp
     }
 }
 
