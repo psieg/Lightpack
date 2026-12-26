@@ -150,14 +150,17 @@ private:
 	void triggerRecreateLedDevice();
 
 	friend class LedDeviceManagerTest;
+	friend class LedDeviceSerialTest;
 
 private:
 	LinkState m_linkState{ LinkState::Closed };
 	QHash<AbstractLedDevice *, int> m_pendingOpens;
+	QHash<AbstractLedDevice *, bool> m_deviceHasNonEmptyColors;
 	int m_consecutiveOpenTimeouts{ 0 };
 	bool m_isSleeping{ false };
 	bool m_isPreparingForSleep{ false };
 	bool m_isLastCommandCompleted{ true };
+	bool m_asyncIoConfirmed{ false };
 	bool m_isColorsSaved{ false };
 	bool m_firmwareVersionRequested{ false };
 	Backlight::Status m_backlightStatus{ Backlight::StatusOn };

@@ -1470,16 +1470,19 @@ public:
 	ScopedWarningCapture()
 	{
 		QMutexLocker locker(&s_mutex);
-		s_captured = &m_warnings;
-		s_prevHandler = qInstallMessageHandler(&ScopedWarningCapture::handler);
+		if (s_captureStack.isEmpty())
+			s_prevHandler = qInstallMessageHandler(&ScopedWarningCapture::handler);
+		s_captureStack.append(&m_warnings);
 	}
 
 	~ScopedWarningCapture()
 	{
 		QMutexLocker locker(&s_mutex);
-		qInstallMessageHandler(s_prevHandler);
-		s_captured = nullptr;
-		s_prevHandler = nullptr;
+		s_captureStack.removeOne(&m_warnings);
+		if (s_captureStack.isEmpty()) {
+			qInstallMessageHandler(s_prevHandler);
+			s_prevHandler = nullptr;
+		}
 	}
 
 	ScopedWarningCapture(const ScopedWarningCapture &) = delete;
@@ -1499,15 +1502,15 @@ private:
 		QtMessageHandler prev = nullptr;
 		{
 			QMutexLocker locker(&s_mutex);
-			if (type == QtWarningMsg && s_captured) {
-				s_captured->append(msg);
+			if (type == QtWarningMsg && !s_captureStack.isEmpty()) {
+				s_captureStack.last()->append(msg);
 				return;
 			}
 			prev = s_prevHandler;
 		}
 		if (prev) {
 			prev(type, ctx, msg);
-		} else if (type >= QtCriticalMsg) {
+		} else if (type == QtCriticalMsg || type == QtFatalMsg) {
 			const QByteArray formatted = qFormatLogMessage(type, ctx, msg).toLocal8Bit();
 			std::fwrite(formatted.constData(), 1, static_cast<std::size_t>(formatted.size()), stderr);
 			std::fputc('\n', stderr);
@@ -1516,7 +1519,7 @@ private:
 
 	QStringList m_warnings;
 	static inline QMutex s_mutex;
-	static inline QStringList *s_captured = nullptr;
+	static inline QList<QStringList *> s_captureStack;
 	static inline QtMessageHandler s_prevHandler = nullptr;
 };
 
@@ -1537,19 +1540,33 @@ struct ScopedPty
 
 	bool create()
 	{
-		masterFd = ::posix_openpt(O_RDWR | O_NOCTTY);
-		if (masterFd < 0)
+		if (masterFd >= 0) {
+			::close(masterFd);
+			masterFd = -1;
+		}
+		slavePath.clear();
+
+		const int fd = ::posix_openpt(O_RDWR | O_NOCTTY);
+		if (fd < 0)
 			return false;
-		if (::grantpt(masterFd) != 0 || ::unlockpt(masterFd) != 0)
+		char nameBuf[256] = {};
+		if (::grantpt(fd) != 0 || ::unlockpt(fd) != 0 || ::ptsname_r(fd, nameBuf, sizeof(nameBuf)) != 0) {
+			::close(fd);
 			return false;
-		const char *name = ::ptsname(masterFd);
-		if (!name)
+		}
+		const int flags = ::fcntl(fd, F_GETFL, 0);
+		if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+			::close(fd);
 			return false;
-		const int flags = ::fcntl(masterFd, F_GETFL, 0);
-		if (flags < 0 || ::fcntl(masterFd, F_SETFL, flags | O_NONBLOCK) != 0)
+		}
+		const QString path = QString::fromLocal8Bit(nameBuf);
+		if (path.isEmpty()) {
+			::close(fd);
 			return false;
-		slavePath = QString::fromLocal8Bit(name);
-		return !slavePath.isEmpty();
+		}
+		masterFd = fd;
+		slavePath = path;
+		return true;
 	}
 
 	int masterFd = -1;
@@ -2030,6 +2047,7 @@ void LedDeviceManagerTest::testSerialDevicesOpenDtrBehavior()
 		QVERIFY(!warnings.isEmpty());
 		for (const QString &w : warnings) {
 			QVERIFY(!w.contains(QStringLiteral("DTR")));
+			QVERIFY(!w.contains(QStringLiteral("RTS")));
 		}
 	};
 
@@ -2046,6 +2064,7 @@ void LedDeviceManagerTest::testSerialDevicesOpenDtrBehavior()
 	auto verifyVirtualPortDtrWarningNonFatal = [](AbstractLedDevice &dev, const auto &getSerialPort, const QString &portName, int masterFd, const QByteArray &expectedHeader, int expectedPacketSize) {
 		ScopedWarningCapture capture;
 		QSignalSpy openSpy(&dev, &AbstractLedDevice::openDeviceSuccess);
+		QSignalSpy ioSpy(&dev, &AbstractLedDevice::ioDeviceSuccess);
 		QSignalSpy ackSpy(&dev, &AbstractLedDevice::commandCompleted);
 
 		// QSerialPort::portName() strips a leading "/dev/" prefix on Unix.
@@ -2053,38 +2072,45 @@ void LedDeviceManagerTest::testSerialDevicesOpenDtrBehavior()
 			? portName.mid(5)
 			: portName;
 
-		// First open: PTY does not support modem control lines, so setDataTerminalReady(true)
-		// returns false and logs a warning, but open() must still succeed and clear the error.
-		dev.open();
-		QCOMPARE(openSpy.count(), 1);
-		QCOMPARE(openSpy.at(0).at(0).toBool(), true);
-		QVERIFY(getSerialPort() != nullptr);
-		QVERIFY(getSerialPort()->isOpen());
-		QCOMPARE(getSerialPort()->error(), QSerialPort::NoError);
-
 		const QRegularExpression errorWithDetailsRe(QStringLiteral("Error -?\\d+ \\S+"));
-		const auto hasExpectedDtrWarning = [&expectedPortName, &errorWithDetailsRe](const QStringList &warnings) {
-			return std::any_of(warnings.cbegin(), warnings.cend(), [&expectedPortName, &errorWithDetailsRe](const QString &w) {
+		const auto hasExpectedLineWarning = [&expectedPortName, &errorWithDetailsRe](const QStringList &warnings, const QString &lineName) {
+			return std::any_of(warnings.cbegin(), warnings.cend(), [&expectedPortName, &errorWithDetailsRe, &lineName](const QString &w) {
 				return w.contains(expectedPortName)
-					&& w.contains(QStringLiteral("DTR"))
+					&& w.contains(lineName)
 					&& errorWithDetailsRe.match(w).hasMatch();
 			});
 		};
 
-		const QStringList firstWarnings = capture.takeWarnings();
-		QVERIFY2(hasExpectedDtrWarning(firstWarnings), qPrintable(firstWarnings.join(QStringLiteral("\n"))));
-
-		// Second open (re-open path): must also succeed, attempt DTR setup cleanly, and clear the error.
+		// First open: PTY does not support modem control lines, so setDataTerminalReady(true)
+		// and setRequestToSend(true) return false and log warnings, but open() must still succeed
+		// and clear the error.
 		dev.open();
+		QCoreApplication::processEvents();
+		QCOMPARE(openSpy.count(), 1);
+		QCOMPARE(openSpy.at(0).at(0).toBool(), true);
+		QCOMPARE(ioSpy.count(), 0);
+		QVERIFY(getSerialPort() != nullptr);
+		QVERIFY(getSerialPort()->isOpen());
+		QCOMPARE(getSerialPort()->error(), QSerialPort::NoError);
+
+		const QStringList firstWarnings = capture.takeWarnings();
+		QVERIFY2(hasExpectedLineWarning(firstWarnings, QStringLiteral("DTR")), qPrintable(firstWarnings.join(QStringLiteral("\n"))));
+		QVERIFY2(hasExpectedLineWarning(firstWarnings, QStringLiteral("RTS")), qPrintable(firstWarnings.join(QStringLiteral("\n"))));
+
+		// Second open (re-open path): must also succeed, attempt DTR/RTS setup cleanly, and clear the error.
+		dev.open();
+		QCoreApplication::processEvents();
 		QCOMPARE(openSpy.count(), 2);
 		QCOMPARE(openSpy.at(1).at(0).toBool(), true);
+		QCOMPARE(ioSpy.count(), 0);
 		QVERIFY(getSerialPort() != nullptr);
 		QVERIFY(getSerialPort()->isOpen());
 		QCOMPARE(getSerialPort()->error(), QSerialPort::NoError);
 		const QStringList secondWarnings = capture.takeWarnings();
-		QVERIFY2(hasExpectedDtrWarning(secondWarnings), qPrintable(secondWarnings.join(QStringLiteral("\n"))));
+		QVERIFY2(hasExpectedLineWarning(secondWarnings, QStringLiteral("DTR")), qPrintable(secondWarnings.join(QStringLiteral("\n"))));
+		QVERIFY2(hasExpectedLineWarning(secondWarnings, QStringLiteral("RTS")), qPrintable(secondWarnings.join(QStringLiteral("\n"))));
 
-		// Writing LED colors must still succeed after non-fatal DTR failure.
+		// Writing LED colors must still succeed after non-fatal DTR/RTS failure.
 		dev.setColors({ qRgb(10, 20, 30) });
 		QCOMPARE(ackSpy.count(), 1);
 		QCOMPARE(ackSpy.at(0).at(0).toBool(), true);
@@ -2100,10 +2126,19 @@ void LedDeviceManagerTest::testSerialDevicesOpenDtrBehavior()
 		}(), 2000);
 		QCOMPARE(received.size(), expectedPacketSize);
 		QVERIFY(received.startsWith(expectedHeader));
+		QVERIFY(getSerialPort() != nullptr && getSerialPort()->isOpen());
+		QCoreApplication::processEvents();
+		for (int i = 0; i < ioSpy.count(); ++i)
+			QCOMPARE(ioSpy.at(i).at(0).toBool(), true);
+		const QStringList writeWarnings = capture.takeWarnings();
+		QVERIFY2(writeWarnings.isEmpty(), qPrintable(writeWarnings.join(QStringLiteral("\n"))));
 
 		ackSpy.clear();
 		dev.close();
+		QCoreApplication::processEvents();
 		QCOMPARE(ackSpy.count(), 0);
+		const QStringList closeWarnings = capture.takeWarnings();
+		QVERIFY2(closeWarnings.isEmpty(), qPrintable(closeWarnings.join(QStringLiteral("\n"))));
 	};
 
 	{

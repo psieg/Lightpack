@@ -47,6 +47,7 @@ public:
 	virtual ~AbstractLedDeviceSerial();
 
 	int defaultLedsCount() override { return 25; }
+	bool confirmsIoAsynchronously() const override { return true; }
 
 public slots:
 	void open() override;
@@ -57,6 +58,10 @@ public slots:
 	void setColorDepth(int value) override;
 	void setSmoothSlowdown(int value) override;
 	void setColorSequence(const QString &value) override;
+	void updateWBAdjustments() override { AbstractLedDevice::updateWBAdjustments(); }
+	void updateWBAdjustments(const QList<WBAdjustment> &coefs, bool updateColors = true) override;
+	void updateLedEnabled() override { AbstractLedDevice::updateLedEnabled(); }
+	void updateLedEnabled(const QList<bool> &enabled, bool updateColors = true) override;
 	void writeLastWill();
 	void writeLastWill(const bool force);
 
@@ -64,13 +69,19 @@ protected:
 	virtual QSerialPort *createSerialPort();
 	virtual bool openSerialPort(QSerialPort *port);
 	virtual bool configureSerialPort(QSerialPort *port);
+	virtual bool setSerialBaudRate(QSerialPort *port, int baudRate);
+	virtual bool setSerialDataBits(QSerialPort *port, QSerialPort::DataBits dataBits);
+	virtual bool setSerialDataTerminalReady(QSerialPort *port, bool set);
+	virtual bool setSerialRequestToSend(QSerialPort *port, bool set);
+	virtual QSerialPort::SerialPortError serialPortError(const QSerialPort *port) const;
+	virtual void clearSerialError(QSerialPort *port);
 	virtual void clearSerialOutput(QSerialPort *port);
 	virtual bool waitForSerialBytesWritten(QSerialPort *port, int msecs);
 	virtual void resizeColorsBuffer(int buffSize);
 	virtual void applyProtocolColorAdjustments(QList<StructRgb> &colors);
 
 	void setWriteStallTimeoutMs(int timeoutMs) { m_writeStallTimeoutMs = timeoutMs; }
-	void closeSerialPort(bool sendLastWill);
+	void closeSerialPort(bool sendLastWill, bool clearOutput = true);
 
 	QByteArray m_writeBufferHeader;
 	QByteArray m_writeBuffer;
@@ -84,6 +95,7 @@ private slots:
 
 private:
 	void handleSerialFailure(const QString &reason);
+	void confirmTxIfNeeded();
 	void flushSerialOutput(QSerialPort *port, int timeoutMs);
 	bool writeColors(const QList<QRgb> &colors, bool force = false);
 	bool writeBuffer(const QByteArray &buff, bool force = false);
@@ -93,6 +105,9 @@ private:
 	QTimer *m_writeStallTimer{ nullptr };
 	int m_writeStallTimeoutMs{ kDefaultWriteStallTimeoutMs };
 	quint64 m_portGeneration{ 0 };
+	bool m_confirmedTxSinceOpen{ false };
+	bool m_isClosing{ false };
+	bool m_loggedMaxLedsClamp{ false };
 
 	friend class LedDeviceManagerTest;
 };
