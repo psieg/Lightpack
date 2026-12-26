@@ -64,7 +64,8 @@ SoundManagerBase::SoundManagerBase(QObject *parent) : QObject(parent)
 
 SoundManagerBase::~SoundManagerBase()
 {
-	if (m_isEnabled) start(false);
+	// Derived classes must stop capture and clear m_isEnabled in their own destructors;
+	// calling virtual start(false) from the base destructor would dispatch to the stub.
 	if (m_fft)
 		free((void *)m_fft);
 	if (m_visualizer)
@@ -96,7 +97,7 @@ void SoundManagerBase::setSampleRate(unsigned int sampleRate)
 
 	m_sampleRate = effectiveRate;
 	if (m_visualizer)
-		m_visualizer->clear(m_colors.size());
+		m_visualizer->clear(static_cast<int>(m_colors.size()));
 }
 
 QString SoundManagerBase::defaultOutputDeviceName()
@@ -149,10 +150,13 @@ void SoundManagerBase::setDevice(int value)
 	if (m_device == value)
 		return;
 
-	const bool restart = m_isEnabled && !usesStableDeviceId();
-	if (restart) start(false);
+	const bool useIndex = !usesStableDeviceId();
+	const bool shouldRestart = (m_isEnabled || m_isRequested) && useIndex;
+	if (m_isEnabled && useIndex)
+		start(false);
 	m_device = value;
-	if (restart) start(true);
+	if (shouldRestart)
+		start(true);
 }
 
 void SoundManagerBase::setDeviceId(const QString &value)
@@ -162,10 +166,13 @@ void SoundManagerBase::setDeviceId(const QString &value)
 	if (m_deviceId == normalized)
 		return;
 
-	const bool restart = m_isEnabled && usesStableDeviceId();
-	if (restart) start(false);
+	const bool useId = usesStableDeviceId();
+	const bool shouldRestart = (m_isEnabled || m_isRequested) && useId;
+	if (m_isEnabled && useId)
+		start(false);
 	m_deviceId = normalized;
-	if (restart) start(true);
+	if (shouldRestart)
+		start(true);
 }
 
 void SoundManagerBase::setMinColor(QColor color)
@@ -238,7 +245,7 @@ void SoundManagerBase::initFromSettings()
 
 void SoundManagerBase::reset()
 {
-	initColors(m_colors.size());
+	initColors(static_cast<int>(m_colors.size()));
 	if (m_visualizer)
 		m_visualizer->reset();
 }
@@ -249,7 +256,8 @@ void SoundManagerBase::updateColors()
 
 	updateFft();
 	bool colorsChanged = (m_visualizer ? m_visualizer->visualize(m_fft, fftSize(), m_colors, sampleRate()) : false);
-	if (colorsChanged || !m_isSendDataOnlyIfColorsChanged) {
+	if (colorsChanged || m_forceColorsUpdate || !m_isSendDataOnlyIfColorsChanged) {
+		m_forceColorsUpdate = false;
 		emit updateLedsColors(m_colors);
 		if (m_elapsedTimer.hasExpired(1000)) { // 1s
 			emit visualizerFrametime(m_elapsedTimer.restart() / m_frames);
@@ -269,6 +277,7 @@ void SoundManagerBase::initColors(int numberOfLeds)
 
 	for (int i = 0; i < numberOfLeds; i++)
 		m_colors << 0;
+	m_forceColorsUpdate = true;
 }
 
 void SoundManagerBase::setVisualizer(int value)
@@ -286,7 +295,7 @@ void SoundManagerBase::setVisualizer(int value)
 		m_visualizer->setLiquidMode(Settings::isSoundVisualizerLiquidMode());
 		m_visualizer->setSpeed(Settings::getSoundVisualizerLiquidSpeed());
 	}
-	initColors(m_colors.size());
+	initColors(static_cast<int>(m_colors.size()));
 	if (m_visualizer && (running || m_isEnabled))
 		m_visualizer->start();
 }

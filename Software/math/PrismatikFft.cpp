@@ -107,7 +107,8 @@ namespace PrismatikMath
 
 		for (size_t i = 0; i < m_sampleCount; ++i) {
 			const size_t rev = m_bitReverse[i];
-			m_re[rev] = timeDomainSamples[i] * m_window[i];
+			const float sample = std::isfinite(timeDomainSamples[i]) ? timeDomainSamples[i] : 0.0f;
+			m_re[rev] = sample * m_window[i];
 			m_im[rev] = 0.0f;
 		}
 
@@ -160,7 +161,7 @@ namespace PrismatikMath
 	{
 		if (m_samples.empty())
 			return;
-		m_samples[m_writePos] = monoSample;
+		m_samples[m_writePos] = std::isfinite(monoSample) ? monoSample : 0.0f;
 		m_writePos = (m_writePos + 1) % m_samples.size();
 	}
 
@@ -206,7 +207,8 @@ namespace PrismatikMath
 		if (!samples)
 			return;
 		pushInterleavedImpl(frameCount, channels, [samples](size_t index) {
-			return samples[index];
+			const float s = samples[index];
+			return std::isfinite(s) ? s : 0.0f;
 		});
 	}
 

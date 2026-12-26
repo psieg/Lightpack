@@ -604,6 +604,8 @@ MacOSSoundManager::MacOSSoundManager(QObject *parent) : SoundManagerBase(parent)
 
 MacOSSoundManager::~MacOSSoundManager()
 {
+	m_isEnabled = false;
+	m_isRequested = false;
 	[_capture stop];
 	[_capture destroySession];
 	[_capture release];
@@ -686,6 +688,8 @@ void MacOSSoundManager::populateDeviceList(QList<SoundManagerDeviceInfo>& device
 void MacOSSoundManager::start(bool isEnabled)
 {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << isEnabled;
+
+	m_isRequested = isEnabled;
 
 	if (m_isEnabled == isEnabled)
 		return;

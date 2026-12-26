@@ -121,7 +121,11 @@ PulseAudioSoundManager::PulseAudioSoundManager(QObject *parent) : SoundManagerBa
 
 PulseAudioSoundManager::~PulseAudioSoundManager()
 {
+	m_timer.stop();
+	m_pa_alive_timer.stop();
 	m_cont = 0;
+	m_isEnabled = false;
+	m_isRequested = false;
 	Uninit();
 }
 
@@ -334,6 +338,8 @@ void PulseAudioSoundManager::context_state_cb(pa_context *c, void *userdata)
 
 void PulseAudioSoundManager::start(bool isEnabled)
 {
+	m_isRequested = isEnabled;
+
 	if (m_isEnabled == isEnabled)
 		return;
 

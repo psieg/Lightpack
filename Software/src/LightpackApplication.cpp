@@ -518,6 +518,16 @@ void LightpackApplication::onSessionChange(SystemSession::Status change)
 	{
 		if (m_grabManager)
 			m_grabManager->setSessionPaused(result.shouldPauseGrabbing);
+#ifdef SOUNDVIZ_SUPPORT
+		if (m_soundManager) {
+			m_soundManager->start(false);
+			if (m_backlightStatus != Backlight::StatusOff
+				&& Settings::getLightpackMode() == Lightpack::SoundVisualizeMode)
+			{
+				m_needsBacklightRestartAfterResume = true;
+			}
+		}
+#endif
 		prepareForSleep(result.ledAction == SessionStateTracker::LedAction::SwitchOff);
 	}
 	else

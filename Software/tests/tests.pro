@@ -42,6 +42,11 @@ RCC_DIR     = stuff
 DEFINES += SRCDIR=\\\"$$PWD/\\\"
 
 LIBS += -L../lib -lprismatik-math -lgrab
+CONFIG(msvc) {
+    PRE_TARGETDEPS += ../lib/prismatik-math.lib
+} else {
+    PRE_TARGETDEPS += ../lib/libprismatik-math.a
+}
 
 win32 {
     CONFIG(msvc):DEFINES += _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE
@@ -104,6 +109,7 @@ HEADERS += \
     ../src/WindowsPowerThrottling.hpp \
     ../src/SoundVisualizer.hpp \
     ../src/LiquidColorGenerator.hpp \
+    ../src/WindowsSoundManagerPolicy.hpp \
     ../math/include/PrismatikFft.hpp \
     LightpackCommandLineParserTest.hpp \
     SettingsMigrationTest.hpp \
@@ -190,6 +196,20 @@ win32{
         ../hooks/hooksutils.cpp \
         ../hooks/ProxyFuncVFTable.cpp \
         ../hooks/Logger.cpp
+
+    contains(DEFINES, BASS_SOUND_SUPPORT) {
+        DEFINES += WASAPI_SOUND_SUPPORT
+    }
+    contains(DEFINES, WASAPI_SOUND_SUPPORT) {
+        DEFINES += SOUNDVIZ_SUPPORT
+        LIBS    += -lole32
+        HEADERS += \
+            ../src/SoundManagerBase.hpp \
+            ../src/WindowsSoundManager.hpp
+        SOURCES += \
+            ../src/SoundManagerBase.cpp \
+            ../src/WindowsSoundManager.cpp
+    }
 }
 
 unix:!macx {

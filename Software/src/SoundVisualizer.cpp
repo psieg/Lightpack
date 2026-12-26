@@ -83,7 +83,7 @@ void SoundVisualizerBase::populateNameList(QList<SoundManagerVisualizerInfo>& li
 #pragma region Prismatik
 DECLARE_VISUALIZER(Prismatik, "Prismatik (default)",
 public:
-	void clear(const int numberOfLeds);
+	void clear(const int numberOfLeds) override;
 private:
 	QList<int> m_peaks;
 	const int SpecHeight = 1000;
@@ -119,12 +119,12 @@ bool PrismatikSoundVisualizer::visualize(const float* const fftData, const size_
 			? std::pow(binSpan, static_cast<double>(i + 1) / ledCount)
 			: binSpan;
 		const size_t b0 = std::clamp(static_cast<size_t>(std::floor(lo)), size_t{1}, maxTargetBin);
-		const size_t b1Raw = static_cast<size_t>(std::ceil(hi));
+		const size_t b1Raw = static_cast<size_t>(std::floor(hi));
 		const size_t b1 = std::clamp(b1Raw > 1 ? b1Raw - 1 : size_t{1}, b0, maxTargetBin);
 
 		float peak = 0;
 		for (size_t bin = b0; bin <= b1; ++bin)
-			if (peak < fftData[bin]) peak = fftData[bin];
+			if (std::isfinite(fftData[bin]) && peak < fftData[bin]) peak = fftData[bin];
 		int val = sqrt(peak) * /* 3 * */ SpecHeight - 4; // scale it (sqrt to make low values more visible)
 		if (val > SpecHeight) val = SpecHeight; // cap it
 		if (val < 0) val = 0; // cap it
@@ -161,12 +161,20 @@ void PrismatikSoundVisualizer::clear(const int numberOfLeds) {
 #pragma region TwinPeaks
 DECLARE_VISUALIZER(TwinPeaks, "Twin Peaks",
 public:
+	void clear(const int numberOfLeds) override;
 private:
 	float m_previousPeak{ 0.0f };
 	unsigned int m_prevThresholdLed{ 0 };
 	double m_speedCoef = 1.0;
 	const uint8_t FadeOutSpeed = 12;
 );
+
+void TwinPeaksSoundVisualizer::clear(const int /*numberOfLeds*/)
+{
+	m_previousPeak = 0.0f;
+	m_prevThresholdLed = 0;
+	m_speedCoef = 1.0;
+}
 
 bool TwinPeaksSoundVisualizer::visualize(const float* const fftData, const size_t fftSize, QList<QRgb>& colors, unsigned int sampleRate)
 {
@@ -179,23 +187,30 @@ bool TwinPeaksSoundVisualizer::visualize(const float* const fftData, const size_
 	// most sensitive Hz range for humans (2 kHz - 5 kHz)
 	const unsigned int effectiveRate = (sampleRate > 0) ? sampleRate : kDefaultSampleRateHz;
 	const double binHz = static_cast<double>(effectiveRate) / (2.0 * static_cast<double>(fftSize));
-	const size_t optimalHzMin = static_cast<size_t>(std::floor(1950.0 / binHz)); // ~2kHz
-	const size_t optimalHzMax = static_cast<size_t>(std::floor(5050.0 / binHz)); // ~5kHz
+	const double maxBinIndex = static_cast<double>(fftSize);
+	const size_t optimalHzMin = static_cast<size_t>(std::clamp(std::floor(1950.0 / binHz), 0.0, maxBinIndex)); // ~2kHz
+	const size_t optimalHzMax = static_cast<size_t>(std::clamp(std::floor(5050.0 / binHz), 0.0, maxBinIndex)); // ~5kHz
 
 	float currentPeak = 0.0f;
 	for (size_t i = 0; i < fftSize; ++i) {
 		float mag = fftData[i];
+		if (!std::isfinite(mag) || mag <= 0.0f)
+			continue;
 		if (i > optimalHzMin && i < optimalHzMax)// amplify sensitive range
 			mag *= 6.0f;
 		currentPeak += mag;
 	}
+	if (!std::isfinite(currentPeak))
+		currentPeak = 0.0f;
 
 	if (m_previousPeak < currentPeak)
 		m_previousPeak = currentPeak;
 	else
-		m_previousPeak = std::max(0.0f, m_previousPeak - (fftSize * 0.000005f)); // lower the stale peak so it doesn't persist forever
+		m_previousPeak = std::max(currentPeak, m_previousPeak - (fftSize * 0.000005f)); // lower the stale peak without decaying below currentPeak
 
-	const unsigned int thresholdLed = m_previousPeak != 0.0f ? static_cast<unsigned int>(halfLeds * (currentPeak / m_previousPeak)) : 0;
+	const unsigned int thresholdLed = (m_previousPeak > 0.0f)
+		? std::min(halfLeds, static_cast<unsigned int>(halfLeds * (currentPeak / m_previousPeak)))
+		: 0u;
 
 	// if leds move a lot with x% amplitude, increase fade speed
 	if (std::abs(static_cast<int>(thresholdLed) - static_cast<int>(m_prevThresholdLed)) > halfLeds * 0.2)

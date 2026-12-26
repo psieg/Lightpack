@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 #include "../math/include/PrismatikFft.hpp"
@@ -306,4 +307,52 @@ void PrismatikFftTest::testRingBufferOversizedPush()
 	ring.copyLinearized(out.data());
 	const std::vector<float> expected = { 6, 7, 8, 9, 10, 11, 12, 13 };
 	QCOMPARE(out, expected);
+}
+
+void PrismatikFftTest::testNonFiniteSamplesSanitized()
+{
+	constexpr size_t kN = 2048;
+	const float kNan = std::numeric_limits<float>::quiet_NaN();
+	const float kInf = std::numeric_limits<float>::infinity();
+
+	// 1. AudioRingBuffer sanitizes NaN / +Inf / -Inf in pushSample and pushInterleavedFloat32
+	{
+		AudioRingBuffer ring(8);
+		ring.pushSample(kNan);
+		ring.pushSample(kInf);
+		ring.pushSample(-kInf);
+		ring.pushSample(0.5f);
+		const std::vector<float> interleaved = { kNan, 1.0f, kInf, -0.5f, -kInf, 0.25f, 0.5f, 0.5f };
+		ring.pushInterleavedFloat32(interleaved.data(), 4, 2);
+
+		std::vector<float> out(8, -99.0f);
+		ring.copyLinearized(out.data());
+		for (float v : out)
+			QVERIFY(std::isfinite(v));
+		QCOMPARE(out[0], 0.0f);
+		QCOMPARE(out[1], 0.0f);
+		QCOMPARE(out[2], 0.0f);
+		QCOMPARE(out[3], 0.5f);
+		QCOMPARE(out[4], 0.5f);
+		QCOMPARE(out[5], -0.25f);
+		QCOMPARE(out[6], 0.125f);
+		QCOMPARE(out[7], 0.5f);
+	}
+
+	// 2. RealFftAnalyzer::computeSpectrum sanitizes direct non-finite time-domain inputs
+	{
+		RealFftAnalyzer analyzer(kN);
+		std::vector<float> input = makeSineWave(kN, 46.0, 1.0f, kN);
+		input[0] = kNan;
+		input[17] = kInf;
+		input[1024] = -kInf;
+
+		std::vector<float> spectrum(analyzer.spectrumSize(), -1.0f);
+		analyzer.computeSpectrum(input.data(), spectrum.data());
+		for (size_t i = 0; i < spectrum.size(); ++i) {
+			QVERIFY2(std::isfinite(spectrum[i]) && spectrum[i] >= 0.0f,
+				qPrintable(QStringLiteral("Non-finite or negative bin[%1]=%2").arg(i).arg(spectrum[i])));
+		}
+		QVERIFY(spectrum[46] > 0.9f);
+	}
 }
