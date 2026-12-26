@@ -754,6 +754,7 @@ void SettingsWindow::backlightOn()
 {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO;
 
+	emit interactiveBacklightAction();
 	m_backlightStatus = Backlight::StatusOn;
 	emit backlightStatusChanged(m_backlightStatus);
 	startBacklight();
@@ -787,6 +788,9 @@ void SettingsWindow::toggleBacklight()
 		qWarning() << Q_FUNC_INFO << "m_backlightStatus contains crap =" << m_backlightStatus;
 		break;
 	}
+
+	if (m_backlightStatus == Backlight::StatusOn)
+		emit interactiveBacklightAction();
 
 	emit backlightStatusChanged(m_backlightStatus);
 
@@ -1488,6 +1492,8 @@ void SettingsWindow::onLightpackModes_currentIndexChanged(int index)
 	if (updatingFromSettings) return;
 
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << index << sender();
+
+	emit interactiveBacklightAction();
 
 	using namespace Lightpack;
 

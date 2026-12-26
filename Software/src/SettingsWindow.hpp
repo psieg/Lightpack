@@ -80,6 +80,7 @@ signals:
 	void requestMoodLampLamps();
 	void recreateLedDevice();
 	void resultBacklightStatus(Backlight::Status);
+	void interactiveBacklightAction();
 	void backlightStatusChanged(Backlight::Status);
 	void enableApiServer(bool isEnabled);
 	void enableApiAuth(bool isEnabled);

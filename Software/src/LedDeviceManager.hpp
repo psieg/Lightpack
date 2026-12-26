@@ -58,6 +58,14 @@ public:
 	*/
 	Q_INVOKABLE void prepareForSleepSync(bool switchOff, int timeoutMs = 1000);
 
+	/*!
+		Flushes LED switch-off (if requested or already pending) and closes the
+		device on its worker thread, waiting up to \a timeoutMs total so app exit
+		and OS shutdown notifications do not return while the device is still open
+		or scheduling reconnects.
+	*/
+	Q_INVOKABLE void prepareForShutdownSync(bool switchOff, int timeoutMs = 1000);
+
 signals:
 	void openDeviceSuccess(bool isSuccess);
 	void ioDeviceSuccess(bool isSuccess);
@@ -136,6 +144,7 @@ private:
 	static constexpr int kMaxConsecutiveOpenTimeouts = 3;
 
 	void initLedDevice();
+	void prepareForSuspendOrShutdownSync(bool switchOff, int timeoutMs, bool isShutdown);
 	void connectSignalSlotsLedDevice();
 	void disconnectSignalSlotsLedDevice();
 	void resetCommandState();
@@ -159,6 +168,8 @@ private:
 	int m_consecutiveOpenTimeouts{ 0 };
 	bool m_isSleeping{ false };
 	bool m_isPreparingForSleep{ false };
+	bool m_isShuttingDown{ false };
+	bool m_isPreparingForShutdown{ false };
 	bool m_isLastCommandCompleted{ true };
 	bool m_asyncIoConfirmed{ false };
 	bool m_isColorsSaved{ false };

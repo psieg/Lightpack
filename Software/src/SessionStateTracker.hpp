@@ -31,7 +31,7 @@ public:
 	{
 		bool keepLightsOnAfterLock = true;
 		bool keepLightsOnAfterSuspend = false;
-		bool keepLightsOnAfterScreenOff = false;
+		bool keepLightsOnAfterScreenOff = true;
 		// On macOS, keeping screen capture active across screen lock breaks
 		// Apple Watch Auto Unlock, so grabbing always pauses while locked.
 		// On Windows/Linux, locked screensaver grabbing remains active when
@@ -79,12 +79,17 @@ public:
 			result.shouldPauseGrabbing = true;
 			return result;
 
+		case SystemSession::Status::EndingCancelled:
+			m_isEnding = false;
+			break;
+
 		case SystemSession::Status::Locking:
 			m_isSessionLocked = true;
 			eventRequestsOff = !policy.keepLightsOnAfterLock;
 			break;
 
 		case SystemSession::Status::Unlocking:
+			m_isEnding = false;
 			m_isSessionLocked = false;
 			m_isSuspending = false;
 			m_isDisplayOff = false;
@@ -96,6 +101,7 @@ public:
 			break;
 
 		case SystemSession::Status::Resuming:
+			m_isEnding = false;
 			if (!(m_isSessionLocked && !policy.keepLightsOnAfterLock))
 				m_isSuspending = false;
 			break;
@@ -111,6 +117,7 @@ public:
 			break;
 
 		case SystemSession::Status::DisplayOn:
+			m_isEnding = false;
 			m_isDisplayOff = false;
 			if (!(m_isSessionLocked && !policy.keepLightsOnAfterLock))
 				m_isSuspending = false;
@@ -130,6 +137,8 @@ public:
 			}
 			else if (eventRequestsOff)
 			{
+				if (isBacklightOn)
+					m_shouldRestoreLightsWhenSessionResumes = true;
 				result.ledAction = LedAction::SwitchOff;
 			}
 		}
@@ -145,6 +154,25 @@ public:
 		return result;
 	}
 
+	void noteBacklightEnabledWhileHeldOff()
+	{
+		m_isLightsTurnedOffBySessionChange = true;
+		m_shouldRestoreLightsWhenSessionResumes = true;
+	}
+
+	void clearEnding() { m_isEnding = false; }
+
+	void clearSessionPause()
+	{
+		m_isEnding = false;
+		m_isSessionLocked = false;
+		m_isDisplayOff = false;
+		m_isSuspending = false;
+		m_isLightsTurnedOffBySessionChange = false;
+		m_shouldRestoreLightsWhenSessionResumes = false;
+	}
+
+	bool isEnding() const { return m_isEnding; }
 	bool isSessionLocked() const { return m_isSessionLocked; }
 	bool isSuspending() const { return m_isSuspending; }
 	bool isDisplayOff() const { return m_isDisplayOff; }

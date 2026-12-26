@@ -20,6 +20,7 @@
 
 #include "SessionStateTrackerTest.hpp"
 #include "../src/SessionStateTracker.hpp"
+#include "../src/SettingsDefaults.hpp"
 
 #include <QtTest>
 
@@ -345,4 +346,184 @@ void SessionStateTrackerTest::testEndingPausesGrabbingWithoutLedChange()
 	QCOMPARE(r.ledAction, SessionStateTracker::LedAction::None);
 	QCOMPARE(r.shouldPauseGrabbing, true);
 	QCOMPARE(tracker.shouldPauseGrabbing(policy), true);
+	QVERIFY(tracker.isEnding());
+}
+
+void SessionStateTrackerTest::testDefaultPolicyKeepLightsOnAfterScreenOffMatchesSettingsDefaults()
+{
+	const SessionStateTracker::Policy policy;
+	QCOMPARE(policy.keepLightsOnAfterLock, SettingsScope::Main::IsKeepLightsOnAfterLock);
+	QCOMPARE(policy.keepLightsOnAfterSuspend, SettingsScope::Main::IsKeepLightsOnAfterSuspend);
+	QCOMPARE(policy.keepLightsOnAfterScreenOff, SettingsScope::Main::IsKeepLightsOnAfterScreenOff);
+}
+
+void SessionStateTrackerTest::testEndingAndEndingCancelledRecovery()
+{
+	// 1. Plain Ending -> EndingCancelled resumes grabbing
+	{
+		SessionStateTracker tracker;
+		SessionStateTracker::Policy policy;
+		policy.keepLightsOnAfterLock = false;
+
+		auto r = tracker.onSessionChange(SystemSession::Status::Ending, true, policy);
+		QCOMPARE(r.ledAction, SessionStateTracker::LedAction::None);
+		QCOMPARE(r.shouldPauseGrabbing, true);
+		QVERIFY(tracker.isEnding());
+
+		r = tracker.onSessionChange(SystemSession::Status::EndingCancelled, true, policy);
+		QCOMPARE(r.ledAction, SessionStateTracker::LedAction::None);
+		QCOMPARE(r.shouldPauseGrabbing, false);
+		QVERIFY(!tracker.isEnding());
+	}
+
+	// 2. Ending while locked -> EndingCancelled clears Ending but keeps lock pause active
+	{
+		SessionStateTracker tracker;
+		SessionStateTracker::Policy policy;
+		policy.keepLightsOnAfterLock = false;
+
+		auto r = tracker.onSessionChange(SystemSession::Status::Locking, true, policy);
+		QCOMPARE(r.ledAction, SessionStateTracker::LedAction::SwitchOff);
+
+		r = tracker.onSessionChange(SystemSession::Status::Ending, true, policy);
+		QVERIFY(tracker.isEnding());
+		QCOMPARE(r.shouldPauseGrabbing, true);
+
+		r = tracker.onSessionChange(SystemSession::Status::EndingCancelled, true, policy);
+		QVERIFY(!tracker.isEnding());
+		QCOMPARE(r.ledAction, SessionStateTracker::LedAction::None);
+		QCOMPARE(r.shouldPauseGrabbing, true);
+
+		r = tracker.onSessionChange(SystemSession::Status::Unlocking, true, policy);
+		QCOMPARE(r.ledAction, SessionStateTracker::LedAction::SwitchOn);
+		QCOMPARE(r.shouldPauseGrabbing, false);
+	}
+
+	// 3. Interactive wake/unlock/display-on clears stale Ending (e.g. macOS cancelled logout)
+	for (const auto wakeStatus : { SystemSession::Status::Unlocking, SystemSession::Status::Resuming, SystemSession::Status::DisplayOn }) {
+		SessionStateTracker tracker;
+		SessionStateTracker::Policy policy;
+
+		tracker.onSessionChange(SystemSession::Status::Ending, true, policy);
+		QVERIFY(tracker.isEnding());
+
+		const auto r = tracker.onSessionChange(wakeStatus, true, policy);
+		QVERIFY(!tracker.isEnding());
+		QCOMPARE(r.shouldPauseGrabbing, false);
+	}
+}
+
+void SessionStateTrackerTest::testReissuedSwitchOffAndNoteBacklightEnabledRecordRestoreIntent()
+{
+	// 1. Backlight initially OFF -> Lock -> API enables backlight while held off -> Unlock restores LEDs
+	{
+		SessionStateTracker tracker;
+		SessionStateTracker::Policy policy;
+		policy.keepLightsOnAfterLock = false;
+
+		auto r = tracker.onSessionChange(SystemSession::Status::Locking, false, policy);
+		QCOMPARE(r.ledAction, SessionStateTracker::LedAction::SwitchOff);
+		QVERIFY(tracker.isLightsTurnedOffBySessionChange());
+		QVERIFY(!tracker.shouldRestoreLightsWhenSessionResumes());
+
+		tracker.noteBacklightEnabledWhileHeldOff();
+		QVERIFY(tracker.shouldRestoreLightsWhenSessionResumes());
+
+		r = tracker.onSessionChange(SystemSession::Status::Unlocking, true, policy);
+		QCOMPARE(r.ledAction, SessionStateTracker::LedAction::SwitchOn);
+		QCOMPARE(r.shouldPauseGrabbing, false);
+		QVERIFY(!tracker.isLightsTurnedOffBySessionChange());
+	}
+
+	// 2. Backlight initially OFF -> Lock -> backlight enabled -> second off-event re-issues SwitchOff
+	{
+		SessionStateTracker tracker;
+		SessionStateTracker::Policy policy;
+		policy.keepLightsOnAfterLock = false;
+		policy.keepLightsOnAfterScreenOff = false;
+
+		auto r = tracker.onSessionChange(SystemSession::Status::Locking, false, policy);
+		QCOMPARE(r.ledAction, SessionStateTracker::LedAction::SwitchOff);
+		QVERIFY(!tracker.shouldRestoreLightsWhenSessionResumes());
+
+		r = tracker.onSessionChange(SystemSession::Status::DisplayOff, true, policy);
+		QCOMPARE(r.ledAction, SessionStateTracker::LedAction::SwitchOff);
+		QVERIFY(tracker.shouldRestoreLightsWhenSessionResumes());
+
+		r = tracker.onSessionChange(SystemSession::Status::DisplayOn, true, policy);
+		QCOMPARE(r.ledAction, SessionStateTracker::LedAction::None);
+		QCOMPARE(r.shouldPauseGrabbing, true);
+
+		r = tracker.onSessionChange(SystemSession::Status::Unlocking, true, policy);
+		QCOMPARE(r.ledAction, SessionStateTracker::LedAction::SwitchOn);
+		QCOMPARE(r.shouldPauseGrabbing, false);
+	}
+}
+
+void SessionStateTrackerTest::testClearSessionPauseInteractiveRecovery()
+{
+	SessionStateTracker tracker;
+	SessionStateTracker::Policy policy;
+	policy.keepLightsOnAfterLock = false;
+	policy.keepLightsOnAfterSuspend = false;
+	policy.keepLightsOnAfterScreenOff = false;
+
+	tracker.onSessionChange(SystemSession::Status::Locking, true, policy);
+	tracker.onSessionChange(SystemSession::Status::DisplayOff, true, policy);
+	tracker.onSessionChange(SystemSession::Status::Sleeping, true, policy);
+	tracker.onSessionChange(SystemSession::Status::Ending, true, policy);
+	QVERIFY(tracker.shouldPauseGrabbing(policy));
+	QVERIFY(tracker.shouldHoldLightsOff(policy));
+
+	tracker.clearSessionPause();
+	QVERIFY(!tracker.isEnding());
+	QVERIFY(!tracker.isSessionLocked());
+	QVERIFY(!tracker.isDisplayOff());
+	QVERIFY(!tracker.isSuspending());
+	QVERIFY(!tracker.isLightsTurnedOffBySessionChange());
+	QVERIFY(!tracker.shouldRestoreLightsWhenSessionResumes());
+	QVERIFY(!tracker.shouldPauseGrabbing(policy));
+	QVERIFY(!tracker.shouldHoldLightsOff(policy));
+
+	// Subsequent lock/unlock cycle works normally
+	auto r = tracker.onSessionChange(SystemSession::Status::Locking, true, policy);
+	QCOMPARE(r.ledAction, SessionStateTracker::LedAction::SwitchOff);
+	r = tracker.onSessionChange(SystemSession::Status::Unlocking, true, policy);
+	QCOMPARE(r.ledAction, SessionStateTracker::LedAction::SwitchOn);
+}
+
+void SessionStateTrackerTest::testMacOSSleepToLockWakeKeepsGrabbingPaused()
+{
+	// Sleep without prior Locking -> wake onto lock screen emits Locking before Resuming/DisplayOn
+	for (const bool keepLightsOnAfterLock : { true, false }) {
+		SessionStateTracker tracker;
+		SessionStateTracker::Policy policy;
+		policy.keepLightsOnAfterLock = keepLightsOnAfterLock;
+		policy.keepLightsOnAfterSuspend = false;
+		policy.keepLightsOnAfterScreenOff = true;
+		policy.pauseGrabbingOnLock = true;
+
+		auto r = tracker.onSessionChange(SystemSession::Status::Sleeping, true, policy);
+		QCOMPARE(r.ledAction, SessionStateTracker::LedAction::SwitchOff);
+		QCOMPARE(r.shouldPauseGrabbing, true);
+
+		// MacOSEventFilter detects locked session on wake and emits Locking before Resuming/DisplayOn
+		r = tracker.onSessionChange(SystemSession::Status::Locking, true, policy);
+		QCOMPARE(r.shouldPauseGrabbing, true);
+
+		r = tracker.onSessionChange(SystemSession::Status::Resuming, true, policy);
+		QCOMPARE(r.shouldPauseGrabbing, true);
+		QCOMPARE(r.ledAction, keepLightsOnAfterLock
+			? SessionStateTracker::LedAction::SwitchOn
+			: SessionStateTracker::LedAction::None);
+
+		r = tracker.onSessionChange(SystemSession::Status::DisplayOn, true, policy);
+		QCOMPARE(r.shouldPauseGrabbing, true);
+
+		r = tracker.onSessionChange(SystemSession::Status::Unlocking, true, policy);
+		QCOMPARE(r.shouldPauseGrabbing, false);
+		QCOMPARE(r.ledAction, keepLightsOnAfterLock
+			? SessionStateTracker::LedAction::None
+			: SessionStateTracker::LedAction::SwitchOn);
+	}
 }
