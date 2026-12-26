@@ -62,7 +62,7 @@ LightpackApplication::LightpackApplication(int &argc, char **argv)
 LightpackApplication::~LightpackApplication()
 {
 	m_isFinalQuit = true;
-	m_needsRestartAfterShutdownCancel = false;
+	m_needsBacklightRestartAfterResume = false;
 
 	for (const auto &filter : m_EventFilters) {
 		if (filter)
@@ -289,6 +289,8 @@ HWND LightpackApplication::getMainWindowHandle() {
 void LightpackApplication::setStatusChanged(Backlight::Status status)
 {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << status;
+	if (m_isFinalQuit)
+		return;
 	m_backlightStatus = status;
 
 	// In ApiPersist mode, we keep the colors left behind by API until the Backlight is restarted by some action
@@ -302,6 +304,8 @@ void LightpackApplication::setStatusChanged(Backlight::Status status)
 void LightpackApplication::setBacklightChanged(Lightpack::Mode mode)
 {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << mode;
+	if (m_isFinalQuit)
+		return;
 	Settings::setLightpackMode(mode);
 	if (!m_noGui && m_settingsWindow)
 		m_settingsWindow->setModeChanged(mode);
@@ -317,6 +321,8 @@ void LightpackApplication::setBacklightChanged(Lightpack::Mode mode)
 void LightpackApplication::setDeviceLockViaAPI(const DeviceLocked::DeviceLockStatus status, const QList<QString>& modules)
 {
 	Q_UNUSED(modules);
+	if (m_isFinalQuit)
+		return;
 	m_deviceLockStatus = status;
 
 	if (m_grabManager == NULL)
@@ -335,7 +341,8 @@ void LightpackApplication::startBacklight()
 	bool isBacklightEnabled = (m_backlightStatus == Backlight::StatusOn || m_backlightStatus == Backlight::StatusDeviceError);
 	bool isCanStart = (isBacklightEnabled && m_deviceLockStatus == DeviceLocked::Unlocked);
 	const SessionStateTracker::Policy sessionPolicy = currentSessionPolicy();
-	m_needsRestartAfterShutdownCancel = false;
+	const bool isCanStartActive = isCanStart && !m_sessionState.isSuspending();
+	m_needsBacklightRestartAfterResume = (isCanStart && m_sessionState.isSuspending());
 	if (isBacklightEnabled) {
 		m_isPreparingForShutdown = false;
 		if (m_sessionState.isEnding()) {
@@ -363,7 +370,7 @@ void LightpackApplication::startBacklight()
 
 	case Lightpack::MoodLampMode:
 		m_grabManager->start(false);
-		m_moodlampManager->start(isCanStart);
+		m_moodlampManager->start(isCanStartActive);
 #ifdef SOUNDVIZ_SUPPORT
 		if (m_soundManager)
 			m_soundManager->start(false);
@@ -375,7 +382,7 @@ void LightpackApplication::startBacklight()
 		m_grabManager->start(false);
 		m_moodlampManager->start(false);
 		if (m_soundManager)
-			m_soundManager->start(isCanStart);
+			m_soundManager->start(isCanStartActive);
 		break;
 #endif
 
@@ -451,12 +458,12 @@ void LightpackApplication::onInteractiveBacklightAction()
 	if (m_isFinalQuit)
 		return;
 	const bool needsDeviceWake = m_isPreparingForShutdown
-		|| m_needsRestartAfterShutdownCancel
+		|| m_needsBacklightRestartAfterResume
 		|| m_sessionState.isEnding()
 		|| m_sessionState.isSuspending()
 		|| m_sessionState.isLightsTurnedOffBySessionChange();
 	m_isPreparingForShutdown = false;
-	m_needsRestartAfterShutdownCancel = false;
+	m_needsBacklightRestartAfterResume = false;
 	m_sessionState.clearSessionPause();
 	if (m_grabManager)
 		m_grabManager->setSessionPaused(false);
@@ -493,11 +500,11 @@ void LightpackApplication::onSessionChange(SystemSession::Status change)
 	{
 		if (m_grabManager)
 			m_grabManager->setSessionPaused(result.shouldPauseGrabbing);
-		if (m_needsRestartAfterShutdownCancel)
+		if (m_needsBacklightRestartAfterResume)
 		{
 			if (!m_sessionState.isSuspending())
 			{
-				m_needsRestartAfterShutdownCancel = false;
+				m_needsBacklightRestartAfterResume = false;
 				if (m_backlightStatus != Backlight::StatusOff)
 					startBacklight();
 			}
@@ -518,11 +525,11 @@ void LightpackApplication::onSessionChange(SystemSession::Status change)
 		if (m_grabManager)
 			m_grabManager->setSessionPaused(result.shouldPauseGrabbing);
 
-		if (m_needsRestartAfterShutdownCancel
+		if (m_needsBacklightRestartAfterResume
 			&& !m_isPreparingForShutdown
 			&& !m_sessionState.isSuspending())
 		{
-			m_needsRestartAfterShutdownCancel = false;
+			m_needsBacklightRestartAfterResume = false;
 			if (m_backlightStatus != Backlight::StatusOff)
 				startBacklight();
 		}
@@ -966,21 +973,40 @@ void LightpackApplication::prepareForShutdown(bool isFinalQuit)
 {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << "isFinalQuit:" << isFinalQuit;
 
+	const bool wasFinalQuit = m_isFinalQuit;
 	if (isFinalQuit) {
 		m_isFinalQuit = true;
-		m_needsRestartAfterShutdownCancel = false;
+		m_needsBacklightRestartAfterResume = false;
 	}
 
 	const bool keepLightsOn = SettingsScope::Settings::isKeepLightsOnAfterExit();
 	if (!isFinalQuit && keepLightsOn)
 		return;
 
-	if (m_isPreparingForShutdown)
+	if (m_isPreparingForShutdown) {
+		if (isFinalQuit && !wasFinalQuit
+			&& m_ledDeviceManager
+			&& m_ledDeviceManagerThread
+			&& m_ledDeviceManagerThread->isRunning())
+		{
+			if (QThread::currentThread() == m_ledDeviceManagerThread) {
+				m_ledDeviceManager->prepareForShutdownSync(!keepLightsOn, 1000, true);
+			} else {
+				QMetaObject::invokeMethod(
+					m_ledDeviceManager,
+					"prepareForShutdownSync",
+					Qt::BlockingQueuedConnection,
+					Q_ARG(bool, !keepLightsOn),
+					Q_ARG(int, 1000),
+					Q_ARG(bool, true));
+			}
+		}
 		return;
+	}
 	m_isPreparingForShutdown = true;
 
 	if (!isFinalQuit) {
-		m_needsRestartAfterShutdownCancel = true;
+		m_needsBacklightRestartAfterResume = true;
 		const auto result = m_sessionState.onSessionChange(
 			SystemSession::Status::Ending,
 			m_backlightStatus != Backlight::StatusOff,
@@ -1004,14 +1030,15 @@ void LightpackApplication::prepareForShutdown(bool isFinalQuit)
 	{
 		const bool shouldSwitchOff = !keepLightsOn;
 		if (QThread::currentThread() == m_ledDeviceManagerThread) {
-			m_ledDeviceManager->prepareForShutdownSync(shouldSwitchOff, 1000);
+			m_ledDeviceManager->prepareForShutdownSync(shouldSwitchOff, 1000, isFinalQuit);
 		} else {
 			QMetaObject::invokeMethod(
 				m_ledDeviceManager,
 				"prepareForShutdownSync",
 				Qt::BlockingQueuedConnection,
 				Q_ARG(bool, shouldSwitchOff),
-				Q_ARG(int, 1000));
+				Q_ARG(int, 1000),
+				Q_ARG(bool, isFinalQuit));
 		}
 	}
 }
@@ -1029,6 +1056,8 @@ void LightpackApplication::commitData(QSessionManager &sessionManager)
 void LightpackApplication::profileSwitch(const QString & configName)
 {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << configName;
+	if (m_isFinalQuit)
+		return;
 	Settings::loadOrCreateProfile(configName);
 }
 
@@ -1053,9 +1082,10 @@ void LightpackApplication::settingsChanged()
 
 	bool isBacklightEnabled = Settings::isBacklightEnabled();
 	bool isCanStart = (isBacklightEnabled && m_deviceLockStatus == DeviceLocked::Unlocked);
-	const bool wasPreparingForShutdown = m_isPreparingForShutdown || m_needsRestartAfterShutdownCancel;
+	const bool wasPreparingForShutdown = m_isPreparingForShutdown || m_needsBacklightRestartAfterResume;
 	const SessionStateTracker::Policy sessionPolicy = currentSessionPolicy();
-	m_needsRestartAfterShutdownCancel = false;
+	const bool isCanStartActive = isCanStart && !m_sessionState.isSuspending();
+	m_needsBacklightRestartAfterResume = (isCanStart && m_sessionState.isSuspending());
 	if (isBacklightEnabled) {
 		m_isPreparingForShutdown = false;
 		if (m_sessionState.isEnding()) {
@@ -1088,13 +1118,13 @@ void LightpackApplication::settingsChanged()
 		m_grabManager->start(false);
 		m_moodlampManager->start(false);
 		if (m_soundManager)
-			m_soundManager->start(isCanStart);
+			m_soundManager->start(isCanStartActive);
 		break;
 #endif
 
 	default:
 		m_grabManager->start(false);
-		m_moodlampManager->start(isCanStart);
+		m_moodlampManager->start(isCanStartActive);
 #ifdef SOUNDVIZ_SUPPORT
 		if (m_soundManager)
 			m_soundManager->start(false);

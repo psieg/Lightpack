@@ -527,3 +527,41 @@ void SessionStateTrackerTest::testMacOSSleepToLockWakeKeepsGrabbingPaused()
 			: SessionStateTracker::LedAction::SwitchOn);
 	}
 }
+
+void SessionStateTrackerTest::testNoteBacklightEnabledWhileSuspendedDoesNotRestoreBeforeWake()
+{
+	SessionStateTracker tracker;
+	SessionStateTracker::Policy policy;
+	policy.keepLightsOnAfterLock = true;
+	policy.keepLightsOnAfterSuspend = true;
+	policy.keepLightsOnAfterScreenOff = true;
+	policy.pauseGrabbingOnLock = false;
+
+	auto r = tracker.onSessionChange(SystemSession::Status::Sleeping, true, policy);
+	QCOMPARE(r.ledAction, SessionStateTracker::LedAction::None);
+	QVERIFY(tracker.isSuspending());
+
+	// Simulate Ending -> EndingCancelled (or startBacklight/settingsChanged) while suspended
+	tracker.noteBacklightEnabledWhileHeldOff();
+	QVERIFY(tracker.isLightsTurnedOffBySessionChange());
+	QVERIFY(tracker.shouldRestoreLightsWhenSessionResumes());
+
+	// Non-wake intervening events while m_isSuspending is still true must NOT emit SwitchOn mid-sleep
+	for (const auto status : {
+		SystemSession::Status::ResumingAutomatic,
+		SystemSession::Status::DisplayDimmed,
+		SystemSession::Status::Locking,
+		SystemSession::Status::DisplayOff })
+	{
+		r = tracker.onSessionChange(status, true, policy);
+		QCOMPARE(r.ledAction, SessionStateTracker::LedAction::None);
+		QVERIFY(tracker.isSuspending());
+		QVERIFY(tracker.isLightsTurnedOffBySessionChange());
+	}
+
+	// Interactive resume clears m_isSuspending and restores LEDs
+	r = tracker.onSessionChange(SystemSession::Status::Resuming, true, policy);
+	QCOMPARE(r.ledAction, SessionStateTracker::LedAction::SwitchOn);
+	QVERIFY(!tracker.isSuspending());
+	QVERIFY(!tracker.isLightsTurnedOffBySessionChange());
+}

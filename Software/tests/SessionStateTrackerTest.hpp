@@ -46,6 +46,7 @@ private Q_SLOTS:
 	void testReissuedSwitchOffAndNoteBacklightEnabledRecordRestoreIntent();
 	void testClearSessionPauseInteractiveRecovery();
 	void testMacOSSleepToLockWakeKeepsGrabbingPaused();
+	void testNoteBacklightEnabledWhileSuspendedDoesNotRestoreBeforeWake();
 };
 
 #endif // SESSIONSTATETRACKERTEST_HPP

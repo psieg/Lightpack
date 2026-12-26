@@ -62,9 +62,10 @@ public:
 		Flushes LED switch-off (if requested or already pending) and closes the
 		device on its worker thread, waiting up to \a timeoutMs total so app exit
 		and OS shutdown notifications do not return while the device is still open
-		or scheduling reconnects.
+		or scheduling reconnects. When \a isFinalQuit is true, latches final quit
+		so late queued wake/recreate events cannot reopen the device during exit.
 	*/
-	Q_INVOKABLE void prepareForShutdownSync(bool switchOff, int timeoutMs = 1000);
+	Q_INVOKABLE void prepareForShutdownSync(bool switchOff, int timeoutMs = 1000, bool isFinalQuit = false);
 
 signals:
 	void openDeviceSuccess(bool isSuccess);
@@ -145,7 +146,7 @@ private:
 
 	void initLedDevice();
 	void switchOffLedsSyncInternal(int timeoutMs);
-	void prepareForSuspendOrShutdownSync(bool switchOff, int timeoutMs, bool isShutdown);
+	void prepareForSuspendOrShutdownSync(bool switchOff, int timeoutMs, bool isShutdown, bool isFinalQuit = false);
 	void connectSignalSlotsLedDevice();
 	void disconnectSignalSlotsLedDevice();
 	void resetCommandState();
@@ -171,6 +172,7 @@ private:
 	bool m_isPreparingForSleep{ false };
 	bool m_isShuttingDown{ false };
 	bool m_isPreparingForShutdown{ false };
+	bool m_isFinalQuit{ false };
 	bool m_isLastCommandCompleted{ true };
 	bool m_asyncIoConfirmed{ false };
 	bool m_isColorsSaved{ false };

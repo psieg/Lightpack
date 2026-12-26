@@ -119,7 +119,7 @@ void LedDeviceManager::init()
 
 void LedDeviceManager::onRecreateTimerTimeout()
 {
-	if (m_isSleeping || m_isPreparingForSleep || m_isShuttingDown || m_isPreparingForShutdown) {
+	if (m_isFinalQuit || m_isSleeping || m_isPreparingForSleep || m_isShuttingDown || m_isPreparingForShutdown) {
 		DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Skipping timer recreate while sleeping or shutting down";
 		return;
 	}
@@ -131,7 +131,7 @@ void LedDeviceManager::recreateLedDevice()
 {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO;
 
-	if (m_isPreparingForSleep || m_isPreparingForShutdown) {
+	if (m_isFinalQuit || m_isPreparingForSleep || m_isPreparingForShutdown) {
 		DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Skipping recreate while preparing for sleep/shutdown";
 		return;
 	}
@@ -149,7 +149,7 @@ void LedDeviceManager::switchOnLeds()
 {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO;
 
-	if (m_isPreparingForSleep || m_isPreparingForShutdown) {
+	if (m_isFinalQuit || m_isPreparingForSleep || m_isPreparingForShutdown) {
 		DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Skipping switchOnLeds while preparing for sleep/shutdown";
 		return;
 	}
@@ -242,24 +242,30 @@ void LedDeviceManager::switchOffLedsSyncInternal(int timeoutMs)
 
 void LedDeviceManager::prepareForSleepSync(bool switchOff, int timeoutMs)
 {
-	prepareForSuspendOrShutdownSync(switchOff, timeoutMs, false);
+	prepareForSuspendOrShutdownSync(switchOff, timeoutMs, false, false);
 }
 
-void LedDeviceManager::prepareForShutdownSync(bool switchOff, int timeoutMs)
+void LedDeviceManager::prepareForShutdownSync(bool switchOff, int timeoutMs, bool isFinalQuit)
 {
-	prepareForSuspendOrShutdownSync(switchOff, timeoutMs, true);
+	prepareForSuspendOrShutdownSync(switchOff, timeoutMs, true, isFinalQuit);
 }
 
-void LedDeviceManager::prepareForSuspendOrShutdownSync(bool switchOff, int timeoutMs, bool isShutdown)
+void LedDeviceManager::prepareForSuspendOrShutdownSync(bool switchOff, int timeoutMs, bool isShutdown, bool isFinalQuit)
 {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << "isShutdown:" << isShutdown
+					<< "isFinalQuit:" << isFinalQuit
 					<< "switchOff:" << switchOff
 					<< "timeoutMs:" << timeoutMs
 					<< "linkState:" << static_cast<int>(m_linkState)
 					<< "isSleeping:" << m_isSleeping
 					<< "isShuttingDown:" << m_isShuttingDown;
 
+	if (isShutdown && isFinalQuit)
+		m_isFinalQuit = true;
+
 	if (m_isPreparingForSleep || m_isPreparingForShutdown)
+		return;
+	if (!isShutdown && m_isFinalQuit)
 		return;
 
 	bool &stateFlag = isShutdown ? m_isShuttingDown : m_isSleeping;
@@ -510,7 +516,7 @@ void LedDeviceManager::ledDeviceOpenDeviceSuccess(bool isSuccess)
 
 	m_consecutiveOpenTimeouts = 0;
 
-	if (m_isSleeping || m_isPreparingForSleep || m_isShuttingDown || m_isPreparingForShutdown
+	if (m_isFinalQuit || m_isSleeping || m_isPreparingForSleep || m_isShuttingDown || m_isPreparingForShutdown
 		|| m_linkState != LinkState::Opening)
 		return;
 
@@ -557,7 +563,7 @@ void LedDeviceManager::handleDeviceFailure()
 
 	emit ioDeviceSuccess(false);
 
-	if (m_isSleeping || m_isPreparingForSleep || m_isShuttingDown || m_isPreparingForShutdown)
+	if (m_isFinalQuit || m_isSleeping || m_isPreparingForSleep || m_isShuttingDown || m_isPreparingForShutdown)
 		return;
 
 	triggerRecreateLedDevice();
@@ -969,6 +975,9 @@ void LedDeviceManager::ledDeviceOpenTimedOut()
 void LedDeviceManager::onSessionChange(SystemSession::Status status)
 {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << "status:" << status;
+
+	if (m_isFinalQuit)
+		return;
 
 	if (status == SystemSession::Status::Sleeping) {
 		if (m_isSleeping || m_isPreparingForSleep || m_isPreparingForShutdown)

@@ -142,7 +142,7 @@ public:
 				result.ledAction = LedAction::SwitchOff;
 			}
 		}
-		else if (m_isLightsTurnedOffBySessionChange)
+		else if (m_isLightsTurnedOffBySessionChange && !m_isSuspending)
 		{
 			m_isLightsTurnedOffBySessionChange = false;
 			if (isBacklightOn && m_shouldRestoreLightsWhenSessionResumes)

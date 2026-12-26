@@ -1500,6 +1500,39 @@ void LedDeviceManagerTest::testPrepareForShutdownSyncFlushesOffClosesAndRecovers
 		QTRY_VERIFY_WITH_TIMEOUT(dev->eventsSnapshot().contains(QStringLiteral("close")), 1000);
 		QVERIFY(!mgr.m_recreateTimer->isActive());
 	}
+
+	// 4. prepareForShutdownSync(..., /*isFinalQuit=*/true) latches m_isFinalQuit so late queued wake/recreate cannot reopen
+	{
+		MockLedDevice *dev = new MockLedDevice();
+		TestableLedDeviceManager mgr(dev);
+		mgr.m_cmdTimeoutMs = 5000;
+
+		QSignalSpy openSpy(&mgr, &LedDeviceManager::openDeviceSuccess);
+		QSignalSpy ioSpy(&mgr, &LedDeviceManager::ioDeviceSuccess);
+		mgr.init();
+		QTRY_VERIFY(openSpy.count() == 1 && ioSpy.count() >= 1
+			&& mgr.m_linkState == LedDeviceManager::LinkState::Ready
+			&& mgr.m_isLastCommandCompleted);
+
+		dev->takeEvents();
+		openSpy.clear();
+		mgr.prepareForShutdownSync(true, 1000, true);
+		QVERIFY(mgr.m_isFinalQuit);
+		QVERIFY(mgr.m_isShuttingDown);
+		QCOMPARE(mgr.m_linkState, LedDeviceManager::LinkState::Closed);
+
+		// Late queued session/recreate/switchOn events must all be ignored
+		mgr.onSessionChange(SystemSession::Status::EndingCancelled);
+		mgr.onSessionChange(SystemSession::Status::Resuming);
+		mgr.onSessionChange(SystemSession::Status::Unlocking);
+		mgr.switchOnLeds();
+		mgr.recreateLedDevice();
+		QCoreApplication::processEvents();
+
+		QCOMPARE(openSpy.count(), 0);
+		QCOMPARE(dev->eventsSnapshot().count(QStringLiteral("open")), 0);
+		QCOMPARE(mgr.m_linkState, LedDeviceManager::LinkState::Closed);
+	}
 }
 
 void LedDeviceManagerTest::testPrepareForSleepAndShutdownEdgeCases()

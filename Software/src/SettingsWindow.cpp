@@ -790,7 +790,7 @@ void SettingsWindow::toggleBacklight()
 		break;
 	}
 
-	if (m_backlightStatus == Backlight::StatusOn)
+	if (m_backlightStatus != Backlight::StatusOff)
 		emit interactiveBacklightAction();
 
 	emit backlightStatusChanged(m_backlightStatus);
@@ -1494,7 +1494,7 @@ void SettingsWindow::onLightpackModes_currentIndexChanged(int index)
 
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << index << sender();
 
-	if (m_backlightStatus == Backlight::StatusOn)
+	if (m_backlightStatus != Backlight::StatusOff)
 		emit interactiveBacklightAction();
 
 	using namespace Lightpack;
