@@ -2,6 +2,7 @@
 
 #include <QtTest>
 #include <QCoreApplication>
+#include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
@@ -16,13 +17,24 @@
 #include <cstdio>
 #include <memory>
 
+#ifdef Q_OS_WIN
+#if !defined NOMINMAX
+#define NOMINMAX
+#endif
+#if !defined WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
 #ifdef Q_OS_LINUX
 #include <QRegularExpression>
 #include <QtSerialPort/QSerialPort>
 #include <algorithm>
 #include <fcntl.h>
 #include <stdlib.h>
-#include <unistd.h>
 #endif
 
 #include "../src/Settings.hpp"
@@ -2776,6 +2788,16 @@ void LedDeviceManagerTest::testSettingsRenameCurrentProfileFailureAndSuccess()
 	const QString caseOnlyPath = Settings::getProfilesPath() + caseOnlyName + QStringLiteral(".ini");
 	const QString missingDestPath = Settings::getProfilesPath() + missingDestName + QStringLiteral(".ini");
 
+	const auto removeSymlinkPath = [&symlinkPath]() {
+#ifdef Q_OS_WIN
+		const QString nativeLink = QDir::toNativeSeparators(symlinkPath);
+		DeleteFileW(reinterpret_cast<LPCWSTR>(nativeLink.utf16()));
+#else
+		::unlink(QFile::encodeName(symlinkPath).constData());
+#endif
+		QFile::remove(symlinkPath);
+	};
+
 	const auto cleanup = qScopeGuard([&]() {
 		if (!prevProfile.isEmpty())
 			Settings::loadOrCreateProfile(prevProfile);
@@ -2783,7 +2805,7 @@ void LedDeviceManagerTest::testSettingsRenameCurrentProfileFailureAndSuccess()
 		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
 		QFile::remove(srcPath);
 		QFile::remove(collisionPath);
-		QFile::remove(symlinkPath);
+		removeSymlinkPath();
 		QFile::remove(destPath);
 		QFile::remove(caseOnlyPath);
 		QFile::remove(missingDestPath);
@@ -2791,7 +2813,7 @@ void LedDeviceManagerTest::testSettingsRenameCurrentProfileFailureAndSuccess()
 
 	QFile::remove(srcPath);
 	QFile::remove(collisionPath);
-	QFile::remove(symlinkPath);
+	removeSymlinkPath();
 	QFile::remove(destPath);
 	QFile::remove(caseOnlyPath);
 	QFile::remove(missingDestPath);
@@ -2818,13 +2840,38 @@ void LedDeviceManagerTest::testSettingsRenameCurrentProfileFailureAndSuccess()
 	QCOMPARE(renameSpy.count(), 0);
 	QCOMPARE(Settings::getCurrentProfileName(), srcName);
 
-	// 3. Symlink target must be rejected when symlinks are supported by the platform
-	if (QFile::link(collisionPath, symlinkPath)) {
+	// 3. Dangling symlink target isolates isPathReparseOrSymlink() (QFileInfo::exists() is false for dangling links)
+	const QString danglingTarget = Settings::getProfilesPath() + QStringLiteral("NonExistentSymlinkTarget.ini");
+	QFile::remove(danglingTarget);
+	bool symlinkCreated = false;
+#ifdef Q_OS_WIN
+	{
+		const QString nativeLink = QDir::toNativeSeparators(symlinkPath);
+		const QString nativeTarget = QDir::toNativeSeparators(danglingTarget);
+#ifndef SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE
+		constexpr DWORD kSymlinkFlags = 0x2;
+#else
+		constexpr DWORD kSymlinkFlags = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
+#endif
+		symlinkCreated = CreateSymbolicLinkW(
+			reinterpret_cast<LPCWSTR>(nativeLink.utf16()),
+			reinterpret_cast<LPCWSTR>(nativeTarget.utf16()),
+			kSymlinkFlags) != FALSE;
+	}
+#else
+	symlinkCreated = (::symlink(
+		QFile::encodeName(danglingTarget).constData(),
+		QFile::encodeName(symlinkPath).constData()) == 0);
+#endif
+	if (symlinkCreated) {
+		QVERIFY(!QFileInfo::exists(symlinkPath));
 		QCOMPARE(Settings::renameCurrentProfile(symlinkName), false);
 		QCOMPARE(renameSpy.count(), 0);
 		QCOMPARE(Settings::getCurrentProfileName(), srcName);
 		QCOMPARE(Settings::getLastProfileName(), srcName);
-		QFile::remove(symlinkPath);
+		Settings::loadOrCreateProfile(symlinkName);
+		QCOMPARE(Settings::getCurrentProfileName(), srcName);
+		removeSymlinkPath();
 	}
 
 	// 4. Valid non-colliding rename succeeds, moves the file, preserves values, and emits signal
@@ -2837,10 +2884,14 @@ void LedDeviceManagerTest::testSettingsRenameCurrentProfileFailureAndSuccess()
 	QVERIFY(!QFileInfo::exists(srcPath));
 	QVERIFY(QFileInfo::exists(destPath));
 
-	// 5. Case-only rename: must either succeed cleanly or return false without retiring/corrupting active profile
+	// 5. Case-only rename: must succeed on case-sensitive filesystems, and either succeed or leave profile intact on case-insensitive ones
+	const bool isCaseSensitiveFs = !QFileInfo::exists(caseOnlyPath);
 	QString activeName = destName;
 	QString activePath = destPath;
-	if (Settings::renameCurrentProfile(caseOnlyName)) {
+	const bool caseRenamed = Settings::renameCurrentProfile(caseOnlyName);
+	if (isCaseSensitiveFs)
+		QCOMPARE(caseRenamed, true);
+	if (caseRenamed) {
 		QCOMPARE(renameSpy.count(), 1);
 		QCOMPARE(renameSpy.takeFirst().at(0).toString(), caseOnlyName);
 		activeName = caseOnlyName;
@@ -2892,6 +2943,7 @@ void LedDeviceManagerTest::testSettingsCrossThreadMigrateProfileCoordinates()
 		expectedOrigin = primary->geometry().topLeft();
 		expectedDpr = primary->devicePixelRatio();
 	}
+	Q_UNUSED(expectedDpr);
 	const QPoint expectedDefaultPos = Settings::getDefaultPosition(0);
 	const QPoint physicalPos = expectedOrigin + QPoint(100, 200);
 	const QSize physicalSize(150, 150);

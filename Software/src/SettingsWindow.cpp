@@ -1774,7 +1774,7 @@ void SettingsWindow::profileSwitch(const QString & configName)
 }
 
 void SettingsWindow::handleProfileLoaded(const QString &configName) {
-	const QString activeProfile = Settings::isProfileLoaded() ? Settings::getCurrentProfileName() : QString();
+	const QString activeProfile = Settings::getCurrentProfileNameIfLoaded();
 	this->labelProfile->setText(tr("Profile: %1").arg(activeProfile.isEmpty() ? configName : activeProfile));
 	updateUiFromSettings();
 }

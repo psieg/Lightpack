@@ -82,6 +82,7 @@ public:
 	static QThread *currentProfileThread();
 
 	static QString getCurrentProfileName();
+	static QString getCurrentProfileNameIfLoaded();
 	/*!
 		\see SettingsScope#Settings#getProfilesPath()
 		\return QString path to current profile, or an empty QString if no profile is loaded

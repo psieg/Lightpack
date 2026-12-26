@@ -823,21 +823,26 @@ void Settings::loadOrCreateProfile(const QString & profileName)
 			&& normalizedCurrent.compare(normalizedNew) == 0)
 			return; //nothing to change, profile is already loaded
 
-		if (isPathReparseOrSymlink(profileNewPath)
-			|| (!currentProfileFileName.isEmpty() && isPathReparseOrSymlink(currentProfileFileName)))
+		if (isPathReparseOrSymlink(profileNewPath))
 		{
-			qWarning() << Q_FUNC_INFO << "Refusing to load or copy symlink/reparse profile:"
-					   << currentProfileFileName << "->" << profileNewPath;
+			qWarning() << Q_FUNC_INFO << "Refusing to load symlink/reparse profile:" << profileNewPath;
 			return;
 		}
 
 		if (!currentProfileFileName.isEmpty())
 		{
-			m_currentProfile->sync();
+			if (isPathReparseOrSymlink(currentProfileFileName))
+			{
+				qWarning() << Q_FUNC_INFO << "Skipping sync/copy for symlink/reparse current profile:" << currentProfileFileName;
+			}
+			else
+			{
+				m_currentProfile->sync();
 
-			// Copy current settings to new one
-			if (normalizedCurrent != normalizedNew)
-				QFile::copy(currentProfileFileName, profileNewPath);
+				// Copy current settings to new one
+				if (normalizedCurrent != normalizedNew)
+					QFile::copy(currentProfileFileName, profileNewPath);
+			}
 
 			retireSettings(m_currentProfile);
 		}
@@ -972,6 +977,14 @@ QString Settings::getCurrentProfileName()
 		return QString();
 	}
 
+	return QFileInfo(m_currentProfile->fileName()).completeBaseName();
+}
+
+QString Settings::getCurrentProfileNameIfLoaded()
+{
+	QMutexLocker locker(&m_mutex);
+	if (m_currentProfile == nullptr)
+		return QString();
 	return QFileInfo(m_currentProfile->fileName()).completeBaseName();
 }
 
