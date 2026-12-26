@@ -77,11 +77,13 @@ struct WindowsSoundManager::CaptureSession
 	uint64_t generation{ 0 };
 	std::mutex ownerMutex;
 	WindowsSoundManager* owner{ nullptr };
+	std::atomic<bool> detached{ false };
 };
 
 namespace
 {
 	using SampleFormat = WindowsSoundManagerPolicy::SampleFormat;
+	std::atomic<int> g_orphanedCaptureThreads{ 0 };
 
 	// Define GUIDs locally instead of including <initguid.h> to avoid LNK2005 collisions.
 	const PROPERTYKEY kPkeyDeviceFriendlyName = {
@@ -235,7 +237,7 @@ namespace
 			client.reset();
 		}
 
-		void attach(IMMDeviceEnumerator* enumPtr, EDataFlow flow, HANDLE reopenEvent)
+		void attach(IMMDeviceEnumerator* enumPtr, EDataFlow flow, HANDLE reopenEvent, bool allowLog = true)
 		{
 			if (registered && enumerator == enumPtr && targetFlow == flow)
 				return;
@@ -249,7 +251,7 @@ namespace
 				targetFlow = flow;
 				client = std::move(newClient);
 				registered = true;
-			} else {
+			} else if (allowLog) {
 				qWarning() << Q_FUNC_INFO << "RegisterEndpointNotificationCallback failed:" << formatHr(hr);
 			}
 		}
@@ -280,7 +282,7 @@ namespace
 		return WindowsSoundManagerPolicy::detectSampleFormat(desc);
 	}
 
-	ComPtr<IMMDeviceEnumerator> createEnumerator()
+	ComPtr<IMMDeviceEnumerator> createEnumerator(bool allowLog = true)
 	{
 		IMMDeviceEnumerator* rawEnumerator = nullptr;
 		const HRESULT hr = CoCreateInstance(
@@ -290,7 +292,8 @@ namespace
 			__uuidof(IMMDeviceEnumerator),
 			reinterpret_cast<void**>(&rawEnumerator));
 		if (FAILED(hr) || !rawEnumerator) {
-			qCritical() << Q_FUNC_INFO << "CoCreateInstance(MMDeviceEnumerator) failed:" << formatHr(hr);
+			if (allowLog)
+				qCritical() << Q_FUNC_INFO << "CoCreateInstance(MMDeviceEnumerator) failed:" << formatHr(hr);
 			return nullptr;
 		}
 		return ComPtr<IMMDeviceEnumerator>(rawEnumerator);
@@ -439,7 +442,7 @@ void WindowsSoundManager::populateDeviceList(QList<SoundManagerDeviceInfo>& devi
 	}
 }
 
-void WindowsSoundManager::stopCapture()
+void WindowsSoundManager::stopCapture(unsigned long joinTimeoutMs)
 {
 	++m_captureGeneration;
 	m_timer.stop();
@@ -455,15 +458,27 @@ void WindowsSoundManager::stopCapture()
 	}
 
 	if (m_captureThread.joinable()) {
-		constexpr DWORD kJoinTimeoutMs = 1000;
 		const bool exited = (session && session->doneEvent)
-			? (WaitForSingleObject(static_cast<HANDLE>(session->doneEvent), kJoinTimeoutMs) == WAIT_OBJECT_0)
+			? (WaitForSingleObject(static_cast<HANDLE>(session->doneEvent), static_cast<DWORD>(joinTimeoutMs)) == WAIT_OBJECT_0)
 			: false;
 		if (exited) {
 			m_captureThread.join();
 		} else {
 			qWarning() << Q_FUNC_INFO << "WASAPI capture thread did not stop within"
-					   << kJoinTimeoutMs << "ms; detaching orphaned session";
+					   << joinTimeoutMs << "ms; detaching orphaned session";
+			if (session) {
+				// Increment before flipping detached so DoneEventGuard cannot underflow if
+				// the thread finishes concurrently with detach().
+				g_orphanedCaptureThreads.fetch_add(1, std::memory_order_acq_rel);
+				session->detached.store(true, std::memory_order_release);
+				if (session->doneEvent
+					&& WaitForSingleObject(static_cast<HANDLE>(session->doneEvent), 0) == WAIT_OBJECT_0)
+				{
+					// Thread exited right as we detached; try to claim the decrement if DoneEventGuard missed it.
+					if (session->detached.exchange(false, std::memory_order_acq_rel))
+						g_orphanedCaptureThreads.fetch_sub(1, std::memory_order_acq_rel);
+				}
+			}
 			m_captureThread.detach();
 		}
 	}
@@ -522,13 +537,16 @@ void WindowsSoundManager::captureThreadMain(
 	// stopCapture() can wait with a bounded timeout before joining or detaching.
 	struct DoneEventGuard
 	{
+		std::shared_ptr<CaptureSession>& session;
 		HANDLE handle;
 		~DoneEventGuard()
 		{
 			if (handle)
 				SetEvent(handle);
+			if (session && session->detached.exchange(false, std::memory_order_acq_rel))
+				g_orphanedCaptureThreads.fetch_sub(1, std::memory_order_acq_rel);
 		}
-	} doneGuard{ doneEvent };
+	} doneGuard{ session, doneEvent };
 
 	bool signaledReady = false;
 	auto signalReady = [&readyPromise, &signaledReady](bool ok, unsigned int sampleRate = 0) {
@@ -579,10 +597,16 @@ void WindowsSoundManager::captureThreadMain(
 	auto isStopSignaled = [stopEvent]() -> bool {
 		return !stopEvent || WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0;
 	};
+	// Suppress Qt logging once stop is signaled so an orphaned detached thread
+	// never races on LogWriter::g_logWriter or destroyed Qt statics during exit.
+	auto canLog = [&isStopSignaled]() -> bool {
+		return !isStopSignaled();
+	};
 
 	ScopedComInit com(COINIT_MULTITHREADED);
 	if (!com.ok()) {
-		qCritical() << Q_FUNC_INFO << "CoInitializeEx(MTA) failed:" << formatHr(com.hr);
+		if (canLog())
+			qCritical() << Q_FUNC_INFO << "CoInitializeEx(MTA) failed:" << formatHr(com.hr);
 		signalReady(false);
 		return;
 	}
@@ -593,7 +617,7 @@ void WindowsSoundManager::captureThreadMain(
 	auto ensureEnumerator = [&]() -> bool {
 		if (enumerator)
 			return true;
-		enumerator = createEnumerator();
+		enumerator = createEnumerator(canLog());
 		return enumerator != nullptr;
 	};
 
@@ -614,6 +638,11 @@ void WindowsSoundManager::captureThreadMain(
 		if (isStopSignaled() || !ensureEnumerator())
 			return false;
 
+		// Attach default-device notifications BEFORE GetDefaultAudioEndpoint() so a
+		// default-device switch while Activate/Initialize/Start is in flight is not missed.
+		if (useDef)
+			notificationReg.attach(enumerator.get(), loopback ? eRender : eCapture, reopenEvent, canLog());
+
 		IMMDevice* rawDevice = nullptr;
 		HRESULT hr = E_FAIL;
 		if (useDef) {
@@ -629,14 +658,16 @@ void WindowsSoundManager::captureThreadMain(
 			DWORD state = 0;
 			hr = device->GetState(&state);
 			if (FAILED(hr) || state != DEVICE_STATE_ACTIVE) {
-				qWarning() << Q_FUNC_INFO << "Selected WASAPI device is not active (state:" << state << "hr:" << formatHr(hr) << ")";
+				if (canLog())
+					qWarning() << Q_FUNC_INFO << "Selected WASAPI device is not active (state:" << state << "hr:" << formatHr(hr) << ")";
 				return false;
 			}
 
 			IMMEndpoint* rawEndpoint = nullptr;
 			hr = device->QueryInterface(__uuidof(IMMEndpoint), reinterpret_cast<void**>(&rawEndpoint));
 			if (FAILED(hr) || !rawEndpoint) {
-				qWarning() << Q_FUNC_INFO << "QueryInterface(IMMEndpoint) failed:" << formatHr(hr);
+				if (canLog())
+					qWarning() << Q_FUNC_INFO << "QueryInterface(IMMEndpoint) failed:" << formatHr(hr);
 				return false;
 			}
 			ComPtr<IMMEndpoint> endpoint(rawEndpoint);
@@ -645,7 +676,8 @@ void WindowsSoundManager::captureThreadMain(
 			hr = endpoint->GetDataFlow(&flow);
 			const EDataFlow expectedFlow = loopback ? eRender : eCapture;
 			if (FAILED(hr) || flow != expectedFlow) {
-				qWarning() << Q_FUNC_INFO << "Selected WASAPI endpoint flow mismatch (expected:" << expectedFlow << "actual:" << flow << "hr:" << formatHr(hr) << ")";
+				if (canLog())
+					qWarning() << Q_FUNC_INFO << "Selected WASAPI endpoint flow mismatch (expected:" << expectedFlow << "actual:" << flow << "hr:" << formatHr(hr) << ")";
 				return false;
 			}
 		}
@@ -667,7 +699,8 @@ void WindowsSoundManager::captureThreadMain(
 
 		const SampleFormat sampleFormat = detectSampleFormat(mixFormat.get());
 		if (sampleFormat == SampleFormat::Unknown) {
-			qWarning() << Q_FUNC_INFO << "Unsupported WASAPI mix format tag:" << mixFormat->wFormatTag << "bits:" << mixFormat->wBitsPerSample;
+			if (canLog())
+				qWarning() << Q_FUNC_INFO << "Unsupported WASAPI mix format tag:" << mixFormat->wFormatTag << "bits:" << mixFormat->wBitsPerSample;
 			return false;
 		}
 
@@ -676,14 +709,16 @@ void WindowsSoundManager::captureThreadMain(
 		const DWORD streamFlags = loopback ? AUDCLNT_STREAMFLAGS_LOOPBACK : 0;
 		hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, streamFlags, kBufferDuration, 0, mixFormat.get(), nullptr);
 		if (FAILED(hr)) {
-			qWarning() << Q_FUNC_INFO << "IAudioClient::Initialize failed:" << formatHr(hr);
+			if (canLog())
+				qWarning() << Q_FUNC_INFO << "IAudioClient::Initialize failed:" << formatHr(hr);
 			return false;
 		}
 
 		IAudioCaptureClient* rawCaptureClient = nullptr;
 		hr = client->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void**>(&rawCaptureClient));
 		if (FAILED(hr) || !rawCaptureClient) {
-			qWarning() << Q_FUNC_INFO << "IAudioClient::GetService(IAudioCaptureClient) failed:" << formatHr(hr);
+			if (canLog())
+				qWarning() << Q_FUNC_INFO << "IAudioClient::GetService(IAudioCaptureClient) failed:" << formatHr(hr);
 			return false;
 		}
 		ComPtr<IAudioCaptureClient> captureClient(rawCaptureClient);
@@ -693,17 +728,13 @@ void WindowsSoundManager::captureThreadMain(
 
 		hr = client->Start();
 		if (FAILED(hr)) {
-			qWarning() << Q_FUNC_INFO << "IAudioClient::Start failed:" << formatHr(hr);
+			if (canLog())
+				qWarning() << Q_FUNC_INFO << "IAudioClient::Start failed:" << formatHr(hr);
 			return false;
 		}
 
-		// Track default-device changes for whichever endpoint mode is actively open
-		// (including fallback default-output loopback when a pinned device is absent).
-		if (useDef) {
-			notificationReg.attach(enumerator.get(), loopback ? eRender : eCapture, reopenEvent);
-		} else {
+		if (!useDef)
 			notificationReg.reset();
-		}
 
 		outClient = std::move(client);
 		outCaptureClient = std::move(captureClient);
@@ -724,7 +755,7 @@ void WindowsSoundManager::captureThreadMain(
 			return true;
 		}
 		if (!useDefault) {
-			if (!loggedFallbackWarning) {
+			if (!loggedFallbackWarning && canLog()) {
 				qWarning() << Q_FUNC_INFO << "Failed to open selected WASAPI device - falling back to default output (loopback)";
 				loggedFallbackWarning = true;
 			}
@@ -745,11 +776,13 @@ void WindowsSoundManager::captureThreadMain(
 	}
 
 	unsigned int lastNotifiedSampleRate = static_cast<unsigned int>(mixFormat->nSamplesPerSec);
-	DEBUG_LOW_LEVEL << Q_FUNC_INFO << "WASAPI sample rate:" << lastNotifiedSampleRate << "chans:" << mixFormat->nChannels;
+	if (canLog())
+		DEBUG_LOW_LEVEL << Q_FUNC_INFO << "WASAPI sample rate:" << lastNotifiedSampleRate << "chans:" << mixFormat->nChannels;
 	signalReady(true, lastNotifiedSampleRate);
 
 	int consecutiveFailures = 0;
 	bool timerPausedForRecovery = false;
+	ULONGLONG lastReopenResetTick = 0;
 
 	while (!isStopSignaled()) {
 		const WORD channels = mixFormat->nChannels;
@@ -766,12 +799,14 @@ void WindowsSoundManager::captureThreadMain(
 				break;
 			}
 			if (waitRes == WAIT_OBJECT_0 + 1) {
-				DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Default WASAPI device changed; reopening capture stream";
+				if (canLog())
+					DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Default WASAPI device changed; reopening capture stream";
 				reopenRequested = true;
 				break;
 			}
 			if (waitRes == WAIT_FAILED) {
-				qCritical() << Q_FUNC_INFO << "WaitForMultipleObjects failed:" << GetLastError();
+				if (canLog())
+					qCritical() << Q_FUNC_INFO << "WaitForMultipleObjects failed:" << GetLastError();
 				audioClient->Stop();
 				captureClient.reset();
 				audioClient.reset();
@@ -787,7 +822,8 @@ void WindowsSoundManager::captureThreadMain(
 			UINT32 packetFrames = 0;
 			HRESULT hr = captureClient->GetNextPacketSize(&packetFrames);
 			if (FAILED(hr)) {
-				qWarning() << Q_FUNC_INFO << "GetNextPacketSize failed:" << formatHr(hr);
+				if (canLog())
+					qWarning() << Q_FUNC_INFO << "GetNextPacketSize failed:" << formatHr(hr);
 				captureError = true;
 				lastErrorHr = static_cast<uint32_t>(hr);
 				break;
@@ -801,7 +837,8 @@ void WindowsSoundManager::captureThreadMain(
 				if (hr == AUDCLNT_S_BUFFER_EMPTY)
 					break;
 				if (FAILED(hr)) {
-					qWarning() << Q_FUNC_INFO << "GetBuffer failed:" << formatHr(hr);
+					if (canLog())
+						qWarning() << Q_FUNC_INFO << "GetBuffer failed:" << formatHr(hr);
 					captureError = true;
 					lastErrorHr = static_cast<uint32_t>(hr);
 					break;
@@ -821,7 +858,8 @@ void WindowsSoundManager::captureThreadMain(
 
 				hr = captureClient->ReleaseBuffer(numFrames);
 				if (FAILED(hr)) {
-					qWarning() << Q_FUNC_INFO << "ReleaseBuffer failed:" << formatHr(hr);
+					if (canLog())
+						qWarning() << Q_FUNC_INFO << "ReleaseBuffer failed:" << formatHr(hr);
 					captureError = true;
 					lastErrorHr = static_cast<uint32_t>(hr);
 					break;
@@ -829,7 +867,8 @@ void WindowsSoundManager::captureThreadMain(
 
 				hr = captureClient->GetNextPacketSize(&packetFrames);
 				if (FAILED(hr)) {
-					qWarning() << Q_FUNC_INFO << "GetNextPacketSize failed:" << formatHr(hr);
+					if (canLog())
+						qWarning() << Q_FUNC_INFO << "GetNextPacketSize failed:" << formatHr(hr);
 					captureError = true;
 					lastErrorHr = static_cast<uint32_t>(hr);
 					break;
@@ -893,10 +932,18 @@ void WindowsSoundManager::captureThreadMain(
 				const DWORD backoffWait = WaitForMultipleObjects(2, waitHandles, FALSE, delayMs);
 				if (backoffWait == WAIT_OBJECT_0)
 					break;
-				if (backoffWait == WAIT_OBJECT_0 + 1)
-					consecutiveFailures = 0;
+				if (backoffWait == WAIT_OBJECT_0 + 1) {
+					const ULONGLONG nowTick = GetTickCount64();
+					if (lastReopenResetTick == 0
+						|| WindowsSoundManagerPolicy::shouldResetFailureCount(static_cast<uint64_t>(nowTick - lastReopenResetTick)))
+					{
+						consecutiveFailures = 0;
+						lastReopenResetTick = nowTick;
+					}
+				}
 				if (backoffWait == WAIT_FAILED) {
-					qCritical() << Q_FUNC_INFO << "WaitForMultipleObjects(backoff) failed:" << GetLastError();
+					if (canLog())
+						qCritical() << Q_FUNC_INFO << "WaitForMultipleObjects(backoff) failed:" << GetLastError();
 					resetEnumerator();
 					return;
 				}
@@ -909,7 +956,8 @@ void WindowsSoundManager::captureThreadMain(
 					consecutiveFailures = 1;
 				const unsigned int newRate = static_cast<unsigned int>(mixFormat->nSamplesPerSec);
 				if (timerPausedForRecovery || newRate != lastNotifiedSampleRate) {
-					DEBUG_LOW_LEVEL << Q_FUNC_INFO << "WASAPI stream reopened; sample rate:" << newRate << "chans:" << mixFormat->nChannels;
+					if (canLog())
+						DEBUG_LOW_LEVEL << Q_FUNC_INFO << "WASAPI stream reopened; sample rate:" << newRate << "chans:" << mixFormat->nChannels;
 					postCaptureState(true, newRate);
 					lastNotifiedSampleRate = newRate;
 				}
@@ -943,6 +991,12 @@ void WindowsSoundManager::start(bool isEnabled)
 				m_isEnabled = false;
 				return;
 			}
+		}
+
+		if (g_orphanedCaptureThreads.load(std::memory_order_acquire) > 0) {
+			qWarning() << Q_FUNC_INFO << "Previous WASAPI capture thread is still exiting; deferring restart";
+			m_isEnabled = false;
+			return;
 		}
 
 		const WindowsSoundManagerPolicy::ParsedDeviceId parsed =
@@ -986,7 +1040,7 @@ void WindowsSoundManager::start(bool isEnabled)
 
 		if (readyFuture.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
 			qWarning() << Q_FUNC_INFO << "Timed out waiting for WASAPI capture thread initialization";
-			stopCapture();
+			stopCapture(250);
 			setSampleRate(SoundVisualizerBase::kDefaultSampleRateHz);
 			m_isEnabled = false;
 			return;

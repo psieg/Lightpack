@@ -607,6 +607,7 @@ void SoundVisualizerTest::testTwinPeaksClearResetsPeakStateAndSanitizesNonFinite
 	}
 
 	// PrismatikSoundVisualizer must clamp huge finite magnitudes without float->int overflow UB
+	// and ignore NaN / Inf bins cleanly.
 	{
 		auto prismatik = createPrismatikVisualizer();
 		QVERIFY(prismatik != nullptr);
@@ -617,6 +618,14 @@ void SoundVisualizerTest::testTwinPeaksClearResetsPeakStateAndSanitizesNonFinite
 		hugeFft[100] = std::numeric_limits<float>::infinity();
 		QList<QRgb> pColors(kNumLeds, 0);
 		QVERIFY(prismatik->visualize(hugeFft.data(), hugeFft.size(), pColors, 44100u));
+		int brightCount = 0;
+		for (QRgb px : pColors) {
+			if (px == qRgb(255, 255, 255))
+				++brightCount;
+			else
+				QCOMPARE(px, qRgb(0, 0, 0));
+		}
+		QCOMPARE(brightCount, 1);
 	}
 
 	// Decay step must never push m_previousPeak below currentPeak

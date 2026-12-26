@@ -69,7 +69,7 @@ private:
 	};
 
 	std::vector<WasapiDevice> enumerateDevices() const;
-	void stopCapture();
+	void stopCapture(unsigned long joinTimeoutMs = 1000);
 	void onCaptureStateChanged(uint64_t generation, bool active, unsigned int sampleRate);
 	void onCaptureThreadExited(uint64_t generation);
 	static void captureThreadMain(
