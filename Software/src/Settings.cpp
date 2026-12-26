@@ -131,6 +131,92 @@ void retireSettings(QSettings *&slot)
 	}
 }
 
+struct ScreenEntry
+{
+	QString name;
+	QRect geometry;
+	qreal dpr{ 1.0 };
+};
+
+struct ScreenSnapshot
+{
+	bool hasPrimary{ false };
+	QRect primaryGeometry{ 0, 0, 1920, 1080 };
+	qreal primaryDpr{ 1.0 };
+	QList<ScreenEntry> screens;
+};
+
+// Leaf mutex (never locks Settings::m_mutex) protecting cached screen geometry for worker threads.
+QMutex &screenSnapshotMutex()
+{
+	static QMutex mutex;
+	return mutex;
+}
+
+ScreenSnapshot &cachedScreenSnapshot()
+{
+	static ScreenSnapshot snapshot;
+	return snapshot;
+}
+
+bool isOnGuiThread()
+{
+	return QGuiApplication::instance() != nullptr
+		&& QThread::currentThread() == QGuiApplication::instance()->thread();
+}
+
+ScreenSnapshot captureScreenSnapshotOnGuiThread()
+{
+	ScreenSnapshot snap;
+	const QList<QScreen *> screens = QGuiApplication::screens();
+	snap.screens.reserve(screens.size());
+	for (QScreen *s : screens) {
+		if (s == nullptr)
+			continue;
+		snap.screens.append({ s->name(), s->geometry(), s->devicePixelRatio() });
+	}
+	if (QScreen *primary = QGuiApplication::primaryScreen()) {
+		snap.hasPrimary = true;
+		snap.primaryGeometry = primary->geometry();
+		snap.primaryDpr = primary->devicePixelRatio();
+	}
+	{
+		QMutexLocker locker(&screenSnapshotMutex());
+		cachedScreenSnapshot() = snap;
+	}
+	return snap;
+}
+
+ScreenSnapshot getScreenSnapshot()
+{
+	if (isOnGuiThread())
+		return captureScreenSnapshotOnGuiThread();
+	QMutexLocker locker(&screenSnapshotMutex());
+	return cachedScreenSnapshot();
+}
+
+void installScreenSnapshotHooks(SettingsScope::Settings *singleton)
+{
+	if (!isOnGuiThread() || singleton == nullptr)
+		return;
+
+	static bool hooked = false;
+	if (hooked)
+		return;
+	if (auto *guiApp = qobject_cast<QGuiApplication *>(QCoreApplication::instance())) {
+		hooked = true;
+		QObject::connect(guiApp, &QGuiApplication::screenAdded, singleton, [](QScreen *) {
+			captureScreenSnapshotOnGuiThread();
+		});
+		QObject::connect(guiApp, &QGuiApplication::screenRemoved, singleton, [](QScreen *) {
+			captureScreenSnapshotOnGuiThread();
+		});
+		QObject::connect(guiApp, &QGuiApplication::primaryScreenChanged, singleton, [](QScreen *) {
+			captureScreenSnapshotOnGuiThread();
+		});
+	}
+}
+
 void setNewOptionLocked(QSettings *settings, const QString &name, const QVariant &value, bool isForceSetOption)
 {
 	if (settings == nullptr)
@@ -432,6 +518,11 @@ bool Settings::Initialize( const QString & applicationDirPath, bool isDebugLevel
 {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO;
 
+	if (isOnGuiThread()) {
+		captureScreenSnapshotOnGuiThread();
+		installScreenSnapshotHooks(m_this);
+	}
+
 	if(!m_configDirPath.isEmpty())
 		return true;
 
@@ -697,83 +788,111 @@ void Settings::loadOrCreateProfile(const QString & profileName)
 		return;
 	}
 
-	QMutexLocker locker(&m_mutex);
-	QString currentProfileFileName;
-	if (m_currentProfile != NULL)
-		currentProfileFileName = m_currentProfile->fileName();
-
-	const QString profileNewPath = QStringLiteral("%1%2.ini").arg(getProfilesPath(), profileName);
-
-	if (!currentProfileFileName.isEmpty()
-		&& currentProfileFileName.compare(profileNewPath) == 0)
-		return; //nothing to change, profile is already loaded
-
-	if (!currentProfileFileName.isEmpty())
+	QString initedProfileName;
 	{
-		m_currentProfile->sync();
+		QMutexLocker locker(&m_mutex);
+		QString currentProfileFileName;
+		if (m_currentProfile != NULL)
+			currentProfileFileName = m_currentProfile->fileName();
 
-		// Copy current settings to new one
-		if (currentProfileFileName != profileNewPath)
-			QFile::copy(currentProfileFileName, profileNewPath);
+		const QString profileNewPath = QStringLiteral("%1%2.ini").arg(getProfilesPath(), profileName);
 
-		retireSettings(m_currentProfile);
-	}
+		if (!currentProfileFileName.isEmpty()
+			&& currentProfileFileName.compare(profileNewPath) == 0)
+			return; //nothing to change, profile is already loaded
 
-	m_currentProfile = createSynchronizedSettings(profileNewPath, &m_mutex, settingsOwnerThread(m_this), true);
+		if (!currentProfileFileName.isEmpty())
+		{
+			m_currentProfile->sync();
 
-	locker.unlock();
-	initCurrentProfile(false);
-	locker.relock();
+			// Copy current settings to new one
+			if (currentProfileFileName != profileNewPath)
+				QFile::copy(currentProfileFileName, profileNewPath);
 
-	if (m_currentProfile != nullptr)
+			retireSettings(m_currentProfile);
+		}
+
+		SynchronizedSettings *newProfile = createSynchronizedSettings(
+			profileNewPath, &m_mutex, settingsOwnerThread(m_this), true);
+		populateProfileDefaultsLocked(newProfile, false);
+		m_currentProfile = newProfile;
+
 		DEBUG_LOW_LEVEL << "Settings file:" << m_currentProfile->fileName();
 
-	if (m_mainConfig != nullptr)
-		m_mainConfig->setValue(Main::Key::ProfileLast, profileName);
-	locker.unlock();
+		if (m_mainConfig != nullptr)
+			m_mainConfig->setValue(Main::Key::ProfileLast, profileName);
+
+		initedProfileName = QFileInfo(m_currentProfile->fileName()).completeBaseName();
+	}
+
+	if (!initedProfileName.isEmpty() && m_this != nullptr)
+		emit m_this->currentProfileInited(initedProfileName);
 }
 
-void Settings::renameCurrentProfile(const QString & profileName)
+bool Settings::renameCurrentProfile(const QString & profileName)
 {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << "from" << getCurrentProfileName() << "to" << profileName;
 
 	if (!isValidProfileName(profileName))
 	{
 		qWarning() << Q_FUNC_INFO << "Rejected invalid profile name:" << profileName;
-		return;
+		return false;
 	}
 
-	QMutexLocker locker(&m_mutex);
-
-	if (m_currentProfile == NULL)
+	bool renamed = false;
 	{
-		qWarning() << "void Settings::renameCurrentConfig(): fail, m_currentProfile not initialized";
-		return;
-	}
+		QMutexLocker locker(&m_mutex);
 
-	// Copy current settings to new one
-	QString profilesDir = QFileInfo( m_currentProfile->fileName() ).absoluteDir().absolutePath();
-	QString profileNewPath = QStringLiteral("%1/%2.ini").arg(profilesDir, profileName);
+		if (m_currentProfile == NULL)
+		{
+			qWarning() << Q_FUNC_INFO << "fail, m_currentProfile not initialized";
+			return false;
+		}
 
-	if (m_currentProfile->fileName() != profileNewPath)
-	{
+		const QString oldPath = m_currentProfile->fileName();
+		const QString profileNewPath = QFileInfo(oldPath).absoluteDir().filePath(profileName + QStringLiteral(".ini"));
+
+		if (oldPath == profileNewPath)
+		{
+			m_currentProfile->sync();
+			return true;
+		}
+
+		if (isPathReparseOrSymlink(oldPath) || isPathReparseOrSymlink(profileNewPath))
+		{
+			qWarning() << Q_FUNC_INFO << "Refusing to rename symlink/reparse profile:" << oldPath << "->" << profileNewPath;
+			return false;
+		}
+
+		if (QFileInfo::exists(profileNewPath) && QFileInfo(oldPath) != QFileInfo(profileNewPath))
+		{
+			qWarning() << Q_FUNC_INFO << "Cannot rename profile to" << profileNewPath << "- target already exists";
+			return false;
+		}
+
 		m_currentProfile->sync();
-		QFile::rename(m_currentProfile->fileName(), profileNewPath);
+		if (!QFile::rename(oldPath, profileNewPath))
+		{
+			qWarning() << Q_FUNC_INFO << "QFile::rename failed from" << oldPath << "to" << profileNewPath;
+			return false;
+		}
 
 		retireSettings(m_currentProfile);
 
-		// Update m_currentProfile point to new QSettings with configName
-		m_currentProfile = createSynchronizedSettings(QStringLiteral("%1%2.ini").arg(getProfilesPath(), profileName), &m_mutex, settingsOwnerThread(m_this), false);
+		// Update m_currentProfile to point to the renamed INI file
+		m_currentProfile = createSynchronizedSettings(profileNewPath, &m_mutex, settingsOwnerThread(m_this), false);
+		m_currentProfile->sync();
 
 		DEBUG_LOW_LEVEL << "Settings file renamed:" << m_currentProfile->fileName();
 
 		if (m_mainConfig != nullptr)
 			m_mainConfig->setValue(Main::Key::ProfileLast, profileName);
+		renamed = true;
 	}
 
-	m_currentProfile->sync();
-	locker.unlock();
-	emit m_this->currentProfileNameChanged(profileName);
+	if (renamed && m_this != nullptr)
+		emit m_this->currentProfileNameChanged(profileName);
+	return true;
 }
 
 void Settings::removeCurrentProfile()
@@ -875,7 +994,8 @@ QPoint Settings::getDefaultPosition(int ledIndex)
 		return QPoint(x, 0);
 	}
 
-	QRect screen = QGuiApplication::primaryScreen()->geometry();
+	const ScreenSnapshot snap = getScreenSnapshot();
+	const QRect screen = snap.primaryGeometry;
 
 	int ledsCountDiv2 = MaximumNumberOfLeds::Default / 2;
 
@@ -2386,57 +2506,57 @@ void Settings::setAutoUpdatingVersion(const QString & version) {
 //
 //	Check and/or initialize settings
 //
-void Settings::initCurrentProfile(bool isResetDefault)
+void Settings::populateProfileDefaultsLocked(QSettings *profile, bool isResetDefault)
 {
-	DEBUG_LOW_LEVEL << Q_FUNC_INFO << isResetDefault;
+	if (profile == nullptr)
+		return;
 
 	// [General]
-	setNewOption(Profile::Key::LightpackMode,						Profile::LightpackModeDefault, isResetDefault);
-	setNewOption(Profile::Key::IsBacklightEnabled,					Profile::IsBacklightEnabledDefault, isResetDefault);
+	setNewOptionLocked(profile, Profile::Key::LightpackMode,						Profile::LightpackModeDefault, isResetDefault);
+	setNewOptionLocked(profile, Profile::Key::IsBacklightEnabled,					Profile::IsBacklightEnabledDefault, isResetDefault);
 #if (QT_VERSION >= QT_VERSION_CHECK(6, 0, 0))
-	setNewOption(Profile::Key::CoordinateFormat,					Profile::Value::CoordinateFormat::Logical, isResetDefault);
+	setNewOptionLocked(profile, Profile::Key::CoordinateFormat,						Profile::Value::CoordinateFormat::Logical, isResetDefault);
 #endif
 	// [Grab]
-	setNewOption(Profile::Key::Grab::Grabber,						Profile::Grab::GrabberDefaultString, isResetDefault);
-	setNewOption(Profile::Key::Grab::IsAvgColorsEnabled,			Profile::Grab::IsAvgColorsEnabledDefault, isResetDefault);
-	setNewOption(Profile::Key::Grab::OverBrighten,					Profile::Grab::OverBrightenDefault, isResetDefault);
-	setNewOption(Profile::Key::Grab::IsSendDataOnlyIfColorsChanges, Profile::Grab::IsSendDataOnlyIfColorsChangesDefault, isResetDefault);
-	setNewOption(Profile::Key::Grab::Slowdown,						Profile::Grab::SlowdownDefault, isResetDefault);
-	setNewOption(Profile::Key::Grab::LuminosityThreshold,			Profile::Grab::LuminosityThresholdDefault, isResetDefault);
-	setNewOption(Profile::Key::Grab::IsMinimumLuminosityEnabled,	Profile::Grab::IsMinimumLuminosityEnabledDefault, isResetDefault);
-	setNewOption(Profile::Key::Grab::IsDx1011GrabberEnabled,		Profile::Grab::IsDx1011GrabberEnabledDefault, isResetDefault);
-	setNewOption(Profile::Key::Grab::IsDx9GrabbingEnabled,			Profile::Grab::IsDx9GrabbingEnabledDefault, isResetDefault);
-	setNewOption(Profile::Key::Grab::IsApplyBlueLightReductionEnabled,		Profile::Grab::IsApplyBlueLightReductionEnabledDefault, isResetDefault);
-	setNewOption(Profile::Key::Grab::IsApplyColorTemperatureEnabled,Profile::Grab::IsApplyColorTemperatureEnabledDefault, isResetDefault);
-	setNewOption(Profile::Key::Grab::ColorTemperature,              Profile::Grab::ColorTemperatureDefault, isResetDefault);
-	setNewOption(Profile::Key::Grab::Gamma,                         Profile::Grab::GammaDefault, isResetDefault);
+	setNewOptionLocked(profile, Profile::Key::Grab::Grabber,						Profile::Grab::GrabberDefaultString, isResetDefault);
+	setNewOptionLocked(profile, Profile::Key::Grab::IsAvgColorsEnabled,				Profile::Grab::IsAvgColorsEnabledDefault, isResetDefault);
+	setNewOptionLocked(profile, Profile::Key::Grab::OverBrighten,					Profile::Grab::OverBrightenDefault, isResetDefault);
+	setNewOptionLocked(profile, Profile::Key::Grab::IsSendDataOnlyIfColorsChanges,	Profile::Grab::IsSendDataOnlyIfColorsChangesDefault, isResetDefault);
+	setNewOptionLocked(profile, Profile::Key::Grab::Slowdown,						Profile::Grab::SlowdownDefault, isResetDefault);
+	setNewOptionLocked(profile, Profile::Key::Grab::LuminosityThreshold,			Profile::Grab::LuminosityThresholdDefault, isResetDefault);
+	setNewOptionLocked(profile, Profile::Key::Grab::IsMinimumLuminosityEnabled,		Profile::Grab::IsMinimumLuminosityEnabledDefault, isResetDefault);
+	setNewOptionLocked(profile, Profile::Key::Grab::IsDx1011GrabberEnabled,			Profile::Grab::IsDx1011GrabberEnabledDefault, isResetDefault);
+	setNewOptionLocked(profile, Profile::Key::Grab::IsDx9GrabbingEnabled,			Profile::Grab::IsDx9GrabbingEnabledDefault, isResetDefault);
+	setNewOptionLocked(profile, Profile::Key::Grab::IsApplyBlueLightReductionEnabled,	Profile::Grab::IsApplyBlueLightReductionEnabledDefault, isResetDefault);
+	setNewOptionLocked(profile, Profile::Key::Grab::IsApplyColorTemperatureEnabled,	Profile::Grab::IsApplyColorTemperatureEnabledDefault, isResetDefault);
+	setNewOptionLocked(profile, Profile::Key::Grab::ColorTemperature,				Profile::Grab::ColorTemperatureDefault, isResetDefault);
+	setNewOptionLocked(profile, Profile::Key::Grab::Gamma,							Profile::Grab::GammaDefault, isResetDefault);
 	// [MoodLamp]
-	setNewOption(Profile::Key::MoodLamp::IsLiquidMode,				Profile::MoodLamp::IsLiquidModeDefault, isResetDefault);
-	setNewOption(Profile::Key::MoodLamp::Color,						Profile::MoodLamp::ColorDefault, isResetDefault);
-	setNewOption(Profile::Key::MoodLamp::Speed,						Profile::MoodLamp::SpeedDefault, isResetDefault);
-	setNewOption(Profile::Key::MoodLamp::Lamp,						Profile::MoodLamp::LampDefault, isResetDefault);
+	setNewOptionLocked(profile, Profile::Key::MoodLamp::IsLiquidMode,				Profile::MoodLamp::IsLiquidModeDefault, isResetDefault);
+	setNewOptionLocked(profile, Profile::Key::MoodLamp::Color,						Profile::MoodLamp::ColorDefault, isResetDefault);
+	setNewOptionLocked(profile, Profile::Key::MoodLamp::Speed,						Profile::MoodLamp::SpeedDefault, isResetDefault);
+	setNewOptionLocked(profile, Profile::Key::MoodLamp::Lamp,						Profile::MoodLamp::LampDefault, isResetDefault);
 #ifdef SOUNDVIZ_SUPPORT
 	// [SoundVisualizer]
-	setNewOption(Profile::Key::SoundVisualizer::Device,				Profile::SoundVisualizer::DeviceDefault, isResetDefault);
+	setNewOptionLocked(profile, Profile::Key::SoundVisualizer::Device,				Profile::SoundVisualizer::DeviceDefault, isResetDefault);
 #ifdef Q_OS_WIN
-	setNewOption(Profile::Key::SoundVisualizer::DeviceId,			Profile::SoundVisualizer::DeviceIdDefault, isResetDefault);
+	setNewOptionLocked(profile, Profile::Key::SoundVisualizer::DeviceId,			Profile::SoundVisualizer::DeviceIdDefault, isResetDefault);
 #endif
-	setNewOption(Profile::Key::SoundVisualizer::Visualizer,			Profile::SoundVisualizer::VisualizerDefault, isResetDefault);
-	setNewOption(Profile::Key::SoundVisualizer::MinColor,			Profile::SoundVisualizer::MinColorDefault, isResetDefault);
-	setNewOption(Profile::Key::SoundVisualizer::MaxColor,			Profile::SoundVisualizer::MaxColorDefault, isResetDefault);
-	setNewOption(Profile::Key::SoundVisualizer::IsLiquidMode,		Profile::SoundVisualizer::IsLiquidModeDefault, isResetDefault);
-	setNewOption(Profile::Key::SoundVisualizer::LiquidSpeed,		Profile::SoundVisualizer::LiquidSpeedDefault, isResetDefault);
+	setNewOptionLocked(profile, Profile::Key::SoundVisualizer::Visualizer,			Profile::SoundVisualizer::VisualizerDefault, isResetDefault);
+	setNewOptionLocked(profile, Profile::Key::SoundVisualizer::MinColor,			Profile::SoundVisualizer::MinColorDefault, isResetDefault);
+	setNewOptionLocked(profile, Profile::Key::SoundVisualizer::MaxColor,			Profile::SoundVisualizer::MaxColorDefault, isResetDefault);
+	setNewOptionLocked(profile, Profile::Key::SoundVisualizer::IsLiquidMode,		Profile::SoundVisualizer::IsLiquidModeDefault, isResetDefault);
+	setNewOptionLocked(profile, Profile::Key::SoundVisualizer::LiquidSpeed,			Profile::SoundVisualizer::LiquidSpeedDefault, isResetDefault);
 #endif
 	// [Device]
-	setNewOption(Profile::Key::Device::RefreshDelay,				Profile::Device::RefreshDelayDefault, isResetDefault);
-	setNewOption(Profile::Key::Device::IsUsbPowerLedDisabled,		Profile::Device::IsUsbPowerLedDisabledDefault, isResetDefault);
-	setNewOption(Profile::Key::Device::Brightness,					Profile::Device::BrightnessDefault, isResetDefault);
-	setNewOption(Profile::Key::Device::BrightnessCap,				Profile::Device::BrightnessCapDefault, isResetDefault);
-	setNewOption(Profile::Key::Device::Smooth,						Profile::Device::SmoothDefault, isResetDefault);
-	setNewOption(Profile::Key::Device::Gamma,						Profile::Device::GammaDefault, isResetDefault);
-	setNewOption(Profile::Key::Device::ColorDepth,					Profile::Device::ColorDepthDefault, isResetDefault);
-	setNewOption(Profile::Key::Device::IsDitheringEnabled,			Profile::Device::IsDitheringEnabledDefault, isResetDefault);
-
+	setNewOptionLocked(profile, Profile::Key::Device::RefreshDelay,					Profile::Device::RefreshDelayDefault, isResetDefault);
+	setNewOptionLocked(profile, Profile::Key::Device::IsUsbPowerLedDisabled,		Profile::Device::IsUsbPowerLedDisabledDefault, isResetDefault);
+	setNewOptionLocked(profile, Profile::Key::Device::Brightness,					Profile::Device::BrightnessDefault, isResetDefault);
+	setNewOptionLocked(profile, Profile::Key::Device::BrightnessCap,				Profile::Device::BrightnessCapDefault, isResetDefault);
+	setNewOptionLocked(profile, Profile::Key::Device::Smooth,						Profile::Device::SmoothDefault, isResetDefault);
+	setNewOptionLocked(profile, Profile::Key::Device::Gamma,						Profile::Device::GammaDefault, isResetDefault);
+	setNewOptionLocked(profile, Profile::Key::Device::ColorDepth,					Profile::Device::ColorDepthDefault, isResetDefault);
+	setNewOptionLocked(profile, Profile::Key::Device::IsDitheringEnabled,			Profile::Device::IsDitheringEnabledDefault, isResetDefault);
 
 	QPoint ledPosition;
 
@@ -2444,28 +2564,40 @@ void Settings::initCurrentProfile(bool isResetDefault)
 	{
 		ledPosition = getDefaultPosition(i);
 
-
-		setNewOption(QStringLiteral("%1%2/%3").arg(Profile::Key::Led::Prefix, QString::number(i + 1), Profile::Key::Led::IsEnabled),
+		setNewOptionLocked(profile, QStringLiteral("%1%2/%3").arg(Profile::Key::Led::Prefix, QString::number(i + 1), Profile::Key::Led::IsEnabled),
 						Profile::Led::IsEnabledDefault, isResetDefault);
-		setNewOption(QStringLiteral("%1%2/%3").arg(Profile::Key::Led::Prefix, QString::number(i + 1), Profile::Key::Led::Position),
+		setNewOptionLocked(profile, QStringLiteral("%1%2/%3").arg(Profile::Key::Led::Prefix, QString::number(i + 1), Profile::Key::Led::Position),
 						ledPosition, isResetDefault);
-		setNewOption(QStringLiteral("%1%2/%3").arg(Profile::Key::Led::Prefix, QString::number(i + 1), Profile::Key::Led::Size),
+		setNewOptionLocked(profile, QStringLiteral("%1%2/%3").arg(Profile::Key::Led::Prefix, QString::number(i + 1), Profile::Key::Led::Size),
 						Profile::Led::SizeDefault, isResetDefault);
 
-		setNewOption(QStringLiteral("%1%2/%3").arg(Profile::Key::Led::Prefix, QString::number(i + 1), Profile::Key::Led::CoefRed),
+		setNewOptionLocked(profile, QStringLiteral("%1%2/%3").arg(Profile::Key::Led::Prefix, QString::number(i + 1), Profile::Key::Led::CoefRed),
 						Profile::Led::CoefDefault, isResetDefault);
-		setNewOption(QStringLiteral("%1%2/%3").arg(Profile::Key::Led::Prefix, QString::number(i + 1), Profile::Key::Led::CoefGreen),
+		setNewOptionLocked(profile, QStringLiteral("%1%2/%3").arg(Profile::Key::Led::Prefix, QString::number(i + 1), Profile::Key::Led::CoefGreen),
 						Profile::Led::CoefDefault, isResetDefault);
-		setNewOption(QStringLiteral("%1%2/%3").arg(Profile::Key::Led::Prefix, QString::number(i + 1), Profile::Key::Led::CoefBlue),
+		setNewOptionLocked(profile, QStringLiteral("%1%2/%3").arg(Profile::Key::Led::Prefix, QString::number(i + 1), Profile::Key::Led::CoefBlue),
 						Profile::Led::CoefDefault, isResetDefault);
 	}
 
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << "led";
-	QMutexLocker locker(&m_mutex);
-	if (m_currentProfile != nullptr)
-		m_currentProfile->sync();
-	locker.unlock();
-	emit m_this->currentProfileInited(getCurrentProfileName());
+	profile->sync();
+}
+
+void Settings::initCurrentProfile(bool isResetDefault)
+{
+	DEBUG_LOW_LEVEL << Q_FUNC_INFO << isResetDefault;
+
+	QString initedProfileName;
+	{
+		QMutexLocker locker(&m_mutex);
+		if (m_currentProfile == nullptr)
+			return;
+		populateProfileDefaultsLocked(m_currentProfile, isResetDefault);
+		initedProfileName = QFileInfo(m_currentProfile->fileName()).completeBaseName();
+	}
+
+	if (!initedProfileName.isEmpty() && m_this != nullptr)
+		emit m_this->currentProfileInited(initedProfileName);
 }
 
 
@@ -2684,6 +2816,8 @@ void Settings::migrateProfileCoordinates(QSettings *profile)
 		QFile::copy(profile->fileName(), backupFileName);
 	}
 
+	const ScreenSnapshot screenSnap = getScreenSnapshot();
+
 	for (int i = 0; i < MaximumNumberOfLeds::AbsoluteMaximum; ++i) {
 		QString posKey = QStringLiteral("%1%2/%3").arg(Profile::Key::Led::Prefix, QString::number(i + 1), Profile::Key::Led::Position);
 		QString sizeKey = QStringLiteral("%1%2/%3").arg(Profile::Key::Led::Prefix, QString::number(i + 1), Profile::Key::Led::Size);
@@ -2706,56 +2840,60 @@ void Settings::migrateProfileCoordinates(QSettings *profile)
 		MONITORINFOEX mi;
 		ZeroMemory(&mi, sizeof(mi));
 		mi.cbSize = sizeof(mi);
-		QScreen *targetScreen = nullptr;
+		bool hasTarget = false;
+		QRect targetGeometry;
+		qreal targetDpr = 1.0;
 		QPoint screenPhysicalOrigin;
 		if (hMon && GetMonitorInfo(hMon, &mi)) {
 			QString devName = QString::fromWCharArray(mi.szDevice);
-			for (QScreen *s : QGuiApplication::screens()) {
-				if (s->name() == devName) {
-					targetScreen = s;
+			for (const ScreenEntry &s : screenSnap.screens) {
+				if (s.name == devName) {
+					hasTarget = true;
+					targetGeometry = s.geometry;
+					targetDpr = s.dpr;
 					screenPhysicalOrigin = QPoint(mi.rcMonitor.left, mi.rcMonitor.top);
 					break;
 				}
 			}
 		}
-		if (!targetScreen) {
-			targetScreen = QGuiApplication::primaryScreen();
-			if (targetScreen)
-				screenPhysicalOrigin = targetScreen->geometry().topLeft();
+		if (!hasTarget && screenSnap.hasPrimary) {
+			hasTarget = true;
+			targetGeometry = screenSnap.primaryGeometry;
+			targetDpr = screenSnap.primaryDpr;
+			screenPhysicalOrigin = targetGeometry.topLeft();
 		}
 
-		if (targetScreen) {
-			qreal dpr = targetScreen->devicePixelRatio();
-			if (dpr > 0.0) {
-				QPoint physicalOffset = physicalPos - screenPhysicalOrigin;
-				logicalPos = targetScreen->geometry().topLeft() + QPoint(qRound(physicalOffset.x() / dpr), qRound(physicalOffset.y() / dpr));
-				logicalSize = QSize(qMax(1, qRound(physicalSize.width() / dpr)), qMax(1, qRound(physicalSize.height() / dpr)));
-			}
+		if (hasTarget && targetDpr > 0.0) {
+			QPoint physicalOffset = physicalPos - screenPhysicalOrigin;
+			logicalPos = targetGeometry.topLeft() + QPoint(qRound(physicalOffset.x() / targetDpr), qRound(physicalOffset.y() / targetDpr));
+			logicalSize = QSize(qMax(1, qRound(physicalSize.width() / targetDpr)), qMax(1, qRound(physicalSize.height() / targetDpr)));
 		}
 #else
-		QScreen *targetScreen = nullptr;
-		for (QScreen *s : QGuiApplication::screens()) {
-			qreal dpr = s->devicePixelRatio();
+		bool hasTarget = false;
+		QRect targetGeometry;
+		qreal targetDpr = 1.0;
+		for (const ScreenEntry &s : screenSnap.screens) {
 			QRect physicalScreenRect(
-				s->geometry().topLeft(),
-				QSize(qRound(s->geometry().width() * dpr), qRound(s->geometry().height() * dpr))
+				s.geometry.topLeft(),
+				QSize(qRound(s.geometry.width() * s.dpr), qRound(s.geometry.height() * s.dpr))
 			);
 			if (physicalScreenRect.contains(physicalCenter)) {
-				targetScreen = s;
+				hasTarget = true;
+				targetGeometry = s.geometry;
+				targetDpr = s.dpr;
 				break;
 			}
 		}
-		if (!targetScreen) {
-			targetScreen = QGuiApplication::primaryScreen();
+		if (!hasTarget && screenSnap.hasPrimary) {
+			hasTarget = true;
+			targetGeometry = screenSnap.primaryGeometry;
+			targetDpr = screenSnap.primaryDpr;
 		}
-		if (targetScreen) {
-			qreal dpr = targetScreen->devicePixelRatio();
-			if (dpr > 0.0) {
-				QPoint screenPhysicalTopLeft = targetScreen->geometry().topLeft();
-				QPoint physicalOffset = physicalPos - screenPhysicalTopLeft;
-				logicalPos = targetScreen->geometry().topLeft() + QPoint(qRound(physicalOffset.x() / dpr), qRound(physicalOffset.y() / dpr));
-				logicalSize = QSize(qMax(1, qRound(physicalSize.width() / dpr)), qMax(1, qRound(physicalSize.height() / dpr)));
-			}
+		if (hasTarget && targetDpr > 0.0) {
+			QPoint screenPhysicalTopLeft = targetGeometry.topLeft();
+			QPoint physicalOffset = physicalPos - screenPhysicalTopLeft;
+			logicalPos = targetGeometry.topLeft() + QPoint(qRound(physicalOffset.x() / targetDpr), qRound(physicalOffset.y() / targetDpr));
+			logicalSize = QSize(qMax(1, qRound(physicalSize.width() / targetDpr)), qMax(1, qRound(physicalSize.height() / targetDpr)));
 		}
 #endif
 

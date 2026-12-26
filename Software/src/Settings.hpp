@@ -75,16 +75,15 @@ public:
 	static QStringList findAllProfiles();
 	static bool isValidProfileName(const QString & profileName);
 	static void loadOrCreateProfile(const QString & configName);
-	static void renameCurrentProfile(const QString & configName);
+	static bool renameCurrentProfile(const QString & configName);
 	static void removeCurrentProfile();
 	static bool isProfileLoaded();
 	static QThread *currentProfileThread();
 
 	static QString getCurrentProfileName();
 	/*!
-		use with caution: if there is no profile loaded then it will throw access violation exception
 		\see SettingsScope#Settings#getProfilesPath()
-		\return QString path to current profile
+		\return QString path to current profile, or an empty QString if no profile is loaded
 	*/
 	static QString getCurrentProfilePath();
 	static QString getProfilesPath();
@@ -285,6 +284,7 @@ private:
 	static double getValidLedCoef(int ledIndex, const QString & keyCoef);
 
 	static void initCurrentProfile(bool isResetDefault);
+	static void populateProfileDefaultsLocked(QSettings *profile, bool isResetDefault);
 	static void initDevicesMap();
 
 	static void migrateSettings();

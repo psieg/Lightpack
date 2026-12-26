@@ -82,9 +82,10 @@ void SelectProfilePage::profileRename()
 		configName = Settings::getCurrentProfileName();
 		DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Profile name is empty, return back to" << configName;
 	}
-	else
+	else if (!Settings::renameCurrentProfile(configName))
 	{
-		Settings::renameCurrentProfile(configName);
+		configName = Settings::getCurrentProfileName();
+		DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Profile rename failed, reverting to" << configName;
 	}
 
 	ui->cbProfile->lineEdit()->setText(configName);

@@ -2685,3 +2685,179 @@ void LedDeviceManagerTest::testConcurrentSettingsReadWriteAndSync()
 	QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
 	QFile::remove(profileAPath);
 }
+
+void LedDeviceManagerTest::testSettingsLoadOrCreateProfileConcurrentIntegrity()
+{
+	const QString prevProfile = Settings::getCurrentProfileName();
+	const QString profileA = QStringLiteral("IntegrityProfA");
+	const QString profileB = QStringLiteral("IntegrityProfB");
+	const QString pathA = Settings::getProfilesPath() + profileA + QStringLiteral(".ini");
+	const QString pathB = Settings::getProfilesPath() + profileB + QStringLiteral(".ini");
+
+	const auto cleanup = qScopeGuard([&]() {
+		if (!prevProfile.isEmpty())
+			Settings::loadOrCreateProfile(prevProfile);
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QFile::remove(pathA);
+		QFile::remove(pathB);
+	});
+
+	std::atomic<bool> sawEmptyProfileInited{ false };
+	const QMetaObject::Connection initedConn = connect(
+		Settings::settingsSingleton(), &Settings::currentProfileInited,
+		this, [&sawEmptyProfileInited](const QString &name) {
+			if (name.isEmpty())
+				sawEmptyProfileInited.store(true, std::memory_order_relaxed);
+		}, Qt::DirectConnection);
+	const auto disconnectConn = qScopeGuard([initedConn]() {
+		QObject::disconnect(initedConn);
+	});
+
+	std::atomic<bool> stopRequested{ false };
+	std::atomic<bool> workerDone{ false };
+	std::unique_ptr<QThread> worker(QThread::create([&]() {
+		const auto markDone = qScopeGuard([&]() { workerDone.store(true); });
+		for (int i = 0; i < 20 && !stopRequested.load(std::memory_order_relaxed); ++i) {
+			Settings::loadOrCreateProfile(profileA);
+			const QPoint p = Settings::getDefaultPosition(0);
+			Q_UNUSED(p);
+			Settings::loadOrCreateProfile(profileB);
+			Settings::removeCurrentProfile();
+		}
+	}));
+	QVERIFY(worker != nullptr);
+	const auto joinWorker = qScopeGuard([&]() {
+		stopRequested.store(true, std::memory_order_relaxed);
+		if (worker && worker->isRunning())
+			worker->wait();
+	});
+	worker->start();
+
+	QElapsedTimer deadline;
+	deadline.start();
+	while (!workerDone.load() && deadline.elapsed() < 30000) {
+		Settings::loadOrCreateProfile(profileA);
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QThread::msleep(5);
+	}
+	stopRequested.store(true, std::memory_order_relaxed);
+	QVERIFY(worker->wait(30000));
+	QVERIFY(!sawEmptyProfileInited.load(std::memory_order_relaxed));
+
+	// ProfileLast must stay consistent with whichever profile (if any) won the race
+	const QString activeName = Settings::getCurrentProfileName();
+	const QString lastProfile = Settings::getLastProfileName();
+	if (!activeName.isEmpty())
+		QCOMPARE(lastProfile, activeName);
+	else
+		QCOMPARE(lastProfile, SettingsScope::Main::ProfileNameDefault);
+}
+
+void LedDeviceManagerTest::testSettingsRenameCurrentProfileFailureAndSuccess()
+{
+	const QString prevProfile = Settings::getCurrentProfileName();
+	const QString srcName = QStringLiteral("RenameSrcProf");
+	const QString collisionName = QStringLiteral("RenameCollisionProf");
+	const QString destName = QStringLiteral("RenameDestProf");
+	const QString srcPath = Settings::getProfilesPath() + srcName + QStringLiteral(".ini");
+	const QString collisionPath = Settings::getProfilesPath() + collisionName + QStringLiteral(".ini");
+	const QString destPath = Settings::getProfilesPath() + destName + QStringLiteral(".ini");
+
+	const auto cleanup = qScopeGuard([&]() {
+		if (!prevProfile.isEmpty())
+			Settings::loadOrCreateProfile(prevProfile);
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QFile::remove(srcPath);
+		QFile::remove(collisionPath);
+		QFile::remove(destPath);
+	});
+
+	QFile::remove(srcPath);
+	QFile::remove(collisionPath);
+	QFile::remove(destPath);
+
+	Settings::loadOrCreateProfile(collisionName);
+	Settings::setGrabSlowdown(33);
+	Settings::loadOrCreateProfile(srcName);
+	Settings::setGrabSlowdown(77);
+	QCOMPARE(Settings::getCurrentProfileName(), srcName);
+
+	QSignalSpy renameSpy(Settings::settingsSingleton(), &Settings::currentProfileNameChanged);
+
+	// 1. Renaming onto an existing profile must fail without clobbering active profile or target
+	QCOMPARE(Settings::renameCurrentProfile(collisionName), false);
+	QCOMPARE(renameSpy.count(), 0);
+	QCOMPARE(Settings::getCurrentProfileName(), srcName);
+	QCOMPARE(Settings::getLastProfileName(), srcName);
+	QCOMPARE(Settings::getGrabSlowdown(), 77);
+	QVERIFY(QFileInfo::exists(srcPath));
+	QVERIFY(QFileInfo::exists(collisionPath));
+
+	// 2. Invalid/traversal target must fail cleanly
+	QCOMPARE(Settings::renameCurrentProfile(QStringLiteral("../RenameEscape")), false);
+	QCOMPARE(renameSpy.count(), 0);
+	QCOMPARE(Settings::getCurrentProfileName(), srcName);
+
+	// 3. Valid non-colliding rename succeeds, moves the file, preserves values, and emits signal
+	QCOMPARE(Settings::renameCurrentProfile(destName), true);
+	QCOMPARE(renameSpy.count(), 1);
+	QCOMPARE(renameSpy.takeFirst().at(0).toString(), destName);
+	QCOMPARE(Settings::getCurrentProfileName(), destName);
+	QCOMPARE(Settings::getLastProfileName(), destName);
+	QCOMPARE(Settings::getGrabSlowdown(), 77);
+	QVERIFY(!QFileInfo::exists(srcPath));
+	QVERIFY(QFileInfo::exists(destPath));
+
+	// Verify colliding profile was completely untouched
+	Settings::loadOrCreateProfile(collisionName);
+	QCOMPARE(Settings::getGrabSlowdown(), 33);
+}
+
+void LedDeviceManagerTest::testSettingsCrossThreadMigrateProfileCoordinates()
+{
+	const QString prevProfile = Settings::getCurrentProfileName();
+	const QString legacyName = QStringLiteral("CrossThreadLegacyProf");
+	const QString legacyPath = Settings::getProfilesPath() + legacyName + QStringLiteral(".ini");
+	const QString backupPath = legacyPath + QStringLiteral(".qt5bak");
+
+	const auto cleanup = qScopeGuard([&]() {
+		if (!prevProfile.isEmpty())
+			Settings::loadOrCreateProfile(prevProfile);
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QFile::remove(legacyPath);
+		QFile::remove(backupPath);
+	});
+
+	QFile::remove(legacyPath);
+	QFile::remove(backupPath);
+	{
+		QSettings raw(legacyPath, QSettings::IniFormat);
+		raw.setValue(QStringLiteral("LED_1/Position"), QPoint(100, 200));
+		raw.setValue(QStringLiteral("LED_1/Size"), QSize(150, 150));
+		raw.sync();
+	}
+
+	std::unique_ptr<QThread> worker(QThread::create([legacyName]() {
+		Settings::loadOrCreateProfile(legacyName);
+	}));
+	QVERIFY(worker != nullptr);
+	const auto joinWorker = qScopeGuard([&]() {
+		if (worker && worker->isRunning())
+			worker->wait();
+	});
+	worker->start();
+	QVERIFY(worker->wait(30000));
+
+	QCOMPARE(Settings::getCurrentProfileName(), legacyName);
+	QCOMPARE(Settings::currentProfileThread(), QCoreApplication::instance()->thread());
+	QVERIFY(Settings::getLedSize(0).width() >= 1);
+	QVERIFY(Settings::getLedSize(0).height() >= 1);
+	{
+		QSettings verify(legacyPath, QSettings::IniFormat);
+		QCOMPARE(verify.value(QStringLiteral("CoordinateFormat")).toString(), QStringLiteral("Logical"));
+	}
+}
