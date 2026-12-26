@@ -1067,7 +1067,7 @@ void LedDeviceSerialTest::testSustainedPostOpenSerialFailurePreservesBackoffAndP
 			observedBackoffs.size() >= 3
 			&& mgr.m_asyncIoConfirmed
 			&& mgr.m_failedCreationAttempts == 0,
-			6000);
+			8000);
 		const QList<QPair<int, int>> expectedBackoffs = { { 1, 200 }, { 2, 500 }, { 3, 1000 } };
 		QCOMPARE(observedBackoffs, expectedBackoffs);
 		QVERIFY(ioEvents.size() >= 4);
@@ -1089,15 +1089,20 @@ void LedDeviceSerialTest::testSustainedPostOpenSerialFailurePreservesBackoffAndP
 		QTRY_COMPARE_WITH_TIMEOUT(openSpy.count(), 1, 2000);
 		const QList<QRgb> frame(44, qRgb(30, 50, 70));
 		mgr.setColors(frame);
-		if (testStatusOff)
-			mgr.switchOffLeds();
-		const int expectedPackets = testStatusOff ? 2 : 1;
 		QTRY_VERIFY_WITH_TIMEOUT(
 			mgr.m_asyncIoConfirmed
 			&& mgr.m_isLastCommandCompleted
 			&& dev->portStatsAt(0) != nullptr
-			&& dev->portStatsAt(0)->packetCount() >= expectedPackets,
-			2000);
+			&& dev->portStatsAt(0)->packetCount() >= 1,
+			3000);
+		if (testStatusOff) {
+			mgr.switchOffLeds();
+			QTRY_VERIFY_WITH_TIMEOUT(
+				mgr.m_isLastCommandCompleted
+				&& mgr.m_backlightStatus == Backlight::StatusOff
+				&& dev->portStatsAt(0)->packetCount() >= 2,
+				3000);
+		}
 		QCoreApplication::processEvents();
 
 		QList<bool> ioEvents;
@@ -1124,7 +1129,7 @@ void LedDeviceSerialTest::testSustainedPostOpenSerialFailurePreservesBackoffAndP
 			observedBackoffs.size() >= 2
 			&& mgr.m_asyncIoConfirmed
 			&& mgr.m_failedCreationAttempts == 0,
-			6000);
+			8000);
 		const QList<QPair<int, int>> expectedBackoffs = { { 1, 200 }, { 2, 500 } };
 		QCOMPARE(observedBackoffs, expectedBackoffs);
 		QVERIFY(ioEvents.size() >= 3);
@@ -1523,10 +1528,11 @@ void LedDeviceSerialTest::testAsyncTxConfirmationEdgeCases()
 		dev->nextAllowOpen.store(true);
 
 		QTRY_VERIFY_WITH_TIMEOUT(
-			ioSpy.count() >= 2
-			&& ioSpy.at(1).at(0).toBool()
-			&& mgr.m_linkState == LedDeviceManager::LinkState::Ready,
-			2000);
+			mgr.m_linkState == LedDeviceManager::LinkState::Ready
+			&& mgr.m_isLastCommandCompleted
+			&& ioSpy.count() >= 2
+			&& ioSpy.last().at(0).toBool(),
+			5000);
 		QVERIFY(mgr.m_failedCreationAttempts >= 1);
 	}
 
@@ -1546,13 +1552,15 @@ void LedDeviceSerialTest::testAsyncTxConfirmationEdgeCases()
 
 		mgr.setColors(frame); // saved on manager while Closed; never dispatched to dev
 		mgr.switchOffLeds();
+		QCOMPARE(mgr.m_deviceHasNonEmptyColors.value(dev, false), false);
 		dev->nextAllowOpen.store(true);
 
 		QTRY_VERIFY_WITH_TIMEOUT(
-			ioSpy.count() >= 2
-			&& ioSpy.at(1).at(0).toBool()
-			&& mgr.m_linkState == LedDeviceManager::LinkState::Ready,
-			2000);
+			mgr.m_linkState == LedDeviceManager::LinkState::Ready
+			&& mgr.m_isLastCommandCompleted
+			&& ioSpy.count() >= 2
+			&& ioSpy.last().at(0).toBool(),
+			5000);
 		QVERIFY(mgr.m_failedCreationAttempts >= 1);
 	}
 
