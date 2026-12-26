@@ -21,6 +21,7 @@
 #include "SettingsMigrationTest.hpp"
 
 #include <QtTest>
+#include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QSettings>
 #include <QFile>
@@ -198,4 +199,30 @@ void SettingsMigrationTest::testSoundVisualizerDeviceMigrationIdempotentAndEmpty
 		SettingsScope::Settings::migrateProfileSoundVisualizerDevice(&profile);
 		QCOMPARE(profile.value(QStringLiteral("SoundVisualizer/DeviceId")).toString(), QStringLiteral("default_input"));
 	}
+}
+
+void SettingsMigrationTest::testSoundVisualizerDeviceMigrationReadOnlySkipped()
+{
+	QTemporaryDir tempDir;
+	QVERIFY(tempDir.isValid());
+
+	const QString path = tempDir.filePath(QStringLiteral("readonly.ini"));
+	{
+		QSettings s(path, QSettings::IniFormat);
+		s.setValue(QStringLiteral("SoundVisualizer/Device"), -2);
+		s.sync();
+	}
+
+	QFile file(path);
+	QVERIFY(file.setPermissions(QFileDevice::ReadOwner | QFileDevice::ReadGroup | QFileDevice::ReadOther));
+	const auto restorePerms = qScopeGuard([&path]() {
+		QFile::setPermissions(path, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+	});
+
+	QSettings profile(path, QSettings::IniFormat);
+	if (profile.isWritable())
+		QSKIP("Environment ignores read-only file permissions (e.g. root user)");
+
+	SettingsScope::Settings::migrateProfileSoundVisualizerDevice(&profile);
+	QVERIFY(!profile.contains(QStringLiteral("SoundVisualizer/DeviceId")));
 }

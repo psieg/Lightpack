@@ -28,7 +28,7 @@
 #include <QTimer>
 #include <cstdint>
 #include <future>
-#include <mutex>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -53,6 +53,8 @@ protected:
 	void updateFft() override;
 
 private:
+	struct CaptureSession;
+
 	struct CaptureStartResult
 	{
 		bool ok{false};
@@ -70,20 +72,17 @@ private:
 	void stopCapture();
 	void onCaptureStateChanged(uint64_t generation, bool active, unsigned int sampleRate);
 	void onCaptureThreadExited(uint64_t generation);
-	void captureThreadMain(
+	static void captureThreadMain(
+		std::shared_ptr<CaptureSession> session,
 		std::wstring endpointId,
 		bool isLoopback,
 		bool useDefault,
-		uint64_t generation,
 		std::promise<CaptureStartResult> readyPromise);
 
 	QTimer m_timer;
-	std::mutex m_bufferMutex;
 	PrismatikMath::RealFftAnalyzer m_fftAnalyzer;
-	PrismatikMath::AudioRingBuffer m_ringBuffer;
 	std::vector<float> m_timeDomain;
+	std::shared_ptr<CaptureSession> m_session;
 	std::thread m_captureThread;
-	void* m_stopEvent{nullptr};
-	void* m_reopenEvent{nullptr};
 	uint64_t m_captureGeneration{0};
 };

@@ -457,8 +457,9 @@ void LightpackApplication::onInteractiveBacklightAction()
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO;
 	if (m_isFinalQuit)
 		return;
+	const bool needsRestart = m_needsBacklightRestartAfterResume;
 	const bool needsDeviceWake = m_isPreparingForShutdown
-		|| m_needsBacklightRestartAfterResume
+		|| needsRestart
 		|| m_sessionState.isEnding()
 		|| m_sessionState.isSuspending()
 		|| m_sessionState.isLightsTurnedOffBySessionChange();
@@ -467,7 +468,9 @@ void LightpackApplication::onInteractiveBacklightAction()
 	m_sessionState.clearSessionPause();
 	if (m_grabManager)
 		m_grabManager->setSessionPaused(false);
-	if (needsDeviceWake && m_backlightStatus != Backlight::StatusOff && m_ledDeviceManager)
+	if (needsRestart && m_backlightStatus != Backlight::StatusOff)
+		startBacklight();
+	else if (needsDeviceWake && m_backlightStatus != Backlight::StatusOff && m_ledDeviceManager)
 		QMetaObject::invokeMethod(m_ledDeviceManager, "switchOnLeds", Qt::QueuedConnection);
 }
 
@@ -522,6 +525,7 @@ void LightpackApplication::onSessionChange(SystemSession::Status change)
 		if (m_soundManager) {
 			m_soundManager->start(false);
 			if (m_backlightStatus != Backlight::StatusOff
+				&& m_deviceLockStatus == DeviceLocked::Unlocked
 				&& Settings::getLightpackMode() == Lightpack::SoundVisualizeMode)
 			{
 				m_needsBacklightRestartAfterResume = true;

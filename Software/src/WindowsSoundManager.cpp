@@ -44,7 +44,40 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <system_error>
+
+struct WindowsSoundManager::CaptureSession
+{
+	CaptureSession(size_t sampleCount, uint64_t gen, WindowsSoundManager* ownerPtr)
+		: ringBuffer(sampleCount)
+		, generation(gen)
+		, owner(ownerPtr)
+	{
+	}
+
+	~CaptureSession()
+	{
+		if (stopEvent)
+			CloseHandle(static_cast<HANDLE>(stopEvent));
+		if (reopenEvent)
+			CloseHandle(static_cast<HANDLE>(reopenEvent));
+		if (doneEvent)
+			CloseHandle(static_cast<HANDLE>(doneEvent));
+	}
+
+	CaptureSession(const CaptureSession&) = delete;
+	CaptureSession& operator=(const CaptureSession&) = delete;
+
+	std::mutex bufferMutex;
+	PrismatikMath::AudioRingBuffer ringBuffer;
+	void* stopEvent{ nullptr };
+	void* reopenEvent{ nullptr };
+	void* doneEvent{ nullptr };
+	uint64_t generation{ 0 };
+	std::mutex ownerMutex;
+	WindowsSoundManager* owner{ nullptr };
+};
 
 namespace
 {
@@ -131,7 +164,8 @@ namespace
 
 		void detach() noexcept
 		{
-			m_reopenEvent.store(nullptr, std::memory_order_release);
+			std::lock_guard<std::mutex> lock(m_eventMutex);
+			m_reopenEvent = nullptr;
 		}
 
 		ULONG STDMETHODCALLTYPE AddRef() override
@@ -168,9 +202,9 @@ namespace
 		HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR) override
 		{
 			if (flow == m_targetFlow && role == eConsole) {
-				HANDLE eventHandle = m_reopenEvent.load(std::memory_order_acquire);
-				if (eventHandle)
-					SetEvent(eventHandle);
+				std::lock_guard<std::mutex> lock(m_eventMutex);
+				if (m_reopenEvent)
+					SetEvent(m_reopenEvent);
 			}
 			return S_OK;
 		}
@@ -178,13 +212,15 @@ namespace
 	private:
 		std::atomic<ULONG> m_refCount{1};
 		EDataFlow m_targetFlow;
-		std::atomic<HANDLE> m_reopenEvent{nullptr};
+		std::mutex m_eventMutex;
+		HANDLE m_reopenEvent{nullptr};
 	};
 
 	struct ScopedNotificationRegistration
 	{
 		IMMDeviceEnumerator* enumerator{nullptr};
 		ComPtr<DefaultDeviceNotificationClient> client;
+		EDataFlow targetFlow{eAll};
 		bool registered{false};
 
 		void reset() noexcept
@@ -195,18 +231,22 @@ namespace
 				enumerator->UnregisterEndpointNotificationCallback(client.get());
 			registered = false;
 			enumerator = nullptr;
+			targetFlow = eAll;
 			client.reset();
 		}
 
-		void attach(IMMDeviceEnumerator* enumPtr, EDataFlow targetFlow, HANDLE reopenEvent)
+		void attach(IMMDeviceEnumerator* enumPtr, EDataFlow flow, HANDLE reopenEvent)
 		{
+			if (registered && enumerator == enumPtr && targetFlow == flow)
+				return;
 			reset();
 			if (!enumPtr || !reopenEvent)
 				return;
-			ComPtr<DefaultDeviceNotificationClient> newClient(new DefaultDeviceNotificationClient(targetFlow, reopenEvent));
+			ComPtr<DefaultDeviceNotificationClient> newClient(new DefaultDeviceNotificationClient(flow, reopenEvent));
 			const HRESULT hr = enumPtr->RegisterEndpointNotificationCallback(newClient.get());
 			if (SUCCEEDED(hr)) {
 				enumerator = enumPtr;
+				targetFlow = flow;
 				client = std::move(newClient);
 				registered = true;
 			} else {
@@ -285,7 +325,6 @@ namespace
 WindowsSoundManager::WindowsSoundManager(int hWnd, QObject *parent)
 	: SoundManagerBase(parent)
 	, m_fftAnalyzer(SoundManagerBase::fftSize() * 2)
-	, m_ringBuffer(SoundManagerBase::fftSize() * 2)
 	, m_timeDomain(SoundManagerBase::fftSize() * 2, 0.0f)
 {
 	Q_UNUSED(hWnd);
@@ -405,25 +444,30 @@ void WindowsSoundManager::stopCapture()
 	++m_captureGeneration;
 	m_timer.stop();
 
-	if (m_stopEvent)
-		SetEvent(static_cast<HANDLE>(m_stopEvent));
-
-	if (m_captureThread.joinable())
-		m_captureThread.join();
-
-	if (m_stopEvent) {
-		CloseHandle(static_cast<HANDLE>(m_stopEvent));
-		m_stopEvent = nullptr;
-	}
-	if (m_reopenEvent) {
-		CloseHandle(static_cast<HANDLE>(m_reopenEvent));
-		m_reopenEvent = nullptr;
+	std::shared_ptr<CaptureSession> session = std::move(m_session);
+	if (session) {
+		{
+			std::lock_guard<std::mutex> lock(session->ownerMutex);
+			session->owner = nullptr;
+		}
+		if (session->stopEvent)
+			SetEvent(static_cast<HANDLE>(session->stopEvent));
 	}
 
-	{
-		std::lock_guard<std::mutex> lock(m_bufferMutex);
-		m_ringBuffer.reset();
+	if (m_captureThread.joinable()) {
+		constexpr DWORD kJoinTimeoutMs = 1000;
+		const bool exited = (session && session->doneEvent)
+			? (WaitForSingleObject(static_cast<HANDLE>(session->doneEvent), kJoinTimeoutMs) == WAIT_OBJECT_0)
+			: false;
+		if (exited) {
+			m_captureThread.join();
+		} else {
+			qWarning() << Q_FUNC_INFO << "WASAPI capture thread did not stop within"
+					   << kJoinTimeoutMs << "ms; detaching orphaned session";
+			m_captureThread.detach();
+		}
 	}
+
 	if (m_fft)
 		std::fill_n(m_fft, fftSize(), 0.0f);
 }
@@ -442,7 +486,8 @@ void WindowsSoundManager::onCaptureStateChanged(uint64_t generation, bool active
 		if (m_fft)
 			std::fill_n(m_fft, fftSize(), 0.0f);
 		initColors(static_cast<int>(m_colors.size()));
-		updateColors();
+		m_forceColorsUpdate = false;
+		emit updateLedsColors(m_colors);
 	}
 }
 
@@ -456,18 +501,34 @@ void WindowsSoundManager::onCaptureThreadExited(uint64_t generation)
 	m_isEnabled = false;
 	if (m_visualizer)
 		m_visualizer->stop();
+	initColors(static_cast<int>(m_colors.size()));
+	m_forceColorsUpdate = false;
+	emit updateLedsColors(m_colors);
 }
 
 void WindowsSoundManager::captureThreadMain(
+	std::shared_ptr<CaptureSession> session,
 	std::wstring endpointId,
 	bool isLoopback,
 	bool useDefault,
-	uint64_t generation,
 	std::promise<CaptureStartResult> readyPromise)
 {
-	const HANDLE stopEvent = static_cast<HANDLE>(m_stopEvent);
-	const HANDLE reopenEvent = static_cast<HANDLE>(m_reopenEvent);
+	const HANDLE stopEvent = static_cast<HANDLE>(session->stopEvent);
+	const HANDLE reopenEvent = static_cast<HANDLE>(session->reopenEvent);
+	const HANDLE doneEvent = static_cast<HANDLE>(session->doneEvent);
 	const HANDLE waitHandles[2] = { stopEvent, reopenEvent };
+
+	// Runs last on thread exit (after COM uninit & callback unregistration) so
+	// stopCapture() can wait with a bounded timeout before joining or detaching.
+	struct DoneEventGuard
+	{
+		HANDLE handle;
+		~DoneEventGuard()
+		{
+			if (handle)
+				SetEvent(handle);
+		}
+	} doneGuard{ doneEvent };
 
 	bool signaledReady = false;
 	auto signalReady = [&readyPromise, &signaledReady](bool ok, unsigned int sampleRate = 0) {
@@ -477,16 +538,20 @@ void WindowsSoundManager::captureThreadMain(
 		}
 	};
 
-	auto postCaptureState = [this, generation](bool active, unsigned int sampleRate) {
-		QMetaObject::invokeMethod(this, [this, generation, active, sampleRate]() {
-			onCaptureStateChanged(generation, active, sampleRate);
+	auto postCaptureState = [&session](bool active, unsigned int sampleRate) {
+		std::lock_guard<std::mutex> lock(session->ownerMutex);
+		if (!session->owner)
+			return;
+		WindowsSoundManager* owner = session->owner;
+		const uint64_t gen = session->generation;
+		QMetaObject::invokeMethod(owner, [owner, gen, active, sampleRate]() {
+			owner->onCaptureStateChanged(gen, active, sampleRate);
 		}, Qt::QueuedConnection);
 	};
 
 	struct ThreadExitGuard
 	{
-		WindowsSoundManager* self;
-		uint64_t generation;
+		std::shared_ptr<CaptureSession>& session;
 		HANDLE stopEvent;
 		bool& signaledReady;
 		std::promise<CaptureStartResult>& readyPromise;
@@ -499,12 +564,17 @@ void WindowsSoundManager::captureThreadMain(
 				return;
 			}
 			if (stopEvent && WaitForSingleObject(stopEvent, 0) != WAIT_OBJECT_0) {
-				QMetaObject::invokeMethod(self, [s = self, gen = generation]() {
-					s->onCaptureThreadExited(gen);
-				}, Qt::QueuedConnection);
+				std::lock_guard<std::mutex> lock(session->ownerMutex);
+				if (session->owner) {
+					WindowsSoundManager* owner = session->owner;
+					const uint64_t gen = session->generation;
+					QMetaObject::invokeMethod(owner, [owner, gen]() {
+						owner->onCaptureThreadExited(gen);
+					}, Qt::QueuedConnection);
+				}
 			}
 		}
-	} exitGuard{ this, generation, stopEvent, signaledReady, readyPromise };
+	} exitGuard{ session, stopEvent, signaledReady, readyPromise };
 
 	auto isStopSignaled = [stopEvent]() -> bool {
 		return !stopEvent || WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0;
@@ -524,11 +594,7 @@ void WindowsSoundManager::captureThreadMain(
 		if (enumerator)
 			return true;
 		enumerator = createEnumerator();
-		if (!enumerator)
-			return false;
-		if (useDefault)
-			notificationReg.attach(enumerator.get(), isLoopback ? eRender : eCapture, reopenEvent);
-		return true;
+		return enumerator != nullptr;
 	};
 
 	auto resetEnumerator = [&]() {
@@ -631,6 +697,14 @@ void WindowsSoundManager::captureThreadMain(
 			return false;
 		}
 
+		// Track default-device changes for whichever endpoint mode is actively open
+		// (including fallback default-output loopback when a pinned device is absent).
+		if (useDef) {
+			notificationReg.attach(enumerator.get(), loopback ? eRender : eCapture, reopenEvent);
+		} else {
+			notificationReg.reset();
+		}
+
 		outClient = std::move(client);
 		outCaptureClient = std::move(captureClient);
 		outMixFormat = std::move(mixFormat);
@@ -638,16 +712,22 @@ void WindowsSoundManager::captureThreadMain(
 		return true;
 	};
 
+	bool loggedFallbackWarning = false;
 	auto openConfiguredOrFallback = [&](
 		ComPtr<IAudioClient>& outClient,
 		ComPtr<IAudioCaptureClient>& outCaptureClient,
 		UniqueWaveFormat& outMixFormat,
 		SampleFormat& outFormat) -> bool
 	{
-		if (openAudioClient(endpointId, isLoopback, useDefault, outClient, outCaptureClient, outMixFormat, outFormat))
+		if (openAudioClient(endpointId, isLoopback, useDefault, outClient, outCaptureClient, outMixFormat, outFormat)) {
+			loggedFallbackWarning = false;
 			return true;
+		}
 		if (!useDefault) {
-			qWarning() << Q_FUNC_INFO << "Failed to open selected WASAPI device - falling back to default output (loopback)";
+			if (!loggedFallbackWarning) {
+				qWarning() << Q_FUNC_INFO << "Failed to open selected WASAPI device - falling back to default output (loopback)";
+				loggedFallbackWarning = true;
+			}
 			return openAudioClient(std::wstring(), true, true, outClient, outCaptureClient, outMixFormat, outFormat);
 		}
 		return false;
@@ -664,15 +744,17 @@ void WindowsSoundManager::captureThreadMain(
 		return;
 	}
 
-	DEBUG_LOW_LEVEL << Q_FUNC_INFO << "WASAPI sample rate:" << mixFormat->nSamplesPerSec << "chans:" << mixFormat->nChannels;
-	signalReady(true, static_cast<unsigned int>(mixFormat->nSamplesPerSec));
+	unsigned int lastNotifiedSampleRate = static_cast<unsigned int>(mixFormat->nSamplesPerSec);
+	DEBUG_LOW_LEVEL << Q_FUNC_INFO << "WASAPI sample rate:" << lastNotifiedSampleRate << "chans:" << mixFormat->nChannels;
+	signalReady(true, lastNotifiedSampleRate);
 
 	int consecutiveFailures = 0;
 	bool timerPausedForRecovery = false;
 
 	while (!isStopSignaled()) {
 		const WORD channels = mixFormat->nChannels;
-		ULONGLONG lastAudioTick = GetTickCount64();
+		const ULONGLONG streamStartTick = GetTickCount64();
+		ULONGLONG lastAudioTick = streamStartTick;
 		bool ringHasAudio = false;
 		bool reopenRequested = false;
 		bool captureError = false;
@@ -696,8 +778,8 @@ void WindowsSoundManager::captureThreadMain(
 				mixFormat.reset();
 				resetEnumerator();
 				{
-					std::lock_guard<std::mutex> lock(m_bufferMutex);
-					m_ringBuffer.reset();
+					std::lock_guard<std::mutex> lock(session->bufferMutex);
+					session->ringBuffer.reset();
 				}
 				return;
 			}
@@ -726,12 +808,12 @@ void WindowsSoundManager::captureThreadMain(
 				}
 
 				if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || !data) {
-					std::lock_guard<std::mutex> lock(m_bufferMutex);
-					m_ringBuffer.pushSilence(numFrames);
+					std::lock_guard<std::mutex> lock(session->bufferMutex);
+					session->ringBuffer.pushSilence(numFrames);
 				} else if (numFrames > 0) {
 					{
-						std::lock_guard<std::mutex> lock(m_bufferMutex);
-						pushDecodedSamples(m_ringBuffer, sampleFormat, data, numFrames, channels);
+						std::lock_guard<std::mutex> lock(session->bufferMutex);
+						pushDecodedSamples(session->ringBuffer, sampleFormat, data, numFrames, channels);
 					}
 					lastAudioTick = GetTickCount64();
 					ringHasAudio = true;
@@ -757,10 +839,17 @@ void WindowsSoundManager::captureThreadMain(
 			if (captureError)
 				break;
 
+			const ULONGLONG nowTick = GetTickCount64();
+			if (consecutiveFailures > 0
+				&& WindowsSoundManagerPolicy::shouldResetFailureCount(static_cast<uint64_t>(nowTick - streamStartTick)))
+			{
+				consecutiveFailures = 0;
+			}
+
 			// Loopback endpoints stop emitting packets when playback pauses; clear stale samples.
-			if (ringHasAudio && (GetTickCount64() - lastAudioTick) >= 100) {
-				std::lock_guard<std::mutex> lock(m_bufferMutex);
-				m_ringBuffer.reset();
+			if (ringHasAudio && (nowTick - lastAudioTick) >= 100) {
+				std::lock_guard<std::mutex> lock(session->bufferMutex);
+				session->ringBuffer.reset();
 				ringHasAudio = false;
 			}
 		}
@@ -770,25 +859,34 @@ void WindowsSoundManager::captureThreadMain(
 		audioClient.reset();
 		mixFormat.reset();
 		{
-			std::lock_guard<std::mutex> lock(m_bufferMutex);
-			m_ringBuffer.reset();
+			std::lock_guard<std::mutex> lock(session->bufferMutex);
+			session->ringBuffer.reset();
 		}
 
 		if (isStopSignaled() || (!reopenRequested && !captureError))
 			break;
 
+		// Only allow an immediate zero-delay reopen when a healthy stream was invalidated
+		// or the Windows default device changed; repeated immediate failures escalate backoff.
 		if (reopenRequested) {
-			consecutiveFailures = 0;
-		} else if (WindowsSoundManagerPolicy::classifyWasapiError(lastErrorHr)
-			== WindowsSoundManagerPolicy::ErrorAction::ReopenWithBackoff)
-		{
-			++consecutiveFailures;
+			if (WindowsSoundManagerPolicy::shouldResetFailureCount(static_cast<uint64_t>(GetTickCount64() - streamStartTick)))
+				consecutiveFailures = 0;
+			else
+				++consecutiveFailures;
+		} else {
+			const bool allowImmediate = (consecutiveFailures == 0)
+				&& (WindowsSoundManagerPolicy::classifyWasapiError(lastErrorHr)
+					== WindowsSoundManagerPolicy::ErrorAction::ReopenImmediately);
+			if (!allowImmediate)
+				++consecutiveFailures;
 		}
 
 		while (!isStopSignaled()) {
 			const uint32_t delayMs = WindowsSoundManagerPolicy::reopenBackoffMs(consecutiveFailures);
 			if (delayMs > 0) {
-				if (!timerPausedForRecovery) {
+				// Defer pausing the timer and clearing LEDs until recovery takes multiple attempts
+				// so a brief device switch does not cause a visible blank flash.
+				if (!timerPausedForRecovery && consecutiveFailures >= 2) {
 					timerPausedForRecovery = true;
 					postCaptureState(false, 0);
 				}
@@ -805,10 +903,17 @@ void WindowsSoundManager::captureThreadMain(
 			}
 
 			if (openConfiguredOrFallback(audioClient, captureClient, mixFormat, sampleFormat)) {
-				consecutiveFailures = 0;
+				// Count this reopen cycle; consecutiveFailures resets once the stream stays healthy
+				// for kHealthyStreamResetMs so immediate post-open failures cannot spin at 0 ms.
+				if (consecutiveFailures == 0)
+					consecutiveFailures = 1;
+				const unsigned int newRate = static_cast<unsigned int>(mixFormat->nSamplesPerSec);
+				if (timerPausedForRecovery || newRate != lastNotifiedSampleRate) {
+					DEBUG_LOW_LEVEL << Q_FUNC_INFO << "WASAPI stream reopened; sample rate:" << newRate << "chans:" << mixFormat->nChannels;
+					postCaptureState(true, newRate);
+					lastNotifiedSampleRate = newRate;
+				}
 				timerPausedForRecovery = false;
-				DEBUG_LOW_LEVEL << Q_FUNC_INFO << "WASAPI stream reopened; sample rate:" << mixFormat->nSamplesPerSec << "chans:" << mixFormat->nChannels;
-				postCaptureState(true, static_cast<unsigned int>(mixFormat->nSamplesPerSec));
 				break;
 			}
 
@@ -847,27 +952,19 @@ void WindowsSoundManager::start(bool isEnabled)
 					   << "- falling back to default output (loopback)";
 		}
 
-		HANDLE stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-		if (!stopEvent) {
-			qCritical() << Q_FUNC_INFO << "CreateEventW(stop) failed:" << GetLastError();
-			m_isEnabled = false;
-			return;
-		}
-		HANDLE reopenEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-		if (!reopenEvent) {
-			qCritical() << Q_FUNC_INFO << "CreateEventW(reopen) failed:" << GetLastError();
-			CloseHandle(stopEvent);
-			m_isEnabled = false;
-			return;
-		}
-		m_stopEvent = stopEvent;
-		m_reopenEvent = reopenEvent;
 		const uint64_t generation = ++m_captureGeneration;
+		auto session = std::make_shared<CaptureSession>(SoundManagerBase::fftSize() * 2, generation, this);
 
-		{
-			std::lock_guard<std::mutex> lock(m_bufferMutex);
-			m_ringBuffer.reset();
+		session->stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+		session->reopenEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+		session->doneEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+		if (!session->stopEvent || !session->reopenEvent || !session->doneEvent) {
+			qCritical() << Q_FUNC_INFO << "CreateEventW failed:" << GetLastError();
+			m_isEnabled = false;
+			return;
 		}
+
+		m_session = session;
 
 		std::promise<CaptureStartResult> readyPromise;
 		std::future<CaptureStartResult> readyFuture = readyPromise.get_future();
@@ -875,11 +972,10 @@ void WindowsSoundManager::start(bool isEnabled)
 		try {
 			m_captureThread = std::thread(
 				&WindowsSoundManager::captureThreadMain,
-				this,
+				session,
 				parsed.endpointId.toStdWString(),
 				parsed.isLoopback,
 				parsed.useDefault,
-				generation,
 				std::move(readyPromise));
 		} catch (const std::system_error& e) {
 			qCritical() << Q_FUNC_INFO << "Failed to start WASAPI capture thread:" << e.what();
@@ -923,9 +1019,12 @@ void WindowsSoundManager::start(bool isEnabled)
 
 void WindowsSoundManager::updateFft()
 {
-	{
-		std::lock_guard<std::mutex> lock(m_bufferMutex);
-		m_ringBuffer.copyLinearized(m_timeDomain.data());
+	std::shared_ptr<CaptureSession> session = m_session;
+	if (session) {
+		std::lock_guard<std::mutex> lock(session->bufferMutex);
+		session->ringBuffer.copyLinearized(m_timeDomain.data());
+	} else {
+		std::fill(m_timeDomain.begin(), m_timeDomain.end(), 0.0f);
 	}
 	m_fftAnalyzer.computeSpectrum(m_timeDomain.data(), m_fft);
 }

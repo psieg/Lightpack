@@ -36,6 +36,7 @@ private Q_SLOTS:
 	void testSoundVisualizerDeviceMigrationDefaults();
 	void testSoundVisualizerDeviceMigrationLegacyIndicesAndInvalid();
 	void testSoundVisualizerDeviceMigrationIdempotentAndEmpty();
+	void testSoundVisualizerDeviceMigrationReadOnlySkipped();
 };
 
 #endif // SETTINGSMIGRATIONTEST_HPP

@@ -606,6 +606,19 @@ void SoundVisualizerTest::testTwinPeaksClearResetsPeakStateAndSanitizesNonFinite
 		QVERIFY(colors[i] != QRgb(0));
 	}
 
+	// PrismatikSoundVisualizer must clamp huge finite magnitudes without float->int overflow UB
+	{
+		auto prismatik = createPrismatikVisualizer();
+		QVERIFY(prismatik != nullptr);
+		prismatik->clear(kNumLeds);
+		std::vector<float> hugeFft(kFftSize, 0.0f);
+		hugeFft[10] = 1e30f;
+		hugeFft[50] = std::numeric_limits<float>::quiet_NaN();
+		hugeFft[100] = std::numeric_limits<float>::infinity();
+		QList<QRgb> pColors(kNumLeds, 0);
+		QVERIFY(prismatik->visualize(hugeFft.data(), hugeFft.size(), pColors, 44100u));
+	}
+
 	// Decay step must never push m_previousPeak below currentPeak
 	visualizer->clear(kNumLeds);
 	std::fill(colors.begin(), colors.end(), 0);
@@ -703,6 +716,11 @@ void SoundVisualizerTest::testWindowsSoundManagerPolicy()
 		QCOMPARE(reopenBackoffMs(4), 1000u);
 		QCOMPARE(reopenBackoffMs(5), 2000u);
 		QCOMPARE(reopenBackoffMs(50), 2000u);
+
+		QVERIFY(!shouldResetFailureCount(0u));
+		QVERIFY(!shouldResetFailureCount(kHealthyStreamResetMs - 1u));
+		QVERIFY(shouldResetFailureCount(kHealthyStreamResetMs));
+		QVERIFY(shouldResetFailureCount(kHealthyStreamResetMs + 5000u));
 	}
 }
 

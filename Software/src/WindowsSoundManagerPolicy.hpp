@@ -180,4 +180,11 @@ inline uint32_t reopenBackoffMs(int consecutiveFailures)
 	return 2000u;
 }
 
+constexpr uint64_t kHealthyStreamResetMs = 1000u;
+
+inline bool shouldResetFailureCount(uint64_t healthyElapsedMs)
+{
+	return healthyElapsedMs >= kHealthyStreamResetMs;
+}
+
 } // namespace WindowsSoundManagerPolicy

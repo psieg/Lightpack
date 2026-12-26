@@ -125,9 +125,8 @@ bool PrismatikSoundVisualizer::visualize(const float* const fftData, const size_
 		float peak = 0;
 		for (size_t bin = b0; bin <= b1; ++bin)
 			if (std::isfinite(fftData[bin]) && peak < fftData[bin]) peak = fftData[bin];
-		int val = sqrt(peak) * /* 3 * */ SpecHeight - 4; // scale it (sqrt to make low values more visible)
-		if (val > SpecHeight) val = SpecHeight; // cap it
-		if (val < 0) val = 0; // cap it
+		const double scaled = std::sqrt(static_cast<double>(peak)) * /* 3 * */ static_cast<double>(SpecHeight) - 4.0; // scale it (sqrt to make low values more visible)
+		int val = static_cast<int>(std::clamp(scaled, 0.0, static_cast<double>(SpecHeight))); // cap it
 
 		if (m_frames % 5 == 0) m_peaks[i] -= 1;
 		if (m_peaks[i] < 0) m_peaks[i] = 0;
