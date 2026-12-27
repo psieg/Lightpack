@@ -1,14 +1,5 @@
 #include <QtCore>
 #include <iostream>
-#ifdef Q_OS_WIN
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#endif
 
 #include "LightpackApplication.hpp"
 #include "Settings.hpp"
@@ -16,26 +7,6 @@
 #include "LogWriter.hpp"
 
 using namespace std;
-
-namespace {
-bool isLogPathReparseOrSymlink(const QString& rawPath)
-{
-	if (rawPath.isEmpty())
-		return false;
-	QFileInfo fi(rawPath);
-	if (fi.isSymLink())
-		return true;
-#ifdef Q_OS_WIN
-	QString nativePath = QDir::toNativeSeparators(QDir::cleanPath(rawPath));
-	while (nativePath.length() > 3 && nativePath.endsWith(QLatin1Char('\\')))
-		nativePath.chop(1);
-	const DWORD attrs = GetFileAttributesW(reinterpret_cast<LPCWSTR>(nativePath.utf16()));
-	if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
-		return true;
-#endif
-	return false;
-}
-} // namespace
 
 
 
@@ -66,7 +37,7 @@ int LogWriter::initEnabled(const QString& logsDirPath)
 		std::cerr << "Failed to rotate old log files." << std::endl;
 
 	const QString logFilePath = logsDirPath + QStringLiteral("/Prismatik.0.log");
-	if (isLogPathReparseOrSymlink(logFilePath)) {
+	if (SettingsScope::Settings::isPathReparseOrSymlink(logFilePath)) {
 		std::cerr << "Refusing to open symlink/reparse log file: '" << logFilePath.toStdString() << "'. Exit." << std::endl;
 		return LightpackApplication::OpenLogsFail_ErrorCode;
 	}
@@ -136,8 +107,8 @@ QDir LogWriter::getLogsDir() {
 }
 
 int LogWriter::setLogsDir(const QString& logsDirPath, const bool create) {
-	if (isLogPathReparseOrSymlink(logsDirPath) ||
-		isLogPathReparseOrSymlink(QFileInfo(QDir::cleanPath(logsDirPath)).absolutePath()))
+	if (SettingsScope::Settings::isPathReparseOrSymlink(logsDirPath) ||
+		SettingsScope::Settings::isPathReparseOrSymlink(QFileInfo(QDir::cleanPath(logsDirPath)).absolutePath()))
 	{
 		std::cerr << "Refusing symlink/reparse logs directory: '" << logsDirPath.toStdString() << "'." << std::endl;
 		return LightpackApplication::LogsDirecroryCreationFail_ErrorCode;
@@ -150,7 +121,7 @@ int LogWriter::setLogsDir(const QString& logsDirPath, const bool create) {
 			return LightpackApplication::LogsDirecroryCreationFail_ErrorCode;
 		}
 	}
-	if (isLogPathReparseOrSymlink(logsDirPath)) {
+	if (SettingsScope::Settings::isPathReparseOrSymlink(logsDirPath)) {
 		return LightpackApplication::LogsDirecroryCreationFail_ErrorCode;
 	}
 	return LightpackApplication::OK_ErrorCode;
@@ -173,7 +144,7 @@ void LogWriter::messageHandler(QtMsgType type, const QMessageLogContext &ctx, co
 
 bool LogWriter::rotateLogFiles(const QDir& logsDir)
 {
-	if (!logsDir.exists() || isLogPathReparseOrSymlink(logsDir.absolutePath()))
+	if (!logsDir.exists() || SettingsScope::Settings::isPathReparseOrSymlink(logsDir.absolutePath()))
 		return false;
 
 	QStringList logFiles = logsDir.entryList(QStringList(QStringLiteral("Prismatik.?.log")), QDir::Files | QDir::NoSymLinks, QDir::Name);
@@ -181,7 +152,7 @@ bool LogWriter::rotateLogFiles(const QDir& logsDir)
 	for (int i = logFiles.count() - 1; i >= StoreLogsLaunches - 1; i--)
 	{
 		const QString target = logsDir.absoluteFilePath(logFiles.at(i));
-		if (isLogPathReparseOrSymlink(target) || !QFile::remove(target)) {
+		if (SettingsScope::Settings::isPathReparseOrSymlink(target) || !QFile::remove(target)) {
 			qCritical() << "Failed to remove log: " << logFiles.at(i);
 			return false;
 		}
@@ -200,7 +171,7 @@ bool LogWriter::rotateLogFiles(const QDir& logsDir)
 		const QString from = logsDir.absoluteFilePath(logFiles.at(i));
 		const QString to = logsDir.absoluteFilePath(QStringLiteral("Prismatik.") + QString::number(num + 1) + QStringLiteral(".log"));
 
-		if (isLogPathReparseOrSymlink(from) || isLogPathReparseOrSymlink(to)) {
+		if (SettingsScope::Settings::isPathReparseOrSymlink(from) || SettingsScope::Settings::isPathReparseOrSymlink(to)) {
 			qCritical() << "Refusing to rotate symlink/reparse log file";
 			return false;
 		}

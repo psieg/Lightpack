@@ -254,24 +254,6 @@ bool setNewOptionLocked(QSettings *settings, const QString &name, const QVariant
 	return false;
 }
 
-bool isPathReparseOrSymlink(const QString &rawPath)
-{
-	if (rawPath.isEmpty())
-		return false;
-	QFileInfo fi(rawPath);
-	if (fi.isSymLink())
-		return true;
-#ifdef Q_OS_WIN
-	QString nativePath = QDir::toNativeSeparators(QDir::cleanPath(rawPath));
-	while (nativePath.length() > 3 && nativePath.endsWith(QLatin1Char('\\')))
-		nativePath.chop(1);
-	const DWORD attrs = GetFileAttributesW(reinterpret_cast<LPCWSTR>(nativePath.utf16()));
-	if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
-		return true;
-#endif
-	return false;
-}
-
 inline const WBAdjustment getLedAdjustment(int ledIndex)
 {
 	using namespace SettingsScope;
@@ -794,6 +776,68 @@ bool Settings::isValidProfileName(const QString & profileName)
 	}
 
 	return true;
+}
+
+bool Settings::isSafeWindowsReparseTag(quint32 reparseTag)
+{
+	// Allow known benign non-redirecting Windows storage/cloud filter reparse tags:
+	// - IO_REPARSE_TAG_CLOUD .. IO_REPARSE_TAG_CLOUD_F (0x9000001A .. 0x9000F01A, mask 0x0000F000)
+	// - IO_REPARSE_TAG_ONEDRIVE (0x80000021, legacy OneDrive placeholder)
+	// - IO_REPARSE_TAG_WOF (0x80000017, Windows Overlay Filter / CompactOS)
+	// - IO_REPARSE_TAG_DEDUP (0x80000013, NTFS Data Deduplication)
+	// Reject symlinks (0xA000000C), mount points/junctions (0xA0000003), AppExecLinks (0x8000001B),
+	// AF_UNIX (0x80000023), WSL symlinks (0xA000001D), and all unknown reparse tags (fail closed).
+	constexpr quint32 kCloudTagBase = 0x9000001Au;
+	constexpr quint32 kCloudTagMask = 0x0000F000u;
+	constexpr quint32 kOneDriveLegacyTag = 0x80000021u;
+	constexpr quint32 kWofTag = 0x80000017u;
+	constexpr quint32 kDedupTag = 0x80000013u;
+
+	if ((reparseTag & ~kCloudTagMask) == kCloudTagBase)
+		return true;
+	return reparseTag == kOneDriveLegacyTag
+		|| reparseTag == kWofTag
+		|| reparseTag == kDedupTag;
+}
+
+bool Settings::isPathReparseOrSymlink(const QString &rawPath)
+{
+	if (rawPath.isEmpty())
+		return false;
+	QFileInfo fi(rawPath);
+	if (fi.isSymLink())
+		return true;
+#ifdef Q_OS_WIN
+	const QString cleaned = QDir::cleanPath(QDir::isRelativePath(rawPath) ? fi.absoluteFilePath() : rawPath);
+	QString nativePath = QDir::toNativeSeparators(cleaned);
+	while (nativePath.length() > 3
+		&& !nativePath.endsWith(QStringLiteral(":\\"))
+		&& nativePath.endsWith(QLatin1Char('\\')))
+	{
+		nativePath.chop(1);
+	}
+	const DWORD attrs = GetFileAttributesW(reinterpret_cast<LPCWSTR>(nativePath.utf16()));
+	if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+	{
+		const QString wildcardCheck = (nativePath.startsWith(QStringLiteral("\\\\?\\"))
+			|| nativePath.startsWith(QStringLiteral("\\\\.\\")))
+			? nativePath.mid(4)
+			: nativePath;
+		if (wildcardCheck.contains(QLatin1Char('*')) || wildcardCheck.contains(QLatin1Char('?')))
+			return true;
+
+		WIN32_FIND_DATAW findData{};
+		HANDLE hFind = FindFirstFileW(reinterpret_cast<LPCWSTR>(nativePath.utf16()), &findData);
+		if (hFind == INVALID_HANDLE_VALUE)
+			return true;
+		FindClose(hFind);
+
+		if ((findData.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0)
+			return true;
+		return !isSafeWindowsReparseTag(static_cast<quint32>(findData.dwReserved0));
+	}
+#endif
+	return false;
 }
 
 void Settings::loadOrCreateProfile(const QString & profileName)

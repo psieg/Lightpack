@@ -75,6 +75,8 @@ public:
 
 	static QStringList findAllProfiles();
 	static bool isValidProfileName(const QString & profileName);
+	static bool isSafeWindowsReparseTag(quint32 reparseTag);
+	static bool isPathReparseOrSymlink(const QString &rawPath);
 	static void loadOrCreateProfile(const QString & configName);
 	static bool renameCurrentProfile(const QString & configName);
 	static void removeCurrentProfile();

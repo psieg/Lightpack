@@ -2872,6 +2872,7 @@ void LedDeviceManagerTest::testSettingsRenameCurrentProfileFailureAndSuccess()
 #else
 		QVERIFY(!QFileInfo::exists(symlinkPath));
 #endif
+		QCOMPARE(Settings::isPathReparseOrSymlink(symlinkPath), true);
 		QCOMPARE(Settings::isValidProfileName(symlinkName), false);
 		QCOMPARE(Settings::renameCurrentProfile(symlinkName), false);
 		QCOMPARE(renameSpy.count(), 0);
@@ -2891,6 +2892,7 @@ void LedDeviceManagerTest::testSettingsRenameCurrentProfileFailureAndSuccess()
 	QCOMPARE(Settings::getGrabSlowdown(), 77);
 	QVERIFY(!QFileInfo::exists(srcPath));
 	QVERIFY(QFileInfo::exists(destPath));
+	QCOMPARE(Settings::isPathReparseOrSymlink(destPath), false);
 
 	// 5. Case-only rename: must succeed on case-sensitive filesystems, and either succeed or leave profile intact on case-insensitive ones
 	const bool isCaseSensitiveFs = !QFileInfo::exists(caseOnlyPath);
@@ -3003,4 +3005,29 @@ void LedDeviceManagerTest::testSettingsCrossThreadMigrateProfileCoordinates()
 	}
 #endif
 #endif
+}
+
+void LedDeviceManagerTest::testSettingsWindowsReparseTagClassification()
+{
+	// Allow-listed non-redirecting cloud/storage filter tags
+	for (quint32 i = 0; i < 16; ++i) {
+		const quint32 cloudTag = 0x9000001Au | (i << 12);
+		QVERIFY2(Settings::isSafeWindowsReparseTag(cloudTag),
+			qPrintable(QStringLiteral("Expected cloud tag 0x%1 to be allowed").arg(cloudTag, 8, 16, QLatin1Char('0'))));
+	}
+	QCOMPARE(Settings::isSafeWindowsReparseTag(0x80000021u), true); // IO_REPARSE_TAG_ONEDRIVE
+	QCOMPARE(Settings::isSafeWindowsReparseTag(0x80000017u), true); // IO_REPARSE_TAG_WOF
+	QCOMPARE(Settings::isSafeWindowsReparseTag(0x80000013u), true); // IO_REPARSE_TAG_DEDUP
+
+	// Redirecting / special / unknown tags must fail closed
+	QCOMPARE(Settings::isSafeWindowsReparseTag(0xA000000Cu), false); // IO_REPARSE_TAG_SYMLINK
+	QCOMPARE(Settings::isSafeWindowsReparseTag(0xA0000003u), false); // IO_REPARSE_TAG_MOUNT_POINT
+	QCOMPARE(Settings::isSafeWindowsReparseTag(0xA000001Du), false); // IO_REPARSE_TAG_LX_SYMLINK
+	QCOMPARE(Settings::isSafeWindowsReparseTag(0x8000001Bu), false); // IO_REPARSE_TAG_APPEXECLINK
+	QCOMPARE(Settings::isSafeWindowsReparseTag(0x80000023u), false); // IO_REPARSE_TAG_AF_UNIX
+	QCOMPARE(Settings::isSafeWindowsReparseTag(0x80000014u), false); // IO_REPARSE_TAG_NFS
+	QCOMPARE(Settings::isSafeWindowsReparseTag(0xA000001Au), false); // name-surrogate bit set on cloud base
+	QCOMPARE(Settings::isSafeWindowsReparseTag(0x9001001Au), false); // out-of-mask bit set
+	QCOMPARE(Settings::isSafeWindowsReparseTag(0u), false);
+	QCOMPARE(Settings::isSafeWindowsReparseTag(0xFFFFFFFFu), false);
 }
