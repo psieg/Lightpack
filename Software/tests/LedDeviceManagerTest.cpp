@@ -2864,7 +2864,15 @@ void LedDeviceManagerTest::testSettingsRenameCurrentProfileFailureAndSuccess()
 		QFile::encodeName(symlinkPath).constData()) == 0);
 #endif
 	if (symlinkCreated) {
+		QVERIFY(!QFileInfo::exists(danglingTarget));
+#ifdef Q_OS_WIN
+		const DWORD attrs = GetFileAttributesW(
+			reinterpret_cast<LPCWSTR>(QDir::toNativeSeparators(symlinkPath).utf16()));
+		QVERIFY(attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0);
+#else
 		QVERIFY(!QFileInfo::exists(symlinkPath));
+#endif
+		QCOMPARE(Settings::isValidProfileName(symlinkName), false);
 		QCOMPARE(Settings::renameCurrentProfile(symlinkName), false);
 		QCOMPARE(renameSpy.count(), 0);
 		QCOMPARE(Settings::getCurrentProfileName(), srcName);
