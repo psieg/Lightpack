@@ -25,13 +25,14 @@
 
 #pragma once
 
-#include <QTime>
+#include <QTimer>
 #include "SoundManagerBase.hpp"
 #include <pulse/pulseaudio.h>
-#include <vector>
-#include <mutex>
-
+#include <atomic>
 #include <cmath>
+#include <mutex>
+#include <vector>
+
 #include <fftw3.h>
 
 enum w_type
@@ -53,13 +54,13 @@ public:
 	virtual ~PulseAudioSoundManager();
 
 public:
-	virtual void start(bool isMoodLampEnabled);
+	void start(bool isEnabled) override;
 	void addDevice(const pa_source_info *l, int eol);
 
 protected:
-	virtual bool init();
-	virtual void populateDeviceList(QList<SoundManagerDeviceInfo>& devices, int& recommended);
-	virtual void updateFft();
+	bool init() override;
+	void populateDeviceList(QList<SoundManagerDeviceInfo>& devices, int& recommended) override;
+	void updateFft() override;
 	void checkPulse();
 
 private:
@@ -69,16 +70,23 @@ private:
 		SoundManagerDeviceInfo::Kind kind;
 	};
 
+	static QList<QByteArray> buildConnectCandidates(
+		int deviceIndex,
+		const QList<PulseDevice> &devices,
+		const QByteArray &resolvedDefaultMonitor);
+
 	void Uninit();
-	void init_buffers();
+	bool init_buffers();
+	void clearFftStaging();
+	void clearFftBuffers();
 	void process_fft();
 	void consumeAudioData(const void *padata, size_t nbytes);
 	void populatePulseaudioDeviceList();
+	QByteArray resolveDefaultMonitorSourceLocked();
 	bool connectRecordStream(const QByteArray &sourceName, const pa_buffer_attr &bufferAttr);
 
 	friend class PulseAudioSoundManagerTest;
 
-	static void *pa_fft_thread(void *arg);
 	static void context_state_cb(pa_context *c, void *userdata);
 	static void stream_state_cb(pa_stream *s, void *userdata);
 	static void stream_read_cb (pa_stream *p, size_t nbytes, void *userdata);
@@ -91,17 +99,17 @@ private:
 
 	QTimer m_timer;
 	QTimer m_pa_alive_timer;
+	// Leaf mutex (never held across any libpulse/pa_threaded_mainloop call) protecting m_fftStaging.
 	std::mutex m_mutex;
-	int m_cont = 0;
+	std::atomic<bool> m_cont{ false };
 
 	/* Pulse */
-	int m_pa_ready = 0;
+	std::atomic<int> m_pa_ready{ 0 };
 	pa_threaded_mainloop *m_main_loop = nullptr;
 	pa_context *m_context = nullptr;
 	pa_stream *m_stream = nullptr;
 	char *m_server = nullptr; // TODO: add server selector?
-	int m_error;
-	pa_sample_spec m_ss{ PA_SAMPLE_FLOAT32LE, 44100, 1 };
+	pa_sample_spec m_ss{ PA_SAMPLE_FLOAT32NE, 44100, 1 };
 	int m_buffering = 50;
 	QList<PulseDevice> m_devices; // buffer devices for index-to-name mapping purposes
 
@@ -111,8 +119,9 @@ private:
 	size_t m_buffer_samples = 0;
 
 	/* FFT */
-	fftwf_complex *m_output = nullptr; //special buffer with proper SIMD alignments
+	fftwf_complex *m_output = nullptr; // special buffer with proper SIMD alignments
 	std::vector<float> m_input;
 	fftwf_plan m_plan = nullptr;
 	std::vector<float> m_weights;
+	std::vector<float> m_fftStaging;
 };

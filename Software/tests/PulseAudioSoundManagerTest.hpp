@@ -42,4 +42,8 @@ private Q_SLOTS:
 	void testVisualizerRespondsToLowAndMidFrequencies();
 	void testSetVisualizerClearsStaleColors();
 	void testSampleRateUpdateAndReset();
+	void testFftStagingIsolationAndConcurrentReadWrite();
+	void testNonFiniteAudioSamplesSanitized();
+	void testBuildConnectCandidatesForPipeWireAndSavedDevices();
+	void testDeviceListGroupingSortingAndSetDeviceRecovery();
 };

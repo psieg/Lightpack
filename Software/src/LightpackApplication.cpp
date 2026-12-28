@@ -919,6 +919,11 @@ void LightpackApplication::initGrabManager()
 		connect(settings(), &Settings::currentProfileInited,			m_soundManager, &SoundManagerBase::settingsProfileChanged);
 #endif
 
+	// Connect SettingsWindow::handleProfileLoaded after SoundManagerBase::settingsProfileChanged
+	// so SoundManager reloads the new profile's device/visualizer before handleProfileLoaded triggers startBacklight().
+	if (!m_noGui && m_settingsWindow)
+		connect(settings(), &Settings::currentProfileInited,			m_settingsWindow, &SettingsWindow::handleProfileLoaded);
+
 	// Connections to signals which will be connected to ILedDevice
 	if (!m_noGui && m_settingsWindow)
 	{

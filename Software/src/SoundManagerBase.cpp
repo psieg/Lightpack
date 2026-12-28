@@ -96,8 +96,7 @@ void SoundManagerBase::setSampleRate(unsigned int sampleRate)
 		return;
 
 	m_sampleRate = effectiveRate;
-	if (m_visualizer)
-		m_visualizer->clear(static_cast<int>(m_colors.size()));
+	initColors(static_cast<int>(m_colors.size()));
 }
 
 QString SoundManagerBase::defaultOutputDeviceName()
