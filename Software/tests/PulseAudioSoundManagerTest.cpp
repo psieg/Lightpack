@@ -162,6 +162,8 @@ public:
 
 	int failingDeviceId{ SoundManagerDeviceInfo::DefaultInputId };
 	QList<QPair<bool, int>> startCalls;
+	using SoundManagerBase::m_isEnabled;
+	using SoundManagerBase::m_isRequested;
 };
 
 } // namespace
@@ -756,4 +758,74 @@ void PulseAudioSoundManagerTest::testDeviceListGroupingSortingAndSetDeviceRecove
 	mgr.setDevice(SoundManagerDeviceInfo::DefaultOutputId);
 	QCOMPARE(mgr.startCalls.size(), 1);
 	QCOMPARE(mgr.startCalls[0], qMakePair(true, SoundManagerDeviceInfo::DefaultOutputId));
+}
+
+void PulseAudioSoundManagerTest::testReconnectBackoffAndStartFalseStopsTimer()
+{
+	// Bounded exponential backoff: 1s, 1s, 2s, 4s, 8s, 16s, 30s, 30s...
+	QCOMPARE(PulseAudioSoundManager::nextReconnectDelayMs(0), 1000);
+	QCOMPARE(PulseAudioSoundManager::nextReconnectDelayMs(1), 1000);
+	QCOMPARE(PulseAudioSoundManager::nextReconnectDelayMs(2), 2000);
+	QCOMPARE(PulseAudioSoundManager::nextReconnectDelayMs(3), 4000);
+	QCOMPARE(PulseAudioSoundManager::nextReconnectDelayMs(4), 8000);
+	QCOMPARE(PulseAudioSoundManager::nextReconnectDelayMs(5), 16000);
+	QCOMPARE(PulseAudioSoundManager::nextReconnectDelayMs(6), 30000);
+	QCOMPARE(PulseAudioSoundManager::nextReconnectDelayMs(20), 30000);
+
+	// start(false) from a failed-retry state (m_isEnabled == false, m_isRequested == true)
+	// must stop m_pa_alive_timer and reset retry state
+	PulseAudioSoundManager manager;
+	manager.m_isRequested = true;
+	manager.m_isEnabled = false;
+	manager.m_reconnectFailures = 4;
+	manager.m_reconnectFailureLogged = true;
+	manager.scheduleReconnectTimer();
+	QVERIFY(manager.m_pa_alive_timer.isActive());
+	QCOMPARE(manager.m_pa_alive_timer.interval(), 8000);
+
+	manager.start(false);
+	QVERIFY(!manager.m_pa_alive_timer.isActive());
+	QCOMPARE(manager.m_isRequested, false);
+	QCOMPARE(manager.m_reconnectFailures, 0);
+	QCOMPARE(manager.m_reconnectFailureLogged, false);
+}
+
+void PulseAudioSoundManagerTest::testSettingsProfileChangedLeavingSoundVizDoesNotRestartCapture()
+{
+	const Lightpack::Mode prevMode = Settings::getLightpackMode();
+	const int prevDevice = Settings::getSoundVisualizerDevice();
+	const auto restore = qScopeGuard([prevMode, prevDevice]() {
+		Settings::setLightpackMode(prevMode);
+		Settings::setSoundVisualizerDevice(prevDevice);
+	});
+
+	FakeSoundManagerForPolicyTest mgr;
+	Settings::setLightpackMode(Lightpack::SoundVisualizeMode);
+	Settings::setSoundVisualizerDevice(1);
+	mgr.setDevice(1);
+	mgr.start(true);
+	QCOMPARE(mgr.m_isEnabled, true);
+	QCOMPARE(mgr.m_isRequested, true);
+
+	// 1. Switching away from SoundVisualizeMode to AmbilightMode with a different device
+	// must stop capture and must NOT spuriously start(true) on the new profile's device
+	Settings::setLightpackMode(Lightpack::AmbilightMode);
+	Settings::setSoundVisualizerDevice(2);
+	mgr.startCalls.clear();
+	mgr.settingsProfileChanged(QStringLiteral("AmbilightProfile"));
+	QCOMPARE(mgr.startCalls.size(), 1);
+	QCOMPARE(mgr.startCalls[0], qMakePair(false, 1));
+	QCOMPARE(mgr.m_isEnabled, false);
+	QCOMPARE(mgr.m_isRequested, false);
+
+	// 2. Staying in SoundVisualizeMode while switching devices stops old and starts new once
+	Settings::setLightpackMode(Lightpack::SoundVisualizeMode);
+	mgr.start(true);
+	Settings::setSoundVisualizerDevice(3);
+	mgr.startCalls.clear();
+	mgr.settingsProfileChanged(QStringLiteral("SoundVizProfile2"));
+	QCOMPARE(mgr.startCalls.size(), 2);
+	QCOMPARE(mgr.startCalls[0], qMakePair(false, 2));
+	QCOMPARE(mgr.startCalls[1], qMakePair(true, 3));
+	QCOMPARE(mgr.m_isEnabled, true);
 }

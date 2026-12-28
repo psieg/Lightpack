@@ -46,4 +46,6 @@ private Q_SLOTS:
 	void testNonFiniteAudioSamplesSanitized();
 	void testBuildConnectCandidatesForPipeWireAndSavedDevices();
 	void testDeviceListGroupingSortingAndSetDeviceRecovery();
+	void testReconnectBackoffAndStartFalseStopsTimer();
+	void testSettingsProfileChangedLeavingSoundVizDoesNotRestartCapture();
 };

@@ -74,8 +74,12 @@ private:
 		int deviceIndex,
 		const QList<PulseDevice> &devices,
 		const QByteArray &resolvedDefaultMonitor);
+	static int nextReconnectDelayMs(int consecutiveFailures);
 
 	void Uninit();
+	bool initInternal(bool logErrors);
+	void startCaptureInternal(bool isRetry);
+	void scheduleReconnectTimer();
 	bool init_buffers();
 	void clearFftStaging();
 	void clearFftBuffers();
@@ -83,7 +87,7 @@ private:
 	void consumeAudioData(const void *padata, size_t nbytes);
 	void populatePulseaudioDeviceList();
 	QByteArray resolveDefaultMonitorSourceLocked();
-	bool connectRecordStream(const QByteArray &sourceName, const pa_buffer_attr &bufferAttr);
+	bool connectRecordStream(const QByteArray &sourceName, const pa_buffer_attr &bufferAttr, bool logWarnings);
 
 	friend class PulseAudioSoundManagerTest;
 
@@ -105,6 +109,8 @@ private:
 
 	/* Pulse */
 	std::atomic<int> m_pa_ready{ 0 };
+	int m_reconnectFailures = 0;
+	bool m_reconnectFailureLogged = false;
 	pa_threaded_mainloop *m_main_loop = nullptr;
 	pa_context *m_context = nullptr;
 	pa_stream *m_stream = nullptr;

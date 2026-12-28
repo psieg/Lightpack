@@ -225,6 +225,11 @@ void SoundManagerBase::settingsProfileChanged(const QString &profileName)
 {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO;
 	Q_UNUSED(profileName)
+	if ((m_isEnabled || m_isRequested)
+		&& Settings::getLightpackMode() != Lightpack::SoundVisualizeMode)
+	{
+		start(false);
+	}
 	initFromSettings();
 }
 

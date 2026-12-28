@@ -158,7 +158,6 @@ PulseAudioSoundManager::PulseAudioSoundManager(QObject *parent) : SoundManagerBa
 	m_timer.setTimerType(Qt::PreciseTimer);
 	connect(&m_timer, &QTimer::timeout, this, &PulseAudioSoundManager::updateColors);
 
-	m_pa_alive_timer.setTimerType(Qt::PreciseTimer);
 	connect(&m_pa_alive_timer, &QTimer::timeout, this, &PulseAudioSoundManager::checkPulse);
 }
 
@@ -232,6 +231,11 @@ void PulseAudioSoundManager::Uninit()
 
 bool PulseAudioSoundManager::init()
 {
+	return initInternal(/*logErrors=*/true);
+}
+
+bool PulseAudioSoundManager::initInternal(bool logErrors)
+{
 	if (m_main_loop || m_context || m_stream)
 		Uninit();
 
@@ -240,23 +244,19 @@ bool PulseAudioSoundManager::init()
 	m_ss.format = PA_SAMPLE_FLOAT32NE;
 	m_ss.rate = SoundVisualizerBase::kDefaultSampleRateHz;
 	m_ss.channels = 1;
-	setSampleRate(m_ss.rate);
-
-	if (!init_buffers()) {
-		Uninit();
-		return false;
-	}
 
 	m_main_loop = pa_threaded_mainloop_new();
 	if (!m_main_loop) {
-		qCritical() << Q_FUNC_INFO << "pa_threaded_mainloop_new failed";
+		if (logErrors)
+			qCritical() << Q_FUNC_INFO << "pa_threaded_mainloop_new failed";
 		Uninit();
 		return false;
 	}
 
 	m_context = pa_context_new(pa_threaded_mainloop_get_api(m_main_loop), "Prismatik");
 	if (!m_context) {
-		qCritical() << Q_FUNC_INFO << "pa_context_new failed";
+		if (logErrors)
+			qCritical() << Q_FUNC_INFO << "pa_context_new failed";
 		pa_threaded_mainloop_free(m_main_loop);
 		m_main_loop = nullptr;
 		Uninit();
@@ -267,7 +267,8 @@ bool PulseAudioSoundManager::init()
 	// Lock the mainloop so that callbacks cannot race before the context is ready
 	pa_threaded_mainloop_lock(m_main_loop);
 	if (pa_threaded_mainloop_start(m_main_loop) < 0) {
-		qCritical() << Q_FUNC_INFO << "pa_threaded_mainloop_start failed";
+		if (logErrors)
+			qCritical() << Q_FUNC_INFO << "pa_threaded_mainloop_start failed";
 		pa_context_set_state_callback(m_context, nullptr, nullptr);
 		pa_context_unref(m_context);
 		m_context = nullptr;
@@ -280,7 +281,8 @@ bool PulseAudioSoundManager::init()
 
 	const int ret = pa_context_connect(m_context, m_server, PA_CONTEXT_NOFLAGS, nullptr);
 	if (ret < 0) {
-		qWarning() << "pa_context_connect failed:" << pulseContextErrorString(m_context);
+		if (logErrors)
+			qWarning() << "pa_context_connect failed:" << pulseContextErrorString(m_context);
 		goto unlock_and_fail;
 	}
 
@@ -296,6 +298,13 @@ bool PulseAudioSoundManager::init()
 	}
 
 	pa_threaded_mainloop_unlock(m_main_loop);
+
+	// Defer FFTW plan and Hann weight allocation until the PA context is actually ready.
+	setSampleRate(m_ss.rate);
+	if (!init_buffers()) {
+		Uninit();
+		return false;
+	}
 
 	populatePulseaudioDeviceList();
 
@@ -331,12 +340,14 @@ void PulseAudioSoundManager::populatePulseaudioDeviceList()
 	if (!m_main_loop || !m_context)
 		return;
 
+	bool aborted = false;
 	pa_threaded_mainloop_lock(m_main_loop);
 	if (m_pa_ready.load(std::memory_order_acquire) == 1) {
 		pa_operation *pa_op = pa_context_get_source_info_list(m_context, pa_devicelist_cb, this);
 		if (pa_op) {
 			while (pa_operation_get_state(pa_op) == PA_OPERATION_RUNNING) {
 				if (m_pa_ready.load(std::memory_order_acquire) != 1 || !m_cont.load(std::memory_order_acquire)) {
+					aborted = true;
 					pa_operation_cancel(pa_op);
 					break;
 				}
@@ -346,6 +357,11 @@ void PulseAudioSoundManager::populatePulseaudioDeviceList()
 		}
 	}
 	pa_threaded_mainloop_unlock(m_main_loop);
+
+	if (aborted) {
+		m_devices.clear();
+		return;
+	}
 
 	// Keep sink monitors (id = 1..M) ahead of physical inputs (id = M+1..M+K)
 	// so existing saved monitor indices stay stable across upgrades.
@@ -358,10 +374,26 @@ void PulseAudioSoundManager::populateDeviceList(QList<SoundManagerDeviceInfo>& d
 {
 	bool freshlyInited = false;
 	if (m_isInited && m_pa_ready.load(std::memory_order_acquire) != 1) {
+		m_timer.stop();
+		m_isEnabled = false;
 		Uninit();
-		freshlyInited = init();
+		freshlyInited = initInternal(/*logErrors=*/true);
+		if (freshlyInited) {
+			if (m_isRequested) {
+				m_reconnectFailures = 0;
+				m_reconnectFailureLogged = false;
+				startCaptureInternal(/*isRetry=*/false);
+			}
+		} else {
+			if (m_visualizer)
+				m_visualizer->stop();
+			if (m_isRequested) {
+				++m_reconnectFailures;
+				scheduleReconnectTimer();
+			}
+		}
 	}
-	if (!freshlyInited)
+	if (!freshlyInited && m_isInited)
 		populatePulseaudioDeviceList();
 
 	devices.append(SoundManagerDeviceInfo(defaultOutputDeviceName(), SoundManagerDeviceInfo::DefaultOutputId, SoundManagerDeviceInfo::Default));
@@ -447,14 +479,31 @@ QList<QByteArray> PulseAudioSoundManager::buildConnectCandidates(
 	return candidates;
 }
 
-bool PulseAudioSoundManager::connectRecordStream(const QByteArray &sourceName, const pa_buffer_attr &bufferAttr)
+int PulseAudioSoundManager::nextReconnectDelayMs(int consecutiveFailures)
+{
+	constexpr int kBaseDelayMs = 1000;
+	constexpr int kMaxDelayMs = 30000;
+	if (consecutiveFailures <= 1)
+		return kBaseDelayMs;
+	const int shift = std::min(consecutiveFailures - 1, 5);
+	return std::min(kBaseDelayMs << shift, kMaxDelayMs);
+}
+
+void PulseAudioSoundManager::scheduleReconnectTimer()
+{
+	if (m_isRequested)
+		m_pa_alive_timer.start(nextReconnectDelayMs(m_reconnectFailures));
+}
+
+bool PulseAudioSoundManager::connectRecordStream(const QByteArray &sourceName, const pa_buffer_attr &bufferAttr, bool logWarnings)
 {
 	m_pa_samples_read = 0;
 	clearFftStaging();
 
 	m_stream = pa_stream_new(m_context, "Prismatik", &m_ss, nullptr);
 	if (!m_stream) {
-		qWarning() << Q_FUNC_INFO << "pa_stream_new failed:" << pulseContextErrorString(m_context);
+		if (logWarnings)
+			qWarning() << Q_FUNC_INFO << "pa_stream_new failed:" << pulseContextErrorString(m_context);
 		return false;
 	}
 
@@ -464,9 +513,11 @@ bool PulseAudioSoundManager::connectRecordStream(const QByteArray &sourceName, c
 	const char *dev = sourceName.isEmpty() ? nullptr : sourceName.constData();
 	const int ret = pa_stream_connect_record(m_stream, dev, &bufferAttr, PA_STREAM_ADJUST_LATENCY);
 	if (ret < 0) {
-		qWarning() << Q_FUNC_INFO << "Pulseaudio failed to connect to device"
-				   << (sourceName.isEmpty() ? QByteArrayLiteral("<default>") : sourceName)
-				   << ":" << pulseContextErrorString(m_context);
+		if (logWarnings) {
+			qWarning() << Q_FUNC_INFO << "Pulseaudio failed to connect to device"
+					   << (sourceName.isEmpty() ? QByteArrayLiteral("<default>") : sourceName)
+					   << ":" << pulseContextErrorString(m_context);
+		}
 	} else {
 		for (;;) {
 			const pa_stream_state_t stream_state = pa_stream_get_state(m_stream);
@@ -481,13 +532,16 @@ bool PulseAudioSoundManager::connectRecordStream(const QByteArray &sourceName, c
 				return true;
 			}
 			if (!PA_STREAM_IS_GOOD(stream_state)) {
-				qWarning() << Q_FUNC_INFO << "Pulseaudio stream failed to connect to device"
-						   << (sourceName.isEmpty() ? QByteArrayLiteral("<default>") : sourceName)
-						   << "state:" << stream_state << "error:" << pulseContextErrorString(m_context);
+				if (logWarnings) {
+					qWarning() << Q_FUNC_INFO << "Pulseaudio stream failed to connect to device"
+							   << (sourceName.isEmpty() ? QByteArrayLiteral("<default>") : sourceName)
+							   << "state:" << stream_state << "error:" << pulseContextErrorString(m_context);
+				}
 				break;
 			}
 			if (m_pa_ready.load(std::memory_order_acquire) != 1 || !m_cont.load(std::memory_order_acquire)) {
-				qWarning() << Q_FUNC_INFO << "Pulseaudio context lost while connecting to device" << sourceName;
+				if (logWarnings)
+					qWarning() << Q_FUNC_INFO << "Pulseaudio context lost while connecting to device" << sourceName;
 				break;
 			}
 			pa_threaded_mainloop_wait(m_main_loop);
@@ -532,107 +586,22 @@ void PulseAudioSoundManager::context_state_cb(pa_context *c, void *userdata)
 
 void PulseAudioSoundManager::start(bool isEnabled)
 {
-	using namespace std::chrono_literals;
-
 	m_isRequested = isEnabled;
 
-	if (m_isEnabled == isEnabled)
-		return;
-
-	if (isEnabled)
+	if (!isEnabled)
 	{
-		if (m_isInited && m_pa_ready.load(std::memory_order_acquire) != 1)
-			Uninit();
-
-		if (!m_isInited)
-		{
-			if (!init()) {
-				m_isEnabled = false;
-				m_pa_alive_timer.start(1s);
-				if (m_visualizer)
-					m_visualizer->stop();
-				return;
-			}
-		}
-
-		if (!m_stream)
-		{
-			clearFftBuffers();
-
-			// Sets individual read callback fragsize but recording itself
-			// still "lags" ~1sec (read_cb is called in bursts) without
-			// PA_STREAM_ADJUST_LATENCY
-			pa_buffer_attr buffer_attr;
-			buffer_attr.maxlength = static_cast<uint32_t>(-1);
-			buffer_attr.tlength = static_cast<uint32_t>(-1);
-			buffer_attr.prebuf = static_cast<uint32_t>(-1);
-			buffer_attr.minreq = static_cast<uint32_t>(-1);
-			buffer_attr.fragsize = pa_usec_to_bytes(static_cast<pa_usec_t>(m_buffering) * 1000, &m_ss);
-
-			if (m_device == SoundManagerDeviceInfo::DefaultOutputId || m_device == 0) {
-				qInfo() << "Pulseaudio device: Default output (loopback)";
-			} else if (m_device == SoundManagerDeviceInfo::DefaultInputId) {
-				qInfo() << "Pulseaudio device: Default input";
-			} else if (m_device >= 1 && m_device <= m_devices.size()) {
-				qInfo() << "Pulseaudio device:" << m_devices[m_device - 1].description;
-			} else {
-				qWarning() << Q_FUNC_INFO << "Saved device index" << m_device
-						   << "out of range - falling back to default output (loopback)";
-			}
-
-			pa_threaded_mainloop_lock(m_main_loop);
-			if (m_pa_ready.load(std::memory_order_acquire) != 1) {
-				pa_threaded_mainloop_unlock(m_main_loop);
-				Uninit();
-				m_isEnabled = false;
-				m_pa_alive_timer.start(1s);
-				if (m_visualizer)
-					m_visualizer->stop();
-				return;
-			}
-
-			const QByteArray resolvedMonitor = (m_device != SoundManagerDeviceInfo::DefaultInputId)
-				? resolveDefaultMonitorSourceLocked()
-				: QByteArray();
-			const QList<QByteArray> candidates = buildConnectCandidates(m_device, m_devices, resolvedMonitor);
-
-			bool connected = false;
-			for (const QByteArray &candidate : candidates) {
-				if (connectRecordStream(candidate, buffer_attr)) {
-					connected = true;
-					break;
-				}
-				if (m_pa_ready.load(std::memory_order_acquire) != 1)
-					break;
-			}
-			const bool contextStillReady = (m_pa_ready.load(std::memory_order_acquire) == 1);
-			pa_threaded_mainloop_unlock(m_main_loop);
-
-			if (!connected) {
-				qCritical() << Q_FUNC_INFO << "Pulseaudio failed to connect to stream";
-				clearFftBuffers();
-				m_isEnabled = false;
-				if (!contextStillReady) {
-					Uninit();
-					m_pa_alive_timer.start(1s);
-				}
-				if (m_visualizer)
-					m_visualizer->stop();
-				return;
-			}
-		}
-
-		m_isEnabled = true;
-
-		// setup update timer (40hz)
-		m_timer.start(25ms);
-		m_pa_alive_timer.start(1s);
-	}
-	else
-	{
-		m_isEnabled = false;
 		m_timer.stop();
 		m_pa_alive_timer.stop();
+		m_reconnectFailures = 0;
+		m_reconnectFailureLogged = false;
+
+		if (!m_isEnabled && !m_stream) {
+			if (m_visualizer)
+				m_visualizer->stop();
+			return;
+		}
+
+		m_isEnabled = false;
 		if (m_stream) {
 			if (m_main_loop)
 				pa_threaded_mainloop_lock(m_main_loop);
@@ -643,14 +612,127 @@ void PulseAudioSoundManager::start(bool isEnabled)
 		}
 		clearFftBuffers();
 		setSampleRate(SoundVisualizerBase::kDefaultSampleRateHz);
+		if (m_visualizer)
+			m_visualizer->stop();
+		return;
 	}
 
-	if (m_visualizer == nullptr)
-		return;
 	if (m_isEnabled)
+		return;
+
+	m_reconnectFailures = 0;
+	m_reconnectFailureLogged = false;
+	startCaptureInternal(/*isRetry=*/false);
+}
+
+void PulseAudioSoundManager::startCaptureInternal(bool isRetry)
+{
+	using namespace std::chrono_literals;
+
+	const bool logErrors = !m_reconnectFailureLogged;
+
+	if (m_isInited && m_pa_ready.load(std::memory_order_acquire) != 1)
+		Uninit();
+
+	if (!m_isInited)
+	{
+		if (!initInternal(logErrors)) {
+			m_isEnabled = false;
+			m_reconnectFailureLogged = true;
+			++m_reconnectFailures;
+			scheduleReconnectTimer();
+			if (m_visualizer)
+				m_visualizer->stop();
+			return;
+		}
+	}
+
+	if (!m_stream)
+	{
+		clearFftBuffers();
+
+		// Sets individual read callback fragsize but recording itself
+		// still "lags" ~1sec (read_cb is called in bursts) without
+		// PA_STREAM_ADJUST_LATENCY
+		pa_buffer_attr buffer_attr;
+		buffer_attr.maxlength = static_cast<uint32_t>(-1);
+		buffer_attr.tlength = static_cast<uint32_t>(-1);
+		buffer_attr.prebuf = static_cast<uint32_t>(-1);
+		buffer_attr.minreq = static_cast<uint32_t>(-1);
+		buffer_attr.fragsize = pa_usec_to_bytes(static_cast<pa_usec_t>(m_buffering) * 1000, &m_ss);
+
+		if (logErrors) {
+			if (m_device == SoundManagerDeviceInfo::DefaultOutputId || m_device == 0) {
+				qInfo() << "Pulseaudio device: Default output (loopback)";
+			} else if (m_device == SoundManagerDeviceInfo::DefaultInputId) {
+				qInfo() << "Pulseaudio device: Default input";
+			} else if (m_device >= 1 && m_device <= m_devices.size()) {
+				qInfo() << "Pulseaudio device:" << m_devices[m_device - 1].description;
+			} else {
+				qWarning() << Q_FUNC_INFO << "Saved device index" << m_device
+						   << "out of range - falling back to default output (loopback)";
+			}
+		}
+
+		pa_threaded_mainloop_lock(m_main_loop);
+		if (m_pa_ready.load(std::memory_order_acquire) != 1) {
+			pa_threaded_mainloop_unlock(m_main_loop);
+			Uninit();
+			m_isEnabled = false;
+			m_reconnectFailureLogged = true;
+			++m_reconnectFailures;
+			scheduleReconnectTimer();
+			if (m_visualizer)
+				m_visualizer->stop();
+			return;
+		}
+
+		const QByteArray resolvedMonitor = (m_device != SoundManagerDeviceInfo::DefaultInputId)
+			? resolveDefaultMonitorSourceLocked()
+			: QByteArray();
+		const QList<QByteArray> candidates = buildConnectCandidates(m_device, m_devices, resolvedMonitor);
+
+		bool connected = false;
+		for (const QByteArray &candidate : candidates) {
+			if (connectRecordStream(candidate, buffer_attr, logErrors)) {
+				connected = true;
+				break;
+			}
+			if (m_pa_ready.load(std::memory_order_acquire) != 1)
+				break;
+		}
+		const bool contextStillReady = (m_pa_ready.load(std::memory_order_acquire) == 1);
+		pa_threaded_mainloop_unlock(m_main_loop);
+
+		if (!connected) {
+			if (logErrors)
+				qCritical() << Q_FUNC_INFO << "Pulseaudio failed to connect to stream";
+			clearFftBuffers();
+			m_isEnabled = false;
+			m_reconnectFailureLogged = true;
+			++m_reconnectFailures;
+			if (!contextStillReady)
+				Uninit();
+			scheduleReconnectTimer();
+			if (m_visualizer)
+				m_visualizer->stop();
+			return;
+		}
+	}
+
+	if (isRetry && m_reconnectFailureLogged)
+		qInfo() << Q_FUNC_INFO << "PulseAudio stream reconnected";
+
+	m_isEnabled = true;
+	m_reconnectFailures = 0;
+	m_reconnectFailureLogged = false;
+
+	// setup update timer (40hz)
+	m_timer.start(25ms);
+	m_pa_alive_timer.start(1s);
+
+	if (m_visualizer)
 		m_visualizer->start();
-	else
-		m_visualizer->stop();
 }
 
 void PulseAudioSoundManager::updateFft()
@@ -664,8 +746,6 @@ void PulseAudioSoundManager::updateFft()
 
 void PulseAudioSoundManager::checkPulse()
 {
-	using namespace std::chrono_literals;
-
 	if (!m_isRequested) {
 		m_pa_alive_timer.stop();
 		return;
@@ -673,13 +753,12 @@ void PulseAudioSoundManager::checkPulse()
 
 	const bool contextLost = !m_isInited || m_pa_ready.load(std::memory_order_acquire) != 1;
 	if (contextLost) {
-		qInfo() << Q_FUNC_INFO << "PulseAudio context disconnected; reinitializing";
+		if (!m_reconnectFailureLogged)
+			qInfo() << Q_FUNC_INFO << "PulseAudio context disconnected; reinitializing";
 		m_timer.stop();
 		Uninit();
 		m_isEnabled = false;
-		start(true);
-		if (!m_isEnabled && m_isRequested)
-			m_pa_alive_timer.start(1s);
+		startCaptureInternal(/*isRetry=*/true);
 		return;
 	}
 
@@ -695,14 +774,13 @@ void PulseAudioSoundManager::checkPulse()
 	}
 
 	if (streamLost) {
-		qInfo() << Q_FUNC_INFO << "PulseAudio stream disconnected; reconnecting";
+		if (!m_reconnectFailureLogged)
+			qInfo() << Q_FUNC_INFO << "PulseAudio stream disconnected; reconnecting";
 		m_timer.stop();
 		clearFftBuffers();
 		populatePulseaudioDeviceList();
 		m_isEnabled = false;
-		start(true);
-		if (!m_isEnabled && m_isRequested)
-			m_pa_alive_timer.start(1s);
+		startCaptureInternal(/*isRetry=*/true);
 	}
 }
 
@@ -777,9 +855,9 @@ void PulseAudioSoundManager::process_fft()
 			for (size_t ch = 0; ch < channels; ch++) {
 				const float sample = m_pa_buf[base + ch];
 				if (std::isfinite(sample))
-					sum += sample;
+					sum += sample * invChannels;
 			}
-			m_input[i] = (sum * invChannels) * m_weights[i];
+			m_input[i] = sum * m_weights[i];
 		}
 	}
 
