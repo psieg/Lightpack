@@ -37,6 +37,7 @@
 #include "debug.h"
 #include "types.h"
 
+class QScreen;
 class QThread;
 
 namespace SettingsScope
@@ -74,17 +75,19 @@ public:
 
 	static QStringList findAllProfiles();
 	static bool isValidProfileName(const QString & profileName);
+	static bool isSafeWindowsReparseTag(quint32 reparseTag);
+	static bool isPathReparseOrSymlink(const QString &rawPath);
 	static void loadOrCreateProfile(const QString & configName);
-	static void renameCurrentProfile(const QString & configName);
+	static bool renameCurrentProfile(const QString & configName);
 	static void removeCurrentProfile();
 	static bool isProfileLoaded();
 	static QThread *currentProfileThread();
 
 	static QString getCurrentProfileName();
+	static QString getCurrentProfileNameIfLoaded();
 	/*!
-		use with caution: if there is no profile loaded then it will throw access violation exception
 		\see SettingsScope#Settings#getProfilesPath()
-		\return QString path to current profile
+		\return QString path to current profile, or an empty QString if no profile is loaded
 	*/
 	static QString getCurrentProfilePath();
 	static QString getProfilesPath();
@@ -284,7 +287,13 @@ private:
 	static void setValidLedCoef(int ledIndex, const QString & keyCoef, double coef);
 	static double getValidLedCoef(int ledIndex, const QString & keyCoef);
 
+	void installScreenSnapshotHooks();
+	void hookScreenSignals(QScreen *screen);
+	void onScreenAdded(QScreen *screen);
+	void refreshScreenSnapshot();
+
 	static void initCurrentProfile(bool isResetDefault);
+	static int populateProfileDefaultsLocked(QSettings *profile, bool isResetDefault);
 	static void initDevicesMap();
 
 	static void migrateSettings();

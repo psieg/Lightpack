@@ -26,6 +26,7 @@
 
 #include <QtAlgorithms>
 #include <QScopedValueRollback>
+#include <QSignalBlocker>
 #include <QStatusBar>
 #include <QMenu>
 #include "LightpackApplication.hpp"
@@ -1718,11 +1719,14 @@ void SettingsWindow::profileRename()
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO;
 
 	QString configName = ui->comboBox_Profiles->currentText().trimmed();
-	ui->comboBox_Profiles->lineEdit()->setText(configName);
+	{
+		const QSignalBlocker comboBlocker(ui->comboBox_Profiles);
+		const QSignalBlocker editBlocker(ui->comboBox_Profiles->lineEdit());
+		ui->comboBox_Profiles->lineEdit()->setText(configName);
 
-	// Signal editingFinished() will be emited if focus wasn't lost (for example when return pressed),
-	// and profileRename() function will be called again here
-	this->setFocus(Qt::OtherFocusReason);
+		// Move focus away without re-emitting editingFinished() into profileRename()
+		this->setFocus(Qt::OtherFocusReason);
+	}
 
 	if (Settings::getCurrentProfileName() == configName)
 	{
@@ -1735,11 +1739,13 @@ void SettingsWindow::profileRename()
 		configName = Settings::getCurrentProfileName();
 		DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Profile name is empty, return back to" << configName;
 	}
-	else
+	else if (!Settings::renameCurrentProfile(configName))
 	{
-		Settings::renameCurrentProfile(configName);
+		configName = Settings::getCurrentProfileName();
+		DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Profile rename failed, reverting to" << configName;
 	}
 
+	const QSignalBlocker comboBlocker(ui->comboBox_Profiles);
 	ui->comboBox_Profiles->lineEdit()->setText(configName);
 	ui->comboBox_Profiles->setItemText(ui->comboBox_Profiles->currentIndex(), configName);
 }
@@ -1768,8 +1774,8 @@ void SettingsWindow::profileSwitch(const QString & configName)
 }
 
 void SettingsWindow::handleProfileLoaded(const QString &configName) {
-
-	this->labelProfile->setText(tr("Profile: %1").arg(configName));
+	const QString activeProfile = Settings::getCurrentProfileNameIfLoaded();
+	this->labelProfile->setText(tr("Profile: %1").arg(activeProfile.isEmpty() ? configName : activeProfile));
 	updateUiFromSettings();
 }
 

@@ -41,11 +41,11 @@ RCC_DIR     = stuff
 
 DEFINES += SRCDIR=\\\"$$PWD/\\\"
 
-LIBS += -L../lib -lprismatik-math -lgrab
+LIBS += -L../lib -lgrab -lprismatik-math
 CONFIG(msvc) {
-    PRE_TARGETDEPS += ../lib/prismatik-math.lib
+    PRE_TARGETDEPS += ../lib/prismatik-math.lib ../lib/grab.lib
 } else {
-    PRE_TARGETDEPS += ../lib/libprismatik-math.a
+    PRE_TARGETDEPS += ../lib/libprismatik-math.a ../lib/libgrab.a
 }
 
 win32 {
@@ -224,7 +224,6 @@ unix:!macx {
     include(../grab/configure-grabbers.prf)
     DEFINES   += $${SUPPORTED_GRABBERS}
     contains(DEFINES, X11_GRAB_SUPPORT) {
-        PRE_TARGETDEPS += ../lib/libgrab.a
         INCLUDEPATH    += ./stuff
         LIBS           += -lXext -lX11
     }

@@ -128,6 +128,10 @@ private Q_SLOTS:
 	void testLedEnabledSettingsAndManagerUpdate();
 	void testSerialDevicesOpenDtrBehavior();
 	void testConcurrentSettingsReadWriteAndSync();
+	void testSettingsLoadOrCreateProfileConcurrentIntegrity();
+	void testSettingsRenameCurrentProfileFailureAndSuccess();
+	void testSettingsCrossThreadMigrateProfileCoordinates();
+	void testSettingsWindowsReparseTagClassification();
 
 private:
 	SupportedDevices::DeviceType m_prevConnectedDevice{ SupportedDevices::DefaultDeviceType };

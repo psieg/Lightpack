@@ -24,6 +24,7 @@
  *
  */
 #include <QLineEdit>
+#include <QSignalBlocker>
 #include "SelectProfilePage.hpp"
 #include "ui_SelectProfilePage.h"
 #include "Settings.hpp"
@@ -65,11 +66,14 @@ void SelectProfilePage::profileRename()
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO;
 
 	QString configName = ui->cbProfile->currentText().trimmed();
-	ui->cbProfile->lineEdit()->setText(configName);
+	{
+		const QSignalBlocker comboBlocker(ui->cbProfile);
+		const QSignalBlocker editBlocker(ui->cbProfile->lineEdit());
+		ui->cbProfile->lineEdit()->setText(configName);
 
-	// Signal editingFinished() will be emited if focus wasn't lost (for example when return pressed),
-	// and profileRename() function will be called again here
-	this->setFocus(Qt::OtherFocusReason);
+		// Move focus away without re-emitting editingFinished() into profileRename()
+		this->setFocus(Qt::OtherFocusReason);
+	}
 
 	if (Settings::getCurrentProfileName() == configName)
 	{
@@ -82,11 +86,13 @@ void SelectProfilePage::profileRename()
 		configName = Settings::getCurrentProfileName();
 		DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Profile name is empty, return back to" << configName;
 	}
-	else
+	else if (!Settings::renameCurrentProfile(configName))
 	{
-		Settings::renameCurrentProfile(configName);
+		configName = Settings::getCurrentProfileName();
+		DEBUG_LOW_LEVEL << Q_FUNC_INFO << "Profile rename failed, reverting to" << configName;
 	}
 
+	const QSignalBlocker comboBlocker(ui->cbProfile);
 	ui->cbProfile->lineEdit()->setText(configName);
 	ui->cbProfile->setItemText(ui->cbProfile->currentIndex(), configName);
 }
