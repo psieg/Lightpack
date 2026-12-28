@@ -108,9 +108,14 @@ private:
 	std::atomic<bool> m_cont{ false };
 
 	/* Pulse */
+	enum class ReconnectFailureStage {
+		None,
+		InitFailed,
+		StreamFailed,
+	};
 	std::atomic<int> m_pa_ready{ 0 };
 	int m_reconnectFailures = 0;
-	bool m_reconnectFailureLogged = false;
+	ReconnectFailureStage m_reconnectFailureStage = ReconnectFailureStage::None;
 	pa_threaded_mainloop *m_main_loop = nullptr;
 	pa_context *m_context = nullptr;
 	pa_stream *m_stream = nullptr;
@@ -118,6 +123,7 @@ private:
 	pa_sample_spec m_ss{ PA_SAMPLE_FLOAT32NE, 44100, 1 };
 	int m_buffering = 50;
 	QList<PulseDevice> m_devices; // buffer devices for index-to-name mapping purposes
+	bool m_deviceListCompleted = false;
 
 	/* Buffer */
 	std::vector<float> m_pa_buf;

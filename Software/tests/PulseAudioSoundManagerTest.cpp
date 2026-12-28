@@ -778,7 +778,8 @@ void PulseAudioSoundManagerTest::testReconnectBackoffAndStartFalseStopsTimer()
 	manager.m_isRequested = true;
 	manager.m_isEnabled = false;
 	manager.m_reconnectFailures = 4;
-	manager.m_reconnectFailureLogged = true;
+	manager.m_reconnectFailureStage = PulseAudioSoundManager::ReconnectFailureStage::StreamFailed;
+	manager.m_devices.append({ QStringLiteral("Stale Monitor"), QStringLiteral("stale.monitor"), SoundManagerDeviceInfo::Loopback });
 	manager.scheduleReconnectTimer();
 	QVERIFY(manager.m_pa_alive_timer.isActive());
 	QCOMPARE(manager.m_pa_alive_timer.interval(), 8000);
@@ -787,7 +788,12 @@ void PulseAudioSoundManagerTest::testReconnectBackoffAndStartFalseStopsTimer()
 	QVERIFY(!manager.m_pa_alive_timer.isActive());
 	QCOMPARE(manager.m_isRequested, false);
 	QCOMPARE(manager.m_reconnectFailures, 0);
-	QCOMPARE(manager.m_reconnectFailureLogged, false);
+	QCOMPARE(manager.m_reconnectFailureStage, PulseAudioSoundManager::ReconnectFailureStage::None);
+
+	// Uninit() must clear cached devices from a dead daemon session
+	QVERIFY(!manager.m_devices.isEmpty());
+	manager.Uninit();
+	QVERIFY(manager.m_devices.isEmpty());
 }
 
 void PulseAudioSoundManagerTest::testSettingsProfileChangedLeavingSoundVizDoesNotRestartCapture()
