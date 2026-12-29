@@ -937,14 +937,18 @@ void SoundVisualizerTest::testMacOSSoundManagerPolicy()
 	QCOMPARE(sanitizeSampleRate(-std::numeric_limits<double>::infinity()), kDefaultSampleRateHz);
 	QCOMPARE(sanitizeSampleRate(1e20), kDefaultSampleRateHz);
 
-	// 2. scoreAudioFormat prioritizes 16-bit 44.1 kHz LPCM audio
-	QCOMPARE(scoreAudioFormat(false, true, 16u, 44100.0), size_t(0));
-	QCOMPARE(scoreAudioFormat(true, false, 16u, 44100.0), size_t(0));
-	QCOMPARE(scoreAudioFormat(true, true, 16u, 44100.0), size_t(6));
-	QCOMPARE(scoreAudioFormat(true, true, 32u, 48000.0), size_t(2));
-	QVERIFY(scoreAudioFormat(true, true, 16u, 44100.0) > scoreAudioFormat(true, true, 32u, 48000.0));
+	// 2. scoreAudioFormat prioritizes 16-bit 44.1 kHz LPCM audio and rejects unsupported encodings
+	QCOMPARE(scoreAudioFormat(false, true, true, false, 16u, 44100.0), size_t(0));
+	QCOMPARE(scoreAudioFormat(true, false, true, false, 16u, 44100.0), size_t(0));
+	QCOMPARE(scoreAudioFormat(true, true, true, false, 8u, 44100.0), size_t(0));
+	QCOMPARE(scoreAudioFormat(true, true, false, false, 16u, 44100.0), size_t(0));
+	QCOMPARE(scoreAudioFormat(true, true, true, false, 64u, 44100.0), size_t(0));
+	QCOMPARE(scoreAudioFormat(true, true, false, true, 64u, 44100.0), size_t(4));
+	QCOMPARE(scoreAudioFormat(true, true, true, false, 16u, 44100.0), size_t(6));
+	QCOMPARE(scoreAudioFormat(true, true, false, true, 32u, 48000.0), size_t(2));
+	QVERIFY(scoreAudioFormat(true, true, true, false, 16u, 44100.0) > scoreAudioFormat(true, true, false, true, 32u, 48000.0));
 
-	// 3. validateAudioBufferLayout validates bounds and rejects malformed/overflowing headers
+	// 3. validateAudioBufferLayout validates bounds, alignment, CoreAudio planar bytesPerFrame, and overflows
 	{
 		AudioBufferLayout layout;
 		// Mono 16-bit, 512 samples = 1024 bytes
@@ -967,8 +971,15 @@ void SoundVisualizerTest::testMacOSSoundManagerPolicy()
 		QCOMPARE(layout.hasRightChannel, true);
 		QCOMPARE(layout.rightChannelOffset, size_t(512));
 
-		// Rejected: unpacked mismatched bytesPerFrame, zero channels/BPC, truncated buffer, overflow
+		// Unpacked non-interleaved stereo 16-bit: CoreAudio sets bytesPerFrame = bytesPerSample (2, not 4)
+		QVERIFY(validateAudioBufferLayout(1024, 256, 16, 2, 2, false, true, layout));
+		QCOMPARE(layout.rightChannelOffset, size_t(512));
+
+		// Rejected: misaligned non-interleaved channel size, unpacked mismatched bytesPerFrame, zero channels/BPC, truncated buffer, overflow
+		QVERIFY(!validateAudioBufferLayout(1026, 256, 16, 2, 2, true, true, layout));
+		QVERIFY(!validateAudioBufferLayout(1025, 256, 16, 2, 2, true, true, layout));
 		QVERIFY(!validateAudioBufferLayout(1024, 256, 16, 2, 3, false, false, layout));
+		QVERIFY(!validateAudioBufferLayout(1024, 256, 16, 2, 4, false, true, layout));
 		QVERIFY(!validateAudioBufferLayout(1024, 256, 16, 0, 2, true, false, layout));
 		QVERIFY(!validateAudioBufferLayout(1024, 256, 0, 2, 4, true, false, layout));
 		QVERIFY(!validateAudioBufferLayout(1023, 256, 16, 2, 4, true, false, layout));
@@ -1000,11 +1011,16 @@ void SoundVisualizerTest::testMacOSSoundManagerPolicy()
 		QCOMPARE(incompat.incompatibleSelected, true);
 		QCOMPARE(incompat.usedFallback, true);
 
-		// Out-of-range saved index falls back to default
+		// Out-of-range saved index (positive and negative < -2) falls back to default
 		const auto oor = selectDeviceIndex(99, 2, compat);
 		QCOMPARE(oor.selectedIndex, 2);
 		QCOMPARE(oor.outOfRange, true);
 		QCOMPARE(oor.usedFallback, true);
+
+		const auto oorNeg = selectDeviceIndex(-3, 2, compat);
+		QCOMPARE(oorNeg.selectedIndex, 2);
+		QCOMPARE(oorNeg.outOfRange, true);
+		QCOMPARE(oorNeg.usedFallback, true);
 
 		// Incompatible default falls back to first compatible device
 		const auto firstCompat = selectDeviceIndex(kDefaultInputId, 0, compat);
@@ -1025,14 +1041,25 @@ void SoundVisualizerTest::testMacOSSoundManagerPolicy()
 		QVERIFY(grantedNoStart.shouldInit && grantedNoStart.shouldRequestDeviceList && !grantedNoStart.shouldStart);
 		QVERIFY(!grantedNoStart.shouldClearEnabled);
 
-		const auto denied = decidePostAuthorizationAction(false, true);
-		QVERIFY(!denied.shouldInit && !denied.shouldRequestDeviceList && !denied.shouldStart);
-		QVERIFY(denied.shouldClearEnabled);
+		const auto deniedRequested = decidePostAuthorizationAction(false, true);
+		QVERIFY(!deniedRequested.shouldInit && !deniedRequested.shouldRequestDeviceList && !deniedRequested.shouldStart);
+		QVERIFY(deniedRequested.shouldClearEnabled);
+
+		const auto deniedIdle = decidePostAuthorizationAction(false, false);
+		QVERIFY(!deniedIdle.shouldInit && !deniedIdle.shouldRequestDeviceList && !deniedIdle.shouldStart);
+		QVERIFY(deniedIdle.shouldClearEnabled);
 	}
 
-	// 6. SharedCaptureState staging isolation, sanitization, generation/alive gating, and thread stress
+	// 6. SharedCaptureState staging isolation, sanitization, generation/alive defaults & transitions, and thread stress
 	{
 		auto state = std::make_shared<SharedCaptureState>(kFftSize);
+		QCOMPARE(state->alive.load(), true);
+		QCOMPARE(state->generation.load(), uint64_t(0));
+		const uint64_t gen1 = state->generation.fetch_add(1) + 1;
+		QCOMPARE(gen1, uint64_t(1));
+		state->alive.store(false);
+		QCOMPARE(state->alive.load(), false);
+		state->alive.store(true);
 		std::vector<float> noisy(kFftSize, 0.5f);
 		noisy[0] = std::numeric_limits<float>::quiet_NaN();
 		noisy[1] = std::numeric_limits<float>::infinity();

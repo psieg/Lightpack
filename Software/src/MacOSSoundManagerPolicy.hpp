@@ -47,15 +47,31 @@ inline unsigned int sanitizeSampleRate(double rawSampleRate, unsigned int defaul
 	return std::clamp<unsigned int>(static_cast<unsigned int>(std::lround(rawSampleRate)), 1u, kMaxSampleRateHz);
 }
 
-inline size_t scoreAudioFormat(bool isAudio, bool isLinearPcm, uint32_t bitsPerChannel, double sampleRate)
+inline size_t scoreAudioFormat(
+	bool isAudio,
+	bool isLinearPcm,
+	bool isSignedInt,
+	bool isFloat,
+	uint32_t bitsPerChannel,
+	double sampleRate)
 {
 	if (!isAudio || !isLinearPcm)
 		return 0;
 
+	if (isSignedInt) {
+		if (bitsPerChannel != 16u && bitsPerChannel != 24u && bitsPerChannel != 32u)
+			return 0;
+	} else if (isFloat) {
+		if (bitsPerChannel != 32u && bitsPerChannel != 64u)
+			return 0;
+	} else {
+		return 0;
+	}
+
 	size_t score = 0;
 	if (bitsPerChannel == 16u)
 		score += 3;
-	else if (bitsPerChannel == 24u || bitsPerChannel == 32u)
+	else
 		score += 1;
 
 	if (sampleRate == 44100.0)
@@ -92,9 +108,10 @@ inline bool validateAudioBufferLayout(
 	const size_t bytesPerSample = static_cast<size_t>(bitsPerChannel / 8u);
 	const size_t channels = static_cast<size_t>(channelsPerFrame);
 	if (!isPacked) {
-		if (bytesPerSample > (static_cast<size_t>(bytesPerFrame) / channels))
+		const size_t expectedBytesPerFrame = isNonInterleaved ? bytesPerSample : (bytesPerSample * channels);
+		if (!isNonInterleaved && bytesPerSample > (static_cast<size_t>(bytesPerFrame) / channels))
 			return false;
-		if (bytesPerSample * channels != static_cast<size_t>(bytesPerFrame))
+		if (expectedBytesPerFrame != static_cast<size_t>(bytesPerFrame))
 			return false;
 	}
 
@@ -109,8 +126,10 @@ inline bool validateAudioBufferLayout(
 	}
 
 	if (isNonInterleaved) {
+		if ((totalLength % channels) != 0)
+			return false;
 		const size_t channelBytes = totalLength / channels;
-		if (channelBytes == 0 || numSamples > channelBytes / bytesPerSample)
+		if (channelBytes == 0 || (channelBytes % bytesPerSample) != 0 || numSamples > channelBytes / bytesPerSample)
 			return false;
 		outLayout.bytesPerSample = bytesPerSample;
 		outLayout.stride = 1;

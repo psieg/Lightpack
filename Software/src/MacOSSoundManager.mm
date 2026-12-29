@@ -19,6 +19,8 @@
 #include <vector>
 
 namespace {
+	constexpr int kMaxRecoverableRetries = 3;
+
 	template <typename T>
 	inline void floatcpy(const char* src, const size_t stride, float* dest, const size_t len) {
 		if (stride == 1) {
@@ -26,8 +28,8 @@ namespace {
 			return;
 		}
 		const T* ptr = reinterpret_cast<const T*>(src);
-		for (const T* const end = ptr + len * stride; ptr < end; ptr += stride, ++dest)
-			*dest = static_cast<float>(*ptr);
+		for (size_t i = 0; i < len; ++i)
+			dest[i] = static_cast<float>(ptr[i * stride]);
 	}
 }
 
@@ -50,6 +52,8 @@ namespace {
 	return MacOSSoundManagerPolicy::scoreAudioFormat(
 		isAudio,
 		description->mFormatID == kAudioFormatLinearPCM,
+		(description->mFormatFlags & kLinearPCMFormatFlagIsSignedInteger) != 0,
+		(description->mFormatFlags & kLinearPCMFormatFlagIsFloat) != 0,
 		description->mBitsPerChannel,
 		description->mSampleRate);
 }
@@ -119,8 +123,9 @@ namespace {
 	dispatch_queue_t _delegateQueue;
 
 	BOOL _running; // Accessed only on _sessionQueue
+	int _recoverableRetryCount; // Accessed only on _sessionQueue
 
-	MacOSSoundManager* _delegate; // Dereferenced only on _delegateQueue when _sharedState->alive is true
+	MacOSSoundManager* _delegate; // Read on _sessionQueue/_audioCaptureQueue, cleared on _sessionQueue in shutdown; dereferenced only on _delegateQueue when _sharedState->alive is true
 	std::shared_ptr<MacOSSoundManagerPolicy::SharedCaptureState> _sharedState;
 	size_t _fftSize;
 
@@ -146,6 +151,7 @@ namespace {
 	self = [super init];
 	if (self) {
 		_running = NO;
+		_recoverableRetryCount = 0;
 		_delegate = delegate;
 		_sharedState = sharedState;
 		_fftSize = fftSize;
@@ -299,9 +305,9 @@ namespace {
 		_sharedState->alive.store(false, std::memory_order_release);
 		_sharedState->generation.fetch_add(1, std::memory_order_acq_rel);
 	}
-	_delegate = nullptr;
 	dispatch_sync(_sessionQueue, ^{
 		[self destroySessionLocked];
+		_delegate = nullptr;
 	});
 }
 
@@ -309,10 +315,17 @@ namespace {
 {
 	NSNotificationName name = [[notification.name copy] autorelease];
 	NSError *error = [[notification.userInfo[AVCaptureSessionErrorKey] retain] autorelease];
+	const uint64_t notificationGen = _sharedState
+		? _sharedState->generation.load(std::memory_order_acquire)
+		: 0;
 
 	dispatch_async(_sessionQueue, ^{
-		if (!_captureSession || !_sharedState || !_sharedState->alive.load(std::memory_order_acquire))
+		if (!_captureSession || !_sharedState
+			|| !_sharedState->alive.load(std::memory_order_acquire)
+			|| _sharedState->generation.load(std::memory_order_acquire) != notificationGen)
+		{
 			return;
+		}
 
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_10_14
 		if (@available(macOS 10.14, *)) {
@@ -329,11 +342,14 @@ namespace {
 #endif // __MAC_10_14
 
 		if ([name isEqualToString:AVCaptureSessionDidStartRunningNotification]) {
+			_recoverableRetryCount = 0;
 			DEBUG_LOW_LEVEL << Q_FUNC_INFO << "session started running";
 		} else if ([name isEqualToString:AVCaptureSessionDidStopRunningNotification]) {
 			DEBUG_LOW_LEVEL << Q_FUNC_INFO << "session stopped running";
 		} else if ([name isEqualToString:AVCaptureSessionRuntimeErrorNotification]) {
-			qWarning() << Q_FUNC_INFO << "session runtime error:" << (error ? error.localizedDescription.UTF8String : "unknown");
+			if (_recoverableRetryCount == 0) {
+				qWarning() << Q_FUNC_INFO << "session runtime error:" << (error ? error.localizedDescription.UTF8String : "unknown");
+			}
 			[self drainAudioPipelineLocked];
 			switch (error.code) {
 				case AVErrorDisplayWasDisabled:
@@ -350,10 +366,19 @@ namespace {
 
 - (void) handleRecoverableCaptureSessionRuntimeError:(NSError *)error
 {
-	Q_UNUSED(error);
-	if (_running && _captureSession) {
-		[_captureSession startRunning];
-		_running = [_captureSession isRunning];
+	if (!_sharedState || !_sharedState->alive.load(std::memory_order_acquire))
+		return;
+	if (!_captureSession || !_running || _recoverableRetryCount >= kMaxRecoverableRetries) {
+		qWarning() << Q_FUNC_INFO << "recoverable capture retries exhausted or session stopped; escalating";
+		[self handleNonRecoverableCaptureSessionRuntimeError:error];
+		return;
+	}
+	++_recoverableRetryCount;
+	[_captureSession startRunning];
+	_running = [_captureSession isRunning];
+	if (!_running) {
+		qWarning() << Q_FUNC_INFO << "capture session failed to restart after recoverable error; escalating";
+		[self handleNonRecoverableCaptureSessionRuntimeError:error];
 	}
 }
 
@@ -389,6 +414,36 @@ namespace {
 		if (!_captureSession)
 			[self createSessionLocked];
 
+		// Validate device input and format compatibility before removing the active input.
+		NSError *inputError = nil;
+		AVCaptureDeviceInput *audioIn = [[AVCaptureDeviceInput alloc] initWithDevice:audioDevice error:&inputError];
+		if (!audioIn) {
+			if (inputError)
+				qWarning() << Q_FUNC_INFO << "could not create audio input:" << inputError.localizedDescription.UTF8String;
+			return;
+		}
+
+		NSError *formatError = nil;
+		if ([audioDevice lockForConfiguration:&formatError]) {
+			AVCaptureDeviceFormat *bestFormat = audioDevice.compatibleFormat;
+			if (bestFormat) {
+				audioDevice.activeFormat = bestFormat;
+			} else if (!audioDevice.activeFormat.isCompatible) {
+				[audioDevice unlockForConfiguration];
+				qCritical() << Q_FUNC_INFO << "no compatible format for device:" << audioDevice.description.UTF8String;
+				[audioIn release];
+				return;
+			}
+			[audioDevice unlockForConfiguration];
+		} else {
+			qWarning() << Q_FUNC_INFO << "could not set audio format:" << (formatError ? formatError.localizedDescription.UTF8String : "unknown");
+			if (!audioDevice.activeFormat.isCompatible) {
+				qCritical() << Q_FUNC_INFO << "active format is not supported:" << audioDevice.activeFormat.description.UTF8String;
+				[audioIn release];
+				return;
+			}
+		}
+
 		if (_sharedState)
 			_sharedState->generation.fetch_add(1, std::memory_order_acq_rel);
 
@@ -399,40 +454,27 @@ namespace {
 		}
 		[self drainAudioPipelineLocked];
 
-		AVCaptureDeviceInput *currentAudioIn = _captureSession.inputs.lastObject;
+		AVCaptureDeviceInput *currentAudioIn = [_captureSession.inputs.lastObject retain];
 		if (currentAudioIn)
 			[_captureSession removeInput:currentAudioIn];
 
-		NSError *inputError = nil;
-		AVCaptureDeviceInput *audioIn = [[AVCaptureDeviceInput alloc] initWithDevice:audioDevice error:&inputError];
-		if (!audioIn || ![_captureSession canAddInput:audioIn]) {
-			if (inputError)
-				qWarning() << Q_FUNC_INFO << "could not create audio input:" << inputError.localizedDescription.UTF8String;
-			[audioIn release];
-			return;
-		}
-		[_captureSession addInput:audioIn];
-		[audioIn release];
-
-		NSError *error = nil;
-		if ([audioDevice lockForConfiguration:&error]) {
-			AVCaptureDeviceFormat *bestFormat = audioDevice.compatibleFormat;
-			if (bestFormat)
-				audioDevice.activeFormat = bestFormat;
-			[audioDevice unlockForConfiguration];
+		if ([_captureSession canAddInput:audioIn]) {
+			[_captureSession addInput:audioIn];
+			_recoverableRetryCount = 0;
+			success = YES;
 		} else {
-			qWarning() << Q_FUNC_INFO << "could not set audio format:" << (error ? error.localizedDescription.UTF8String : "unknown");
-			if (!audioDevice.activeFormat.isCompatible) {
-				qCritical() << Q_FUNC_INFO << "active format is not supported:" << audioDevice.activeFormat.description.UTF8String;
-				return;
-			}
+			qWarning() << Q_FUNC_INFO << "session rejected audio input for device:" << audioDevice.description.UTF8String;
+			if (currentAudioIn && [_captureSession canAddInput:currentAudioIn])
+				[_captureSession addInput:currentAudioIn];
 		}
 
-		if (wasRunning) {
+		[audioIn release];
+		[currentAudioIn release];
+
+		if (wasRunning && _captureSession.inputs.count > 0) {
 			[_captureSession startRunning];
 			_running = [_captureSession isRunning];
 		}
-		success = YES;
 	});
 	return success;
 }
@@ -445,6 +487,7 @@ namespace {
 			return;
 		if (_sharedState)
 			_sharedState->generation.fetch_add(1, std::memory_order_acq_rel);
+		_recoverableRetryCount = 0;
 		[self drainAudioPipelineLocked];
 		[_captureSession startRunning];
 		_running = [_captureSession isRunning];
@@ -527,7 +570,8 @@ namespace {
 	Q_UNUSED(connection);
 
 	if (!_sharedState || !_sharedState->alive.load(std::memory_order_acquire)
-		|| !_fftsetup || !_window || !_leftSamples || !_rightSamples || !_fftScratch)
+		|| !_fftsetup || !_window || !_leftSamples || !_rightSamples
+		|| !_splitComplex.realp || !_splitComplex.imagp || !_fftScratch)
 	{
 		return;
 	}
@@ -635,6 +679,8 @@ namespace {
 		const float scale = 1.0f / static_cast<float>(_fftSize);
 		vDSP_vsmul(_splitComplex.realp, 1, &scale, _splitComplex.realp, 1, _fftSize);
 		vDSP_vsmul(_splitComplex.imagp, 1, &scale, _splitComplex.imagp, 1, _fftSize);
+		// vDSP_fft_zrip packs the Nyquist bin into imagp[0]; clear it so bin 0 reflects pure DC magnitude.
+		_splitComplex.imagp[0] = 0.0f;
 		vDSP_zvabs(&_splitComplex, 1, _fftScratch, 1, _fftSize);
 
 #ifndef QT_NO_DEBUG
@@ -658,6 +704,10 @@ namespace {
 		if (!_sharedState->frameUpdatePending.exchange(true, std::memory_order_acq_rel)) {
 			std::shared_ptr<MacOSSoundManagerPolicy::SharedCaptureState> state = _sharedState;
 			MacOSSoundManager *delegate = _delegate;
+			if (!delegate) {
+				state->frameUpdatePending.store(false, std::memory_order_release);
+				return;
+			}
 			dispatch_async(_delegateQueue, ^{
 				if (!state->alive.load(std::memory_order_acquire))
 					return;
@@ -715,8 +765,10 @@ void MacOSSoundManager::onAuthorizationCompleted(bool granted)
 
 void MacOSSoundManager::onAudioFrameReady(uint64_t generation)
 {
+	if (generation != m_sharedState->generation.load(std::memory_order_acquire))
+		return;
 	m_sharedState->frameUpdatePending.store(false, std::memory_order_release);
-	if (!m_isEnabled || generation != m_sharedState->generation.load(std::memory_order_acquire))
+	if (!m_isEnabled)
 		return;
 	updateColors();
 }
@@ -732,6 +784,9 @@ void MacOSSoundManager::onCaptureRuntimeError(uint64_t generation)
 	setSampleRate(SoundVisualizerBase::kDefaultSampleRateHz);
 	if (m_visualizer)
 		m_visualizer->stop();
+	initColors(static_cast<int>(m_colors.size()));
+	m_forceColorsUpdate = false;
+	emit updateLedsColors(m_colors);
 }
 
 void MacOSSoundManager::updateFft()
@@ -803,10 +858,11 @@ void MacOSSoundManager::populateDeviceList(QList<SoundManagerDeviceInfo>& device
 		devices.append(SoundManagerDeviceInfo(name, static_cast<int>(index), SoundManagerDeviceInfo::Input, static_cast<bool>(compatible)));
 	}];
 
-	recommendedIdx = SoundManagerDeviceInfo::DefaultInputId;
 	if (hasCompatible) {
+		recommendedIdx = SoundManagerDeviceInfo::DefaultInputId;
 		devices.prepend(SoundManagerDeviceInfo(defaultInputDeviceName(), SoundManagerDeviceInfo::DefaultInputId, SoundManagerDeviceInfo::Default));
 	} else {
+		recommendedIdx = -1;
 		qCritical() << Q_FUNC_INFO << "No supported devices (LPCM, 44100Hz, 16/24/32 BPC)";
 	}
 }
@@ -896,6 +952,7 @@ void MacOSSoundManager::start(bool isEnabled)
 		m_isEnabled = false;
 		if (m_fft)
 			std::fill_n(m_fft, fftSize(), 0.0f);
+		setSampleRate(SoundVisualizerBase::kDefaultSampleRateHz);
 		if (m_visualizer)
 			m_visualizer->stop();
 		return;
