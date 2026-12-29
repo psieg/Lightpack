@@ -930,6 +930,9 @@ void SoundVisualizerTest::testMacOSSoundManagerPolicy()
 	QCOMPARE(sanitizeSampleRate(48000.0), 48000u);
 	QCOMPARE(sanitizeSampleRate(192000.0), 192000u);
 	QCOMPARE(sanitizeSampleRate(44099.6), 44100u);
+	QCOMPARE(sanitizeSampleRate(0.4), 1u);
+	QCOMPARE(sanitizeSampleRate(1000000.0), 1000000u);
+	QCOMPARE(sanitizeSampleRate(1000000.6), kDefaultSampleRateHz);
 	QCOMPARE(sanitizeSampleRate(0.0), kDefaultSampleRateHz);
 	QCOMPARE(sanitizeSampleRate(-48000.0), kDefaultSampleRateHz);
 	QCOMPARE(sanitizeSampleRate(std::numeric_limits<double>::quiet_NaN()), kDefaultSampleRateHz);
@@ -943,6 +946,9 @@ void SoundVisualizerTest::testMacOSSoundManagerPolicy()
 	QCOMPARE(scoreAudioFormat(true, true, true, false, 8u, 44100.0), size_t(0));
 	QCOMPARE(scoreAudioFormat(true, true, false, false, 16u, 44100.0), size_t(0));
 	QCOMPARE(scoreAudioFormat(true, true, true, false, 64u, 44100.0), size_t(0));
+	QCOMPARE(scoreAudioFormat(true, true, false, true, 16u, 44100.0), size_t(0));
+	QCOMPARE(scoreAudioFormat(true, true, true, false, 24u, 32000.0), size_t(2));
+	QCOMPARE(scoreAudioFormat(true, true, true, false, 32u, 96000.0), size_t(1));
 	QCOMPARE(scoreAudioFormat(true, true, false, true, 64u, 44100.0), size_t(4));
 	QCOMPARE(scoreAudioFormat(true, true, true, false, 16u, 44100.0), size_t(6));
 	QCOMPARE(scoreAudioFormat(true, true, false, true, 32u, 48000.0), size_t(2));
@@ -974,6 +980,10 @@ void SoundVisualizerTest::testMacOSSoundManagerPolicy()
 		// Unpacked non-interleaved stereo 16-bit: CoreAudio sets bytesPerFrame = bytesPerSample (2, not 4)
 		QVERIFY(validateAudioBufferLayout(1024, 256, 16, 2, 2, false, true, layout));
 		QCOMPARE(layout.rightChannelOffset, size_t(512));
+
+		// Unpacked interleaved stereo 16-bit: bytesPerFrame = bytesPerSample * channels (4)
+		QVERIFY(validateAudioBufferLayout(1024, 256, 16, 2, 4, false, false, layout));
+		QCOMPARE(layout.stride, size_t(2));
 
 		// Rejected: misaligned non-interleaved channel size, unpacked mismatched bytesPerFrame, zero channels/BPC, truncated buffer, overflow
 		QVERIFY(!validateAudioBufferLayout(1026, 256, 16, 2, 2, true, true, layout));

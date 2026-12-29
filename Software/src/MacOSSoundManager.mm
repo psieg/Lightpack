@@ -342,18 +342,21 @@ namespace {
 #endif // __MAC_10_14
 
 		if ([name isEqualToString:AVCaptureSessionDidStartRunningNotification]) {
-			_recoverableRetryCount = 0;
+			// Do not reset _recoverableRetryCount here: brief start/fail flaps would defeat kMaxRecoverableRetries.
+			// Explicit resets happen in start and setCaptureDevice:.
 			DEBUG_LOW_LEVEL << Q_FUNC_INFO << "session started running";
 		} else if ([name isEqualToString:AVCaptureSessionDidStopRunningNotification]) {
 			DEBUG_LOW_LEVEL << Q_FUNC_INFO << "session stopped running";
 		} else if ([name isEqualToString:AVCaptureSessionRuntimeErrorNotification]) {
-			if (_recoverableRetryCount == 0) {
-				qWarning() << Q_FUNC_INFO << "session runtime error:" << (error ? error.localizedDescription.UTF8String : "unknown");
-			}
 			[self drainAudioPipelineLocked];
 			switch (error.code) {
 				case AVErrorDisplayWasDisabled:
 				case AVErrorSessionNotRunning:
+					if (_recoverableRetryCount == 0) {
+						qWarning() << Q_FUNC_INFO << "recoverable session runtime error:"
+								   << (error ? error.code : 0)
+								   << (error ? error.localizedDescription.UTF8String : "unknown");
+					}
 					[self handleRecoverableCaptureSessionRuntimeError:error];
 					break;
 				default:
@@ -368,8 +371,13 @@ namespace {
 {
 	if (!_sharedState || !_sharedState->alive.load(std::memory_order_acquire))
 		return;
-	if (!_captureSession || !_running || _recoverableRetryCount >= kMaxRecoverableRetries) {
-		qWarning() << Q_FUNC_INFO << "recoverable capture retries exhausted or session stopped; escalating";
+	if (!_captureSession || !_running)
+		return;
+	if (_recoverableRetryCount >= kMaxRecoverableRetries) {
+		qWarning() << Q_FUNC_INFO << "recoverable capture retries exhausted for error"
+				   << (error ? error.code : 0)
+				   << (error ? error.localizedDescription.UTF8String : "unknown")
+				   << "; escalating";
 		[self handleNonRecoverableCaptureSessionRuntimeError:error];
 		return;
 	}
@@ -377,13 +385,19 @@ namespace {
 	[_captureSession startRunning];
 	_running = [_captureSession isRunning];
 	if (!_running) {
-		qWarning() << Q_FUNC_INFO << "capture session failed to restart after recoverable error; escalating";
+		qWarning() << Q_FUNC_INFO << "capture session failed to restart after recoverable error"
+				   << (error ? error.code : 0)
+				   << (error ? error.localizedDescription.UTF8String : "unknown")
+				   << "; escalating";
 		[self handleNonRecoverableCaptureSessionRuntimeError:error];
 	}
 }
 
 - (void) handleNonRecoverableCaptureSessionRuntimeError:(NSError *)error
 {
+	qWarning() << Q_FUNC_INFO << "non-recoverable session runtime error:"
+			   << (error ? error.code : 0)
+			   << (error ? error.localizedDescription.UTF8String : "unknown");
 	const uint64_t gen = _sharedState
 		? (_sharedState->generation.fetch_add(1, std::memory_order_acq_rel) + 1)
 		: 0;
@@ -471,7 +485,7 @@ namespace {
 		[audioIn release];
 		[currentAudioIn release];
 
-		if (wasRunning && _captureSession.inputs.count > 0) {
+		if (success && wasRunning && _captureSession.inputs.count > 0) {
 			[_captureSession startRunning];
 			_running = [_captureSession isRunning];
 		}
@@ -863,7 +877,7 @@ void MacOSSoundManager::populateDeviceList(QList<SoundManagerDeviceInfo>& device
 		devices.prepend(SoundManagerDeviceInfo(defaultInputDeviceName(), SoundManagerDeviceInfo::DefaultInputId, SoundManagerDeviceInfo::Default));
 	} else {
 		recommendedIdx = -1;
-		qCritical() << Q_FUNC_INFO << "No supported devices (LPCM, 44100Hz, 16/24/32 BPC)";
+		qCritical() << Q_FUNC_INFO << "No supported devices (LPCM, 16/24/32-bit signed int or 32/64-bit float)";
 	}
 }
 
@@ -942,6 +956,7 @@ void MacOSSoundManager::start(bool isEnabled)
 		m_isEnabled = false;
 		if (m_fft)
 			std::fill_n(m_fft, fftSize(), 0.0f);
+		setSampleRate(SoundVisualizerBase::kDefaultSampleRateHz);
 		if (m_visualizer)
 			m_visualizer->stop();
 		return;
