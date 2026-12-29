@@ -41,6 +41,7 @@ public:
 	explicit MonitorIdForm(const QString& idStr, const QRect geometry, const QColor& fgColor = Qt::gray, const QColor& bgColor = Qt::white, QWidget *parent = 0);
 	~MonitorIdForm();
 	void setActive(const bool);
+	void setBackgroundColor(const QColor& bgColor);
 
 private:
 	Ui::MonitorIdForm *_ui;

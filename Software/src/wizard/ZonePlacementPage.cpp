@@ -67,6 +67,10 @@ void ZonePlacementPage::changeEvent(QEvent *e)
 	case QEvent::PaletteChange:
 	case QEvent::ApplicationPaletteChange:
 		updateThemeIcons();
+		for (MonitorIdForm* const monitorId : _monitorForms) {
+			if (monitorId)
+				monitorId->setBackgroundColor(palette().color(QPalette::Window));
+		}
 		break;
 	default:
 		break;
@@ -223,12 +227,13 @@ void ZonePlacementPage::hideOverlays()
 void ZonePlacementPage::showOverlays()
 {
 	_overlaysHidden = false;
-	for (MonitorIdForm* const monitorId : _monitorForms) {
-		if (monitorId)
-			monitorId->show();
-	}
-	for (MonitorSettings& settings : _screens) {
-		for (GrabWidget* const grabArea : settings.grabAreas) {
+	for (auto it = _screens.begin(); it != _screens.end(); ++it) {
+		if (!it.value().screen)
+			continue;
+		const int idx = it.key();
+		if (idx >= 0 && idx < _monitorForms.size() && _monitorForms[idx])
+			_monitorForms[idx]->show();
+		for (GrabWidget* const grabArea : it.value().grabAreas) {
 			if (grabArea)
 				grabArea->show();
 		}
@@ -324,6 +329,14 @@ bool ZonePlacementPage::checkZoneIssues()
 
 bool ZonePlacementPage::validatePage()
 {
+	if (!_transSettings)
+		return false;
+
+	if (_ledNumberUpdate.isActive()) {
+		_ledNumberUpdate.stop();
+		onNumberOfLeds_timeout();
+	}
+
 	if (!checkZoneIssues())
 		return false;
 
@@ -424,10 +437,13 @@ QRect ZonePlacementPage::screenRect() const
 	const int idx = _ui->cbMonitorSelect->currentIndex();
 	const QScreen *s = nullptr;
 	const auto it = _screens.constFind(idx);
-	if (it != _screens.constEnd() && it.value().screen)
+	if (it != _screens.constEnd()) {
+		if (!it.value().screen)
+			return QRect();
 		s = it.value().screen.data();
-	if (!s)
+	} else {
 		s = QGuiApplication::screens().value(idx, QGuiApplication::primaryScreen());
+	}
 	if (!s)
 		return QRect();
 	QRect screen = s->geometry();

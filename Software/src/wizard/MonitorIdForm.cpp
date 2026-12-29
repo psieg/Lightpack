@@ -37,11 +37,7 @@ MonitorIdForm::MonitorIdForm(const QString& idStr, const QRect geometry, const Q
 {
 	_ui->setupUi(this);
 	setWindowFlags(Qt::FramelessWindowHint);
-
-	QPalette windowPalette = palette();
-	windowPalette.setColor(QPalette::Window, bgColor);
-	setPalette(windowPalette);
-	setAutoFillBackground(true);
+	setBackgroundColor(bgColor);
 
 	QPalette labelPalette = _ui->label->palette();
 	labelPalette.setBrush(QPalette::WindowText, QBrush(fgColor));
@@ -64,6 +60,14 @@ MonitorIdForm::MonitorIdForm(const QString& idStr, const QRect geometry, const Q
 MonitorIdForm::~MonitorIdForm()
 {
 	delete _ui;
+}
+
+void MonitorIdForm::setBackgroundColor(const QColor& bgColor)
+{
+	QPalette windowPalette = palette();
+	windowPalette.setColor(QPalette::Window, bgColor);
+	setPalette(windowPalette);
+	setAutoFillBackground(true);
 }
 
 void MonitorIdForm::setActive(const bool active)

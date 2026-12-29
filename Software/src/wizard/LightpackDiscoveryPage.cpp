@@ -36,6 +36,7 @@ LightpackDiscoveryPage::LightpackDiscoveryPage(bool isInitFromSettings, const QS
 	_ui(new Ui::LightpacksDiscoveryPage)
 {
 	_ui->setupUi(this);
+	registerField(QStringLiteral("isLightpack"), _ui->rbLightpackSelected);
 }
 
 LightpackDiscoveryPage::~LightpackDiscoveryPage()

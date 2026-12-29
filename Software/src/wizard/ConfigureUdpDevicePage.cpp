@@ -81,7 +81,7 @@ void ConfigureUdpDevicePage::cleanupPage()
 {
 	setField(QStringLiteral("address"), QString());
 	setField(QStringLiteral("port"), QString());
-	setField(QStringLiteral("timeout"), 0);
+	setField(QStringLiteral("timeout"), ui->sbTimeout->maximum());
 }
 
 bool ConfigureUdpDevicePage::validatePage()

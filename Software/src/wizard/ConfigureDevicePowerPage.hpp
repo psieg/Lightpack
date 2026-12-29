@@ -29,6 +29,7 @@
 
 #include <QWizardPage>
 #include "SettingsAwareTrait.hpp"
+#include "enums.hpp"
 
 namespace Ui {
 class ConfigureDevicePowerPage;
@@ -43,10 +44,12 @@ public:
 	~ConfigureDevicePowerPage();
 
 protected:
-	void initializePage();
-	bool validatePage();
+	void initializePage() override;
+	bool validatePage() override;
 
 private:
+	SupportedDevices::DeviceType resolveDeviceType() const;
+
 	Ui::ConfigureDevicePowerPage*ui;
 };
 

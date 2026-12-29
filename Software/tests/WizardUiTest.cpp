@@ -25,11 +25,13 @@
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QDir>
+#include <QDoubleSpinBox>
 #include <QEvent>
 #include <QFile>
 #include <QGuiApplication>
 #include <QImage>
 #include <QLabel>
+#include <QLineEdit>
 #include <QPalette>
 #include <QPixmap>
 #include <QPushButton>
@@ -47,12 +49,14 @@
 
 #include "../src/GrabConfigWidget.hpp"
 #include "../src/GrabWidget.hpp"
+#include "../src/LedDeviceLightpack.hpp"
 #include "../src/LedDeviceVirtual.hpp"
 #include "../src/Settings.hpp"
 #include "../src/wizard/ConfigureDevicePage.hpp"
 #include "../src/wizard/ConfigureDevicePowerPage.hpp"
 #include "../src/wizard/ConfigureUdpDevicePage.hpp"
 #include "../src/wizard/GlobalColorCoefPage.hpp"
+#include "../src/wizard/LightpackDiscoveryPage.hpp"
 #include "../src/wizard/MonitorIdForm.hpp"
 #include "../src/wizard/SelectDevicePage.hpp"
 #include "../src/wizard/SelectProfilePage.hpp"
@@ -465,13 +469,33 @@ void WizardUiTest::testZonePlacementPageBackNextAndNextBackNext()
 		QCOMPARE(sbNumLeds->value(), defaultLeds);
 		QCOMPARE(countTopLevelWidgetsOfType("GrabWidget", true), defaultLeds);
 
-		// 4. Advance forward: Page 1 -> Page 2 (validatePage() hides overlays without destroying state)
+		// 4. Open a GrabConfigWidget popup, then advance Page 1 -> Page 2:
+		//    validatePage() must hide overlays AND hide any open GrabConfigWidget popup
+		GrabWidget *firstZone = nullptr;
+		for (QWidget *w : QApplication::topLevelWidgets()) {
+			if (auto *gw = qobject_cast<GrabWidget *>(w)) {
+				if (gw->isVisible()) {
+					firstZone = gw;
+					break;
+				}
+			}
+		}
+		QVERIFY(firstZone != nullptr);
+		auto *gearBtn = firstZone->findChild<QPushButton *>(QStringLiteral("button_OpenConfig"));
+		QVERIFY(gearBtn != nullptr);
+		gearBtn->click();
+		QCOMPARE(countTopLevelWidgetsOfType("GrabConfigWidget", true), 1);
+
 		wizard.next();
 		QCOMPARE(wizard.currentId(), 2);
 		QCOMPARE(countTopLevelWidgetsOfType("MonitorIdForm", true), 0);
 		QCOMPARE(countTopLevelWidgetsOfType("GrabWidget", true), 0);
+		QCOMPARE(countTopLevelWidgetsOfType("GrabConfigWidget", true), 0);
 		QCOMPARE(ts->zonePositions.size(), defaultLeds);
+		QCOMPARE(ts->zoneSizes.size(), defaultLeds);
+		QCOMPARE(ts->zoneEnabled.size(), defaultLeds);
 		QCOMPARE(ts->ledCount, defaultLeds);
+		const QMap<int, QPoint> beforeCassiopeia = ts->zonePositions;
 
 		// 5. Return via Back: Page 2 -> Page 1 (QWizard::back() does NOT re-run initializePage())
 		//    Displays must remain listed, overlays must reappear, and controls must still be live!
@@ -482,23 +506,31 @@ void WizardUiTest::testZonePlacementPageBackNextAndNextBackNext()
 		QCOMPARE(countTopLevelWidgetsOfType("MonitorIdForm", true), screens.size());
 		QCOMPARE(countTopLevelWidgetsOfType("GrabWidget", true), defaultLeds);
 
-		// Clicking a distribution button after Next -> Back must still work
+		// Live palette change on ZonePlacementPage must update MonitorIdForm backdrop too
+		const QPalette lightPal = makeLightPalette();
+		zonePage->setPalette(lightPal);
+		QVERIFY(labelHint->text().contains(QStringLiteral(":/buttons/settings_24px.png")));
+		for (QWidget *w : QApplication::topLevelWidgets()) {
+			if (w && w->inherits("MonitorIdForm"))
+				QCOMPARE(w->palette().color(QPalette::Window), lightPal.color(QPalette::Window));
+		}
+
+		// Clicking a distribution button after Next -> Back must still work and update geometry
 		QVERIFY(sbBottomLeds->value() > 0);
 		pbCassiopeia->click();
 		QCOMPARE(sbBottomLeds->value(), 0);
 		QCOMPARE(countTopLevelWidgetsOfType("GrabWidget", true), defaultLeds);
 
-		// 6. Advance forward again: Page 1 -> Page 2 must preserve all zones (never wipe to 0)
+		// 6. Advance forward again: Page 1 -> Page 2 must preserve updated zones (never wipe to 0)
 		wizard.next();
 		QCOMPARE(wizard.currentId(), 2);
 		QCOMPARE(ts->zonePositions.size(), defaultLeds);
+		QCOMPARE(ts->zoneSizes.size(), defaultLeds);
+		QCOMPARE(ts->zoneEnabled.size(), defaultLeds);
 		QCOMPARE(ts->ledCount, defaultLeds);
+		QVERIFY(ts->zonePositions != beforeCassiopeia);
 		QCOMPARE(countTopLevelWidgetsOfType("MonitorIdForm", true), 0);
 		QCOMPARE(countTopLevelWidgetsOfType("GrabWidget", true), 0);
-
-		// Verify light palette HTML restoration
-		zonePage->setPalette(makeLightPalette());
-		QVERIFY(labelHint->text().contains(QStringLiteral(":/buttons/settings_24px.png")));
 	}
 
 	// Destroying wizard deletes all hidden/visible MonitorIdForms and GrabWidgets
@@ -566,52 +598,155 @@ void WizardUiTest::testSelectProfilePageBackNextNoDuplicateProfiles()
 
 void WizardUiTest::testSiblingWizardPagesBackNextAndNullDeviceSafety()
 {
+	using namespace SettingsScope;
+	const int savedVirtualMa = Settings::getDeviceLedMilliAmps(SupportedDevices::DeviceTypeVirtual);
+	const double savedVirtualAmps = Settings::getDevicePowerSupplyAmps(SupportedDevices::DeviceTypeVirtual);
+	const int savedLightpackMa = Settings::getDeviceLedMilliAmps(SupportedDevices::DeviceTypeLightpack);
+	const double savedLightpackAmps = Settings::getDevicePowerSupplyAmps(SupportedDevices::DeviceTypeLightpack);
+	const int savedAdalightMa = Settings::getDeviceLedMilliAmps(SupportedDevices::DeviceTypeAdalight);
+	const double savedAdalightAmps = Settings::getDevicePowerSupplyAmps(SupportedDevices::DeviceTypeAdalight);
+
+	auto restorePowerSettings = qScopeGuard([=]() {
+		Settings::setDeviceLedMilliAmps(SupportedDevices::DeviceTypeVirtual, savedVirtualMa);
+		Settings::setDevicePowerSupplyAmps(SupportedDevices::DeviceTypeVirtual, savedVirtualAmps);
+		Settings::setDeviceLedMilliAmps(SupportedDevices::DeviceTypeLightpack, savedLightpackMa);
+		Settings::setDevicePowerSupplyAmps(SupportedDevices::DeviceTypeLightpack, savedLightpackAmps);
+		Settings::setDeviceLedMilliAmps(SupportedDevices::DeviceTypeAdalight, savedAdalightMa);
+		Settings::setDevicePowerSupplyAmps(SupportedDevices::DeviceTypeAdalight, savedAdalightAmps);
+	});
+
 	auto ts = QSharedPointer<TransientSettings>::create();
 	QWizard wizard;
-	wizard.setPage(0, new QWizardPage(&wizard));
+	auto *discoveryPage = new LightpackDiscoveryPage(false, ts, &wizard);
 	auto *selectDevicePage = new SelectDevicePage(false, ts, &wizard);
 	auto *cfgDevicePage = new ConfigureDevicePage(false, ts, &wizard);
 	auto *cfgUdpPage = new ConfigureUdpDevicePage(false, ts, &wizard);
 	auto *cfgPowerPage = new ConfigureDevicePowerPage(false, ts, &wizard);
-	wizard.setPage(1, selectDevicePage);
-	wizard.setPage(2, cfgDevicePage);
-	wizard.setPage(3, cfgUdpPage);
-	wizard.setPage(4, cfgPowerPage);
+	wizard.setPage(0, new QWizardPage(&wizard));
+	wizard.setPage(1, discoveryPage);
+	wizard.setPage(2, selectDevicePage);
+	wizard.setPage(3, cfgDevicePage);
+	wizard.setPage(4, cfgUdpPage);
+	wizard.setPage(5, cfgPowerPage);
 	wizard.show();
 
-	// SelectDevicePage Back -> Next (registered fields in ctor must not duplicate)
-	wizard.next();
-	QCOMPARE(wizard.currentId(), 1);
-	wizard.back();
-	QCOMPARE(wizard.currentId(), 0);
-	wizard.next();
-	QCOMPARE(wizard.currentId(), 1);
-
-	// Select virtual device and verify validatePage populates ledDevice
+	// 1. Lightpack USB flow skipping SelectDevicePage must resolve ConfigureDevicePowerPage to
+	//    DeviceTypeLightpack (even though SelectDevicePage defaults rbAdalight=true in ctor, or rbDrgb=true).
+	auto *rbLightpack = discoveryPage->findChild<QRadioButton *>(QStringLiteral("rbLightpackSelected"));
+	auto *rbChooseAnother = discoveryPage->findChild<QRadioButton *>(QStringLiteral("rbChooseAnotherDevice"));
+	auto *rbDrgb = selectDevicePage->findChild<QRadioButton *>(QStringLiteral("rbDrgb"));
 	auto *rbVirtual = selectDevicePage->findChild<QRadioButton *>(QStringLiteral("rbVirtual"));
+	auto *sbLedMa = cfgPowerPage->findChild<QSpinBox *>(QStringLiteral("sbLedMilliAmps"));
+	auto *sbPsAmps = cfgPowerPage->findChild<QDoubleSpinBox *>(QStringLiteral("sbPowerSupplyAmps"));
+	QVERIFY(rbLightpack != nullptr);
+	QVERIFY(rbChooseAnother != nullptr);
+	QVERIFY(rbDrgb != nullptr);
 	QVERIFY(rbVirtual != nullptr);
+	QVERIFY(sbLedMa != nullptr);
+	QVERIFY(sbPsAmps != nullptr);
+
+	Settings::setDeviceLedMilliAmps(SupportedDevices::DeviceTypeLightpack, 42);
+	Settings::setDevicePowerSupplyAmps(SupportedDevices::DeviceTypeLightpack, 1.5);
+	Settings::setDeviceLedMilliAmps(SupportedDevices::DeviceTypeAdalight, 99);
+	Settings::setDevicePowerSupplyAmps(SupportedDevices::DeviceTypeAdalight, 4.5);
+
+	rbDrgb->setChecked(true); // simulate stale/default device radio on skipped SelectDevicePage
+	rbLightpack->setEnabled(true);
+	rbLightpack->setChecked(true);
+	QWizardPage *cfgPowerBase = cfgPowerPage;
+	cfgPowerBase->initializePage();
+	QCOMPARE(sbLedMa->value(), 42);
+	QCOMPARE(sbPsAmps->value(), 1.5);
+	sbLedMa->setValue(55);
+	sbPsAmps->setValue(2.5);
+	ts->ledDevice.clear();
+	QVERIFY(cfgPowerBase->validatePage()); // also verifies null ledDevice safety
+	QCOMPARE(Settings::getDeviceLedMilliAmps(SupportedDevices::DeviceTypeLightpack), 55);
+	QCOMPARE(Settings::getDevicePowerSupplyAmps(SupportedDevices::DeviceTypeLightpack), 2.5);
+	QCOMPARE(Settings::getDeviceLedMilliAmps(SupportedDevices::DeviceTypeAdalight), 99);
+
+	// 2. LightpackDiscoveryPage with 0 Lightpacks resets radio/labels; null _transSettings is safe
+	auto *lblCount = discoveryPage->findChild<QLabel *>(QStringLiteral("labelLightpacksCount"));
+	auto *lblZones = discoveryPage->findChild<QLabel *>(QStringLiteral("labelZonesAvailable"));
+	QVERIFY(lblCount != nullptr);
+	QVERIFY(lblZones != nullptr);
+	lblCount->setText(QStringLiteral("1 Lightpack(s) found"));
+	lblZones->setText(QStringLiteral("10 zones are available"));
+	static_cast<QWizardPage *>(discoveryPage)->initializePage();
+	if (auto *lpack = dynamic_cast<LedDeviceLightpack *>(ts->ledDevice.data())) {
+		if (lpack->lightpacksFound() == 0) {
+			QVERIFY(!rbLightpack->isEnabled());
+			QVERIFY(!rbLightpack->isChecked());
+			QVERIFY(rbChooseAnother->isChecked());
+			QCOMPARE(lblCount->text(), QStringLiteral("No Lightpacks connected"));
+			QCOMPARE(lblZones->text(), QStringLiteral("please connect Lightpack or setup another device"));
+		}
+	}
+	rbChooseAnother->setEnabled(true);
+	rbChooseAnother->setChecked(true);
+	{
+		QWizard nullWizard;
+		auto *nullDiscovery = new LightpackDiscoveryPage(false, QSharedPointer<TransientSettings>(), &nullWizard);
+		auto *nullSelect = new SelectDevicePage(false, QSharedPointer<TransientSettings>(), &nullWizard);
+		auto *nullCfgDev = new ConfigureDevicePage(false, QSharedPointer<TransientSettings>(), &nullWizard);
+		auto *nullCfgUdp = new ConfigureUdpDevicePage(false, QSharedPointer<TransientSettings>(), &nullWizard);
+		auto *nullZone = new ZonePlacementPage(false, QSharedPointer<TransientSettings>(), &nullWizard);
+		nullWizard.setPage(0, nullDiscovery);
+		nullWizard.setPage(1, nullSelect);
+		nullWizard.setPage(2, nullCfgDev);
+		nullWizard.setPage(3, nullCfgUdp);
+		nullWizard.setPage(4, nullZone);
+		static_cast<QWizardPage *>(nullDiscovery)->initializePage();
+		QVERIFY(!static_cast<QWizardPage *>(nullSelect)->validatePage());
+		QVERIFY(!static_cast<QWizardPage *>(nullCfgDev)->validatePage());
+		QVERIFY(!static_cast<QWizardPage *>(nullCfgUdp)->validatePage());
+		QVERIFY(!static_cast<QWizardPage *>(nullZone)->validatePage());
+	}
+
+	// 3. SelectDevicePage Back -> Next (fields registered in ctor) & Virtual device selection
+	QWizardPage *selectDeviceBase = selectDevicePage;
+	selectDeviceBase->initializePage();
+	selectDeviceBase->cleanupPage();
+	selectDeviceBase->initializePage();
 	rbVirtual->setChecked(true);
-	QVERIFY(static_cast<QWizardPage *>(selectDevicePage)->validatePage());
+	QVERIFY(selectDeviceBase->validatePage());
 	QVERIFY(!ts->ledDevice.isNull());
 
-	// ConfigureDevicePage & ConfigureUdpDevicePage initialize/cleanup cycles (matching field types)
+	// 4. ConfigureDevicePage non-default edit -> cleanupPage() resets typed fields cleanly
+	auto *leSerialPort = cfgDevicePage->findChild<QLineEdit *>(QStringLiteral("leSerialPortName"));
+	auto *cbColorFormat = cfgDevicePage->findChild<QComboBox *>(QStringLiteral("cbColorFormat"));
+	QVERIFY(leSerialPort != nullptr);
+	QVERIFY(cbColorFormat != nullptr);
+
 	QWizardPage *cfgDeviceBase = cfgDevicePage;
 	cfgDeviceBase->initializePage();
+	leSerialPort->setText(QStringLiteral("COM99"));
+	cbColorFormat->setCurrentText(QStringLiteral("BGR"));
 	cfgDeviceBase->cleanupPage();
+	QCOMPARE(leSerialPort->text(), QString());
+	QCOMPARE(cbColorFormat->currentText(), QStringLiteral("RGB"));
 	cfgDeviceBase->initializePage();
 	cfgDeviceBase->cleanupPage();
+
+	// 5. ConfigureUdpDevicePage non-default edit -> cleanupPage() resets typed fields cleanly
+	auto *leAddress = cfgUdpPage->findChild<QLineEdit *>(QStringLiteral("leAddress"));
+	auto *lePort = cfgUdpPage->findChild<QLineEdit *>(QStringLiteral("lePort"));
+	auto *sbTimeout = cfgUdpPage->findChild<QSpinBox *>(QStringLiteral("sbTimeout"));
+	QVERIFY(leAddress != nullptr);
+	QVERIFY(lePort != nullptr);
+	QVERIFY(sbTimeout != nullptr);
 
 	QWizardPage *cfgUdpBase = cfgUdpPage;
 	cfgUdpBase->initializePage();
+	leAddress->setText(QStringLiteral("10.0.0.42"));
+	lePort->setText(QStringLiteral("21324"));
+	sbTimeout->setValue(123);
 	cfgUdpBase->cleanupPage();
+	QCOMPARE(leAddress->text(), QString());
+	QCOMPARE(lePort->text(), QString());
+	QCOMPARE(sbTimeout->value(), sbTimeout->maximum());
 	cfgUdpBase->initializePage();
 	cfgUdpBase->cleanupPage();
-
-	// ConfigureDevicePowerPage::validatePage() must not crash when ledDevice is null
-	ts->ledDevice.clear();
-	QWizardPage *cfgPowerBase = cfgPowerPage;
-	cfgPowerBase->initializePage();
-	QVERIFY(cfgPowerBase->validatePage());
 }
 
 void WizardUiTest::testWizardTransientSettingsOutlivesChildPages()
