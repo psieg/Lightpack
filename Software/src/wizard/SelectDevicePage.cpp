@@ -31,7 +31,7 @@
 #include "LedDeviceDrgb.hpp"
 #include "Settings.hpp"
 
-SelectDevicePage::SelectDevicePage(bool isInitFromSettings, TransientSettings *ts, QWidget *parent):
+SelectDevicePage::SelectDevicePage(bool isInitFromSettings, const QSharedPointer<TransientSettings> &ts, QWidget *parent):
 	QWizardPage(parent),
 	SettingsAwareTrait(isInitFromSettings, ts),
 	ui(new Ui::SelectDevicePage)

@@ -23,42 +23,95 @@
  *	along with this program.	If not, see <http://www.gnu.org/licenses/>.
  *
  */
+#include <QEvent>
 #include <QLineEdit>
+#if (QT_VERSION >= QT_VERSION_CHECK(6, 0, 0))
+#include <QRegularExpressionValidator>
+#else
+#include <QRegExpValidator>
+#endif
 #include <QSignalBlocker>
 #include "SelectProfilePage.hpp"
 #include "ui_SelectProfilePage.h"
+#include "WizardThemeHelper.hpp"
 #include "Settings.hpp"
 #include "debug.h"
 
 using namespace SettingsScope;
 
-SelectProfilePage::SelectProfilePage(bool isInitFromSettings, TransientSettings *ts, QWidget *parent):
+SelectProfilePage::SelectProfilePage(bool isInitFromSettings, const QSharedPointer<TransientSettings> &ts, QWidget *parent):
 	QWizardPage(parent),
 	SettingsAwareTrait(isInitFromSettings, ts),
 	ui(new Ui::SelectProfilePage)
 {
 	ui->setupUi(this);
-}
-
-SelectProfilePage::~SelectProfilePage()
-{
-	delete ui;
-}
-
-void SelectProfilePage::initializePage()
-{
-	QStringList profiles = Settings::findAllProfiles();
-	ui->cbProfile->addItems(profiles);
-
 	#if (QT_VERSION >= QT_VERSION_CHECK(6, 0, 0))
 	QRegularExpressionValidator *validatorProfileName = new QRegularExpressionValidator(QRegularExpression("[^<>:\"/\\|?*]*"), this);
 	#else
 	QRegExpValidator *validatorProfileName = new QRegExpValidator(QRegExp("[^<>:\"/\\|?*]*"), this);
 	#endif
 	ui->cbProfile->lineEdit()->setValidator(validatorProfileName);
+	updateThemeIcons();
+}
+
+SelectProfilePage::~SelectProfilePage()
+{
+	cleanupPage();
+	delete ui;
+	ui = nullptr;
+}
+
+void SelectProfilePage::changeEvent(QEvent *e)
+{
+	QWizardPage::changeEvent(e);
+	switch (e->type()) {
+	case QEvent::LanguageChange:
+		if (ui)
+			ui->retranslateUi(this);
+		updateThemeIcons();
+		break;
+	case QEvent::PaletteChange:
+	case QEvent::ApplicationPaletteChange:
+		updateThemeIcons();
+		break;
+	default:
+		break;
+	}
+}
+
+void SelectProfilePage::updateThemeIcons()
+{
+	if (!ui)
+		return;
+	const QIcon icon = WizardThemeHelper::tintedIconFromResource(
+		QStringLiteral(":/icons/profile_new.png"), palette(), QPalette::ButtonText);
+	if (!icon.isNull())
+		ui->pbAddProfile->setIcon(icon);
+}
+
+void SelectProfilePage::initializePage()
+{
+	cleanupPage();
+
+	const QStringList profiles = Settings::findAllProfiles();
+	{
+		const QSignalBlocker comboBlocker(ui->cbProfile);
+		ui->cbProfile->addItems(profiles);
+		ui->cbProfile->setCurrentText(Settings::getCurrentProfileName());
+	}
 	connect(ui->cbProfile->lineEdit(), &QLineEdit::editingFinished /* or returnPressed() */, this, &SelectProfilePage::profileRename);
-	ui->cbProfile->setCurrentText(Settings::getCurrentProfileName());
 	connect(ui->pbAddProfile, &QPushButton::clicked, this, &SelectProfilePage::onAddProfile_clicked);
+}
+
+void SelectProfilePage::cleanupPage()
+{
+	if (!ui)
+		return;
+	if (ui->cbProfile->lineEdit())
+		disconnect(ui->cbProfile->lineEdit(), &QLineEdit::editingFinished, this, &SelectProfilePage::profileRename);
+	disconnect(ui->pbAddProfile, &QPushButton::clicked, this, &SelectProfilePage::onAddProfile_clicked);
+	const QSignalBlocker comboBlocker(ui->cbProfile);
+	ui->cbProfile->clear();
 }
 
 void SelectProfilePage::profileRename()

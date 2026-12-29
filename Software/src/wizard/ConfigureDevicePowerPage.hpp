@@ -39,7 +39,7 @@ class ConfigureDevicePowerPage : public QWizardPage, SettingsAwareTrait
 	Q_OBJECT
 
 public:
-	explicit ConfigureDevicePowerPage(bool isInitFromSettings, TransientSettings *ts, QWidget *parent = 0);
+	explicit ConfigureDevicePowerPage(bool isInitFromSettings, const QSharedPointer<TransientSettings> &ts, QWidget *parent = 0);
 	~ConfigureDevicePowerPage();
 
 protected:

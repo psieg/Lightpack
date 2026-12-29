@@ -37,17 +37,23 @@ MonitorIdForm::MonitorIdForm(const QString& idStr, const QRect geometry, const Q
 {
 	_ui->setupUi(this);
 	setWindowFlags(Qt::FramelessWindowHint);
-	QPalette palette = _ui->label->palette();
-	palette.setColor(QPalette::Window, bgColor);
-	palette.setBrush(QPalette::WindowText, QBrush(fgColor));
-	_ui->label->setPalette(palette);
+
+	QPalette windowPalette = palette();
+	windowPalette.setColor(QPalette::Window, bgColor);
+	setPalette(windowPalette);
+	setAutoFillBackground(true);
+
+	QPalette labelPalette = _ui->label->palette();
+	labelPalette.setBrush(QPalette::WindowText, QBrush(fgColor));
+	_ui->label->setPalette(labelPalette);
+
 	move(geometry.topLeft());
 	resize(geometry.width(), geometry.height());
 
 	// limit text width to X percent of the window
 	constexpr const double strWidthGeometryPercent = 0.5;
 	const QRect strBox = _ui->label->fontMetrics().boundingRect(idStr);
-	if (strBox.width() > geometry.width() * strWidthGeometryPercent) {
+	if (geometry.width() > 0 && strBox.width() > geometry.width() * strWidthGeometryPercent) {
 		QFont font = _ui->label->font();
 		font.setPointSizeF(font.pointSizeF() * (geometry.width() * strWidthGeometryPercent / strBox.width()));
 		_ui->label->setFont(font);

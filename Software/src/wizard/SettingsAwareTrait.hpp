@@ -46,13 +46,13 @@ struct TransientSettings {
 
 class SettingsAwareTrait {
 public:
-	SettingsAwareTrait(bool isInitFromSettings, TransientSettings *transSettings)
+	SettingsAwareTrait(bool isInitFromSettings, const QSharedPointer<TransientSettings> &transSettings)
 		: _isInitFromSettings(isInitFromSettings)
 		, _transSettings(transSettings)
 	{}
 protected:
 	bool _isInitFromSettings;
-	TransientSettings *_transSettings;
+	QSharedPointer<TransientSettings> _transSettings;
 
 };
 

@@ -25,6 +25,7 @@
 #include "GrabManagerRecoveryTest.hpp"
 #include "HdrToneMappingTest.hpp"
 #include "WinNightLightParserTest.hpp"
+#include "WizardUiTest.hpp"
 #include "debug.h"
 
 #include <iostream>
@@ -68,6 +69,7 @@ int main(int argc, char *argv[])
 	tests.append(new GrabManagerRecoveryTest());
 	tests.append(new HdrToneMappingTest());
 	tests.append(new WinNightLightParserTest());
+	tests.append(new WizardUiTest());
 #if !defined(Q_OS_WIN) && !defined(Q_OS_MACOS) && defined(PULSEAUDIO_SUPPORT)
 	tests.append(new PulseAudioSoundManagerTest());
 #endif

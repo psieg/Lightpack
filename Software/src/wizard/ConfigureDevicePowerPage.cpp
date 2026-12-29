@@ -36,7 +36,7 @@
 
 using namespace SettingsScope;
 
-ConfigureDevicePowerPage::ConfigureDevicePowerPage(bool isInitFromSettings, TransientSettings *ts, QWidget *parent):
+ConfigureDevicePowerPage::ConfigureDevicePowerPage(bool isInitFromSettings, const QSharedPointer<TransientSettings> &ts, QWidget *parent):
 	QWizardPage(parent),
 	SettingsAwareTrait(isInitFromSettings, ts),
 	ui(new Ui::ConfigureDevicePowerPage)

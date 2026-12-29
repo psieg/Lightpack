@@ -38,11 +38,9 @@
 
 Wizard::Wizard(bool isInitFromSettings, QWidget *parent) :
 	QWizard(parent),
-	SettingsAwareTrait(isInitFromSettings, NULL),
+	SettingsAwareTrait(isInitFromSettings, QSharedPointer<TransientSettings>::create()),
 	_ui(new Ui::Wizard)
 {
-	_transSettings = new TransientSettings;
-
 	_ui->setupUi(this);
 #ifdef Q_OS_WIN
 	// Avoid QWizard::AeroStyle on Windows (QTBUG-123853): it hardcodes a white
@@ -62,8 +60,5 @@ Wizard::Wizard(bool isInitFromSettings, QWidget *parent) :
 
 Wizard::~Wizard()
 {
-//	if (_transSettings->ledDevice != NULL)
-//		delete _transSettings->ledDevice;
-	delete _transSettings;
 	delete _ui;
 }

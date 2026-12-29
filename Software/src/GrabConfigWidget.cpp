@@ -73,9 +73,12 @@ void GrabConfigWidget::showConfigFor(QRect widgetGeometry, int buttonCenter, con
 	adjustSize();
 
 	#if (QT_VERSION >= QT_VERSION_CHECK(5, 10, 0))
-	QRect screen = QGuiApplication::screenAt(widgetGeometry.center())->geometry();
+	const QScreen *targetScreen = QGuiApplication::screenAt(widgetGeometry.center());
+	if (!targetScreen)
+		targetScreen = QGuiApplication::primaryScreen();
+	const QRect screen = targetScreen ? targetScreen->geometry() : widgetGeometry;
 	#else
-	QRect screen = QApplication::desktop()->screenGeometry(widgetGeometry.center());
+	const QRect screen = QApplication::desktop()->screenGeometry(widgetGeometry.center());
 	#endif
 	move(widgetGeometry.right(), widgetGeometry.y() - height() / 2 + buttonCenter);
 
@@ -185,7 +188,7 @@ void GrabConfigWidget::paintArrow(QPainter *p, ArrowSide side)
 {
 	QRect mainRect(0, 0, width() - 1, height() - 1);
 	QPainterPath pathArrow;
-	QLine lineWhiteArrow;
+	QLine lineArrow;
 
 	switch(side)
 	{
@@ -196,10 +199,10 @@ void GrabConfigWidget::paintArrow(QPainter *p, ArrowSide side)
 		pathArrow.lineTo(0,		height() / 2);
 		pathArrow.lineTo(Margin, height() / 2 + Margin);
 
-		lineWhiteArrow = QLine(pathArrow.elementAt(0).x,
-								pathArrow.elementAt(0).y + 1,
-								pathArrow.elementAt(2).x,
-								pathArrow.elementAt(2).y - 1);
+		lineArrow = QLine(pathArrow.elementAt(0).x,
+						  pathArrow.elementAt(0).y + 1,
+						  pathArrow.elementAt(2).x,
+						  pathArrow.elementAt(2).y - 1);
 		break;
 	case RightSide:
 		mainRect.setRight(width() - Margin - 1);
@@ -208,10 +211,10 @@ void GrabConfigWidget::paintArrow(QPainter *p, ArrowSide side)
 		pathArrow.lineTo(width(),			height() / 2);
 		pathArrow.lineTo(width() - Margin,	height() / 2 + Margin);
 
-		lineWhiteArrow = QLine(pathArrow.elementAt(0).x,
-								pathArrow.elementAt(0).y + 1,
-								pathArrow.elementAt(2).x,
-								pathArrow.elementAt(2).y - 1);
+		lineArrow = QLine(pathArrow.elementAt(0).x,
+						  pathArrow.elementAt(0).y + 1,
+						  pathArrow.elementAt(2).x,
+						  pathArrow.elementAt(2).y - 1);
 		break;
 	case TopSide:
 		mainRect.setTop(Margin);
@@ -220,10 +223,10 @@ void GrabConfigWidget::paintArrow(QPainter *p, ArrowSide side)
 		pathArrow.lineTo(width() / 2,			0);
 		pathArrow.lineTo(width() / 2 + Margin,	Margin);
 
-		lineWhiteArrow = QLine(pathArrow.elementAt(0).x + 1,
-								pathArrow.elementAt(0).y,
-								pathArrow.elementAt(2).x - 1,
-								pathArrow.elementAt(2).y);
+		lineArrow = QLine(pathArrow.elementAt(0).x + 1,
+						  pathArrow.elementAt(0).y,
+						  pathArrow.elementAt(2).x - 1,
+						  pathArrow.elementAt(2).y);
 
 		break;
 	case BottomSide:
@@ -233,23 +236,26 @@ void GrabConfigWidget::paintArrow(QPainter *p, ArrowSide side)
 		pathArrow.lineTo(width() / 2,			height() - 1);
 		pathArrow.lineTo(width() / 2 + Margin,	height() - Margin - 1);
 
-		lineWhiteArrow = QLine(pathArrow.elementAt(0).x + 1,
-								pathArrow.elementAt(0).y,
-								pathArrow.elementAt(2).x - 1,
-								pathArrow.elementAt(2).y);
+		lineArrow = QLine(pathArrow.elementAt(0).x + 1,
+						  pathArrow.elementAt(0).y,
+						  pathArrow.elementAt(2).x - 1,
+						  pathArrow.elementAt(2).y);
 
 		break;
 	}
 
-	p->setPen(QColor(0x77, 0x77, 0x77));
-	p->fillRect(mainRect, Qt::white);
+	const QColor bgColor = palette().color(QPalette::Window);
+	const QColor borderColor = palette().color(QPalette::Mid);
+
+	p->setPen(borderColor);
+	p->fillRect(mainRect, bgColor);
 	p->drawRect(mainRect);
 
-	p->fillPath(pathArrow, Qt::white);
+	p->fillPath(pathArrow, bgColor);
 	p->drawPath(pathArrow);
 
-	p->setPen(Qt::white);
-	p->drawLine(lineWhiteArrow);
+	p->setPen(bgColor);
+	p->drawLine(lineArrow);
 }
 
 void GrabConfigWidget::paintEvent(QPaintEvent *)
@@ -266,6 +272,11 @@ void GrabConfigWidget::changeEvent(QEvent *e)
 	switch (e->type()) {
 	case QEvent::LanguageChange:
 		ui->retranslateUi(this);
+		break;
+	case QEvent::PaletteChange:
+	case QEvent::ApplicationPaletteChange:
+	case QEvent::StyleChange:
+		update();
 		break;
 	default:
 		break;

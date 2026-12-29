@@ -30,7 +30,7 @@
 #include "Settings.hpp"
 #include "Wizard.hpp"
 
-LightpackDiscoveryPage::LightpackDiscoveryPage(bool isInitFromSettings, TransientSettings *ts, QWidget *parent) :
+LightpackDiscoveryPage::LightpackDiscoveryPage(bool isInitFromSettings, const QSharedPointer<TransientSettings> &ts, QWidget *parent) :
 	QWizardPage(parent),
 	SettingsAwareTrait(isInitFromSettings, ts),
 	_ui(new Ui::LightpacksDiscoveryPage)

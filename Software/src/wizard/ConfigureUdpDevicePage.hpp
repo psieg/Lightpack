@@ -39,7 +39,7 @@ class ConfigureUdpDevicePage : public QWizardPage, SettingsAwareTrait
 	Q_OBJECT
 
 public:
-	explicit ConfigureUdpDevicePage(bool isInitFromSettings, TransientSettings *ts, QWidget *parent = 0);
+	explicit ConfigureUdpDevicePage(bool isInitFromSettings, const QSharedPointer<TransientSettings> &ts, QWidget *parent = 0);
 	~ConfigureUdpDevicePage();
 
 protected:

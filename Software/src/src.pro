@@ -330,6 +330,7 @@ HEADERS += \
     SessionStateTracker.hpp \
     wizard/ZonePlacementPage.hpp \
     wizard/Wizard.hpp \
+    wizard/WizardThemeHelper.hpp \
     wizard/WizardPageUsingDevice.hpp \
     wizard/SettingsAwareTrait.hpp \
     wizard/SelectProfilePage.hpp \
