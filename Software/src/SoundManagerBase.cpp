@@ -96,8 +96,7 @@ void SoundManagerBase::setSampleRate(unsigned int sampleRate)
 		return;
 
 	m_sampleRate = effectiveRate;
-	if (m_visualizer)
-		m_visualizer->clear(static_cast<int>(m_colors.size()));
+	initColors(static_cast<int>(m_colors.size()));
 }
 
 QString SoundManagerBase::defaultOutputDeviceName()
@@ -226,6 +225,11 @@ void SoundManagerBase::settingsProfileChanged(const QString &profileName)
 {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO;
 	Q_UNUSED(profileName)
+	if ((m_isEnabled || m_isRequested)
+		&& Settings::getLightpackMode() != Lightpack::SoundVisualizeMode)
+	{
+		start(false);
+	}
 	initFromSettings();
 }
 

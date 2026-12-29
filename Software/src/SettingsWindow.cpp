@@ -337,7 +337,9 @@ void SettingsWindow::connectSignalsSlots()
 	connect(ui->comboBox_Profiles->lineEdit(), &QLineEdit::editingFinished /* or returnPressed() */, this, &SettingsWindow::profileRename);
 	connect(ui->comboBox_Profiles, &QComboBox::currentTextChanged, this, &SettingsWindow::profileSwitch);
 
-	connect(Settings::settingsSingleton(), &Settings::currentProfileInited, this, &SettingsWindow::handleProfileLoaded);
+	// Note: Settings::currentProfileInited -> SettingsWindow::handleProfileLoaded is connected
+	// in LightpackApplication::initGrabManager() after SoundManagerBase::settingsProfileChanged
+	// so SoundManager loads the new profile's device/visualizer before UI updates trigger startBacklight().
 
 	// connect(Settings::settingsSingleton(), SIGNAL(hotkeyChanged(QString,QKeySequence,QKeySequence)), this, &SettingsWindow::onHotkeyChanged);
 	connect(Settings::settingsSingleton(), &Settings::lightpackModeChanged, this, &SettingsWindow::onLightpackModeChanged);

@@ -47,6 +47,15 @@ constexpr size_t kFftSize = 1024;
 constexpr size_t kPeakBin = 100;
 constexpr int kMaxFadeFrames = 120;
 
+QList<QRgb> makeZeroColors(int count)
+{
+	QList<QRgb> colors;
+	colors.reserve(count);
+	for (int i = 0; i < count; ++i)
+		colors.append(0);
+	return colors;
+}
+
 QList<bool> enableLedsForTest(int count)
 {
 	QList<bool> prevEnabled;
@@ -180,7 +189,7 @@ void SoundVisualizerTest::testTwinPeaksOddLedCountUpdatesMiddlePixel()
 
 	// Seed stale green color on middle LED (index 6) as if left over from another visualizer
 	const QRgb staleGreen = qRgb(0, 255, 0);
-	QList<QRgb> colors(kNumLeds, 0);
+	QList<QRgb> colors = makeZeroColors(kNumLeds);
 	colors[6] = staleGreen;
 
 	std::vector<float> loudFft(kFftSize, 0.0f);
@@ -226,7 +235,7 @@ void SoundVisualizerTest::testTwinPeaksSingleLed()
 	QVERIFY(visualizer != nullptr);
 	visualizer->clear(kNumLeds);
 
-	QList<QRgb> colors(kNumLeds, 0);
+	QList<QRgb> colors = makeZeroColors(kNumLeds);
 	std::vector<float> loudFft(kFftSize, 0.0f);
 	loudFft[kPeakBin] = 1.0f;
 
@@ -248,7 +257,7 @@ void SoundVisualizerTest::testTwinPeaksEvenLedCountPreservesSymmetry()
 	QVERIFY(visualizer != nullptr);
 	visualizer->clear(kNumLeds);
 
-	QList<QRgb> colors(kNumLeds, 0);
+	QList<QRgb> colors = makeZeroColors(kNumLeds);
 	std::vector<float> loudFft(kFftSize, 0.0f);
 	loudFft[kPeakBin] = 1.0f;
 
@@ -277,7 +286,7 @@ void SoundVisualizerTest::testTwinPeaksDisabledMiddleLedStaysOff()
 	QVERIFY(visualizer != nullptr);
 	visualizer->clear(kNumLeds);
 
-	QList<QRgb> colors(kNumLeds, 0);
+	QList<QRgb> colors = makeZeroColors(kNumLeds);
 	colors[6] = qRgb(0, 255, 0);
 
 	std::vector<float> loudFft(kFftSize, 0.0f);
@@ -306,7 +315,7 @@ void SoundVisualizerTest::testTwinPeaksLiquidModeDoesNotFailOnHighHue()
 	visualizer->start();
 
 	const QRgb staleGreen = qRgb(0, 255, 0);
-	QList<QRgb> colors(kNumLeds, 0);
+	QList<QRgb> colors = makeZeroColors(kNumLeds);
 	colors[6] = staleGreen;
 
 	std::vector<float> loudFft(kFftSize, 0.0f);
@@ -387,7 +396,7 @@ void SoundVisualizerTest::testPrismatikFillsFullArrayAtHighSampleRates()
 				audibleFft[bin] = 1.0f;
 			}
 
-			QList<QRgb> colors(numLeds, 0);
+			QList<QRgb> colors = makeZeroColors(numLeds);
 			QVERIFY(visualizer->visualize(audibleFft.data(), audibleFft.size(), colors, sr));
 			for (int i = 0; i < numLeds; ++i) {
 				QVERIFY2(qRed(colors[i]) > 240 && qGreen(colors[i]) > 240 && qBlue(colors[i]) > 240,
@@ -406,7 +415,7 @@ void SoundVisualizerTest::testPrismatikFillsFullArrayAtHighSampleRates()
 			for (size_t bin = ultrasonicStart; bin < kFftSize; ++bin) {
 				ultrasonicFft[bin] = 1.0f;
 			}
-			QList<QRgb> ultrasonicColors(numLeds, 0);
+			QList<QRgb> ultrasonicColors = makeZeroColors(numLeds);
 			ultrasonicVisualizer->visualize(ultrasonicFft.data(), ultrasonicFft.size(), ultrasonicColors, sr);
 			for (int i = 0; i < numLeds; ++i) {
 				QCOMPARE(ultrasonicColors[i], qRgb(0, 0, 0));
@@ -429,7 +438,7 @@ void SoundVisualizerTest::testPrismatikSingleLedAndLowSampleRate()
 
 		std::vector<float> tone1kFft(kFftSize, 0.0f);
 		tone1kFft[46] = 1.0f;
-		QList<QRgb> colors(kNumLeds, 0);
+		QList<QRgb> colors = makeZeroColors(kNumLeds);
 		QVERIFY(visualizer->visualize(tone1kFft.data(), tone1kFft.size(), colors, 44100u));
 		QVERIFY(qRed(colors[0]) > 240);
 	}
@@ -446,7 +455,7 @@ void SoundVisualizerTest::testPrismatikSingleLedAndLowSampleRate()
 
 		std::vector<float> nyquistFft(kFftSize, 0.0f);
 		nyquistFft[kFftSize - 1] = 1.0f;
-		QList<QRgb> colors(kNumLeds, 0);
+		QList<QRgb> colors = makeZeroColors(kNumLeds);
 		QVERIFY(visualizer->visualize(nyquistFft.data(), nyquistFft.size(), colors, 16000u));
 		QVERIFY(qRed(colors[kNumLeds - 1]) > 240);
 	}
@@ -470,8 +479,8 @@ void SoundVisualizerTest::testPrismatikZeroSampleRateFallsBackToDefault()
 	fft[250] = 0.8f;
 	fft[512] = 0.8f;
 
-	QList<QRgb> colorsZero(kNumLeds, 0);
-	QList<QRgb> colorsDefault(kNumLeds, 0);
+	QList<QRgb> colorsZero = makeZeroColors(kNumLeds);
+	QList<QRgb> colorsDefault = makeZeroColors(kNumLeds);
 	QVERIFY(visZero->visualize(fft.data(), fft.size(), colorsZero, 0u));
 	QVERIFY(visDefault->visualize(fft.data(), fft.size(), colorsDefault, SoundVisualizerBase::kDefaultSampleRateHz));
 	QCOMPARE(colorsZero, colorsDefault);
@@ -502,8 +511,8 @@ void SoundVisualizerTest::testTwinPeaksScalesSensitiveRangeBySampleRate()
 	auto visOutOfBand = createTwinPeaksVisualizer(false, Qt::red, Qt::blue);
 	QVERIFY(visInBand != nullptr && visOutOfBand != nullptr);
 
-	QList<QRgb> colorsIn(kNumLeds, 0);
-	QList<QRgb> colorsOut(kNumLeds, 0);
+	QList<QRgb> colorsIn = makeZeroColors(kNumLeds);
+	QList<QRgb> colorsOut = makeZeroColors(kNumLeds);
 
 	// Seed identical m_previousPeak = 100.0f in both visualizers, then clear colors before probing
 	visInBand->visualize(baselineFft.data(), baselineFft.size(), colorsIn, kHighSampleRate);
@@ -548,7 +557,7 @@ void SoundVisualizerTest::testPrismatikBoundaryBinsAreDisjoint()
 
 			std::vector<float> impulse(kFftSize, 0.0f);
 			impulse[probeBin] = 1.0f;
-			QList<QRgb> colors(kNumLeds, 0);
+			QList<QRgb> colors = makeZeroColors(kNumLeds);
 			visualizer->visualize(impulse.data(), impulse.size(), colors, sr);
 
 			int litCount = 0;
@@ -571,7 +580,7 @@ void SoundVisualizerTest::testTwinPeaksClearResetsPeakStateAndSanitizesNonFinite
 	auto visualizer = createTwinPeaksVisualizer(false, Qt::red, Qt::blue);
 	QVERIFY(visualizer != nullptr);
 
-	QList<QRgb> colors(kNumLeds, 0);
+	QList<QRgb> colors = makeZeroColors(kNumLeds);
 	std::vector<float> loudFft(kFftSize, 0.0f);
 	loudFft[10] = 100.0f;
 	QVERIFY(visualizer->visualize(loudFft.data(), loudFft.size(), colors, 44100u));
@@ -616,7 +625,7 @@ void SoundVisualizerTest::testTwinPeaksClearResetsPeakStateAndSanitizesNonFinite
 		hugeFft[10] = 1e30f;
 		hugeFft[50] = std::numeric_limits<float>::quiet_NaN();
 		hugeFft[100] = std::numeric_limits<float>::infinity();
-		QList<QRgb> pColors(kNumLeds, 0);
+		QList<QRgb> pColors = makeZeroColors(kNumLeds);
 		QVERIFY(prismatik->visualize(hugeFft.data(), hugeFft.size(), pColors, 44100u));
 		int brightCount = 0;
 		for (QRgb px : pColors) {
