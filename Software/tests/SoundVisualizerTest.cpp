@@ -21,11 +21,14 @@
 #include "SoundVisualizerTest.hpp"
 
 #include <QtTest>
+#include <QElapsedTimer>
 #include <QMutex>
 #include <QMutexLocker>
 #include <QScopeGuard>
 #include <QTemporaryDir>
+#include <QThread>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <limits>
@@ -35,6 +38,7 @@
 #include "../src/Settings.hpp"
 #include "../src/SoundVisualizer.hpp"
 #include "../src/WindowsSoundManagerPolicy.hpp"
+#include "../src/MacOSSoundManagerPolicy.hpp"
 #if defined(PULSEAUDIO_SUPPORT) || defined(WASAPI_SOUND_SUPPORT)
 #include "../src/SoundManagerBase.hpp"
 #endif
@@ -916,3 +920,185 @@ void SoundVisualizerTest::testSoundManagerBaseRecoveryAndForceColorUpdate()
 	}
 }
 #endif
+
+void SoundVisualizerTest::testMacOSSoundManagerPolicy()
+{
+	using namespace MacOSSoundManagerPolicy;
+
+	// 1. sanitizeSampleRate handles valid, fractional, non-positive, non-finite, and huge Float64 values
+	QCOMPARE(sanitizeSampleRate(44100.0), 44100u);
+	QCOMPARE(sanitizeSampleRate(48000.0), 48000u);
+	QCOMPARE(sanitizeSampleRate(192000.0), 192000u);
+	QCOMPARE(sanitizeSampleRate(44099.6), 44100u);
+	QCOMPARE(sanitizeSampleRate(0.0), kDefaultSampleRateHz);
+	QCOMPARE(sanitizeSampleRate(-48000.0), kDefaultSampleRateHz);
+	QCOMPARE(sanitizeSampleRate(std::numeric_limits<double>::quiet_NaN()), kDefaultSampleRateHz);
+	QCOMPARE(sanitizeSampleRate(std::numeric_limits<double>::infinity()), kDefaultSampleRateHz);
+	QCOMPARE(sanitizeSampleRate(-std::numeric_limits<double>::infinity()), kDefaultSampleRateHz);
+	QCOMPARE(sanitizeSampleRate(1e20), kDefaultSampleRateHz);
+
+	// 2. scoreAudioFormat prioritizes 16-bit 44.1 kHz LPCM audio
+	QCOMPARE(scoreAudioFormat(false, true, 16u, 44100.0), size_t(0));
+	QCOMPARE(scoreAudioFormat(true, false, 16u, 44100.0), size_t(0));
+	QCOMPARE(scoreAudioFormat(true, true, 16u, 44100.0), size_t(6));
+	QCOMPARE(scoreAudioFormat(true, true, 32u, 48000.0), size_t(2));
+	QVERIFY(scoreAudioFormat(true, true, 16u, 44100.0) > scoreAudioFormat(true, true, 32u, 48000.0));
+
+	// 3. validateAudioBufferLayout validates bounds and rejects malformed/overflowing headers
+	{
+		AudioBufferLayout layout;
+		// Mono 16-bit, 512 samples = 1024 bytes
+		QVERIFY(validateAudioBufferLayout(1024, 512, 16, 1, 2, true, false, layout));
+		QCOMPARE(layout.bytesPerSample, size_t(2));
+		QCOMPARE(layout.stride, size_t(1));
+		QCOMPARE(layout.hasRightChannel, false);
+
+		// Interleaved stereo 32-bit float, 256 samples = 2048 bytes
+		QVERIFY(validateAudioBufferLayout(2048, 256, 32, 2, 8, true, false, layout));
+		QCOMPARE(layout.bytesPerSample, size_t(4));
+		QCOMPARE(layout.stride, size_t(2));
+		QCOMPARE(layout.hasRightChannel, true);
+		QCOMPARE(layout.rightChannelOffset, size_t(4));
+
+		// Non-interleaved stereo 16-bit, 256 samples = 1024 bytes (512 per channel)
+		QVERIFY(validateAudioBufferLayout(1024, 256, 16, 2, 2, true, true, layout));
+		QCOMPARE(layout.bytesPerSample, size_t(2));
+		QCOMPARE(layout.stride, size_t(1));
+		QCOMPARE(layout.hasRightChannel, true);
+		QCOMPARE(layout.rightChannelOffset, size_t(512));
+
+		// Rejected: unpacked mismatched bytesPerFrame, zero channels/BPC, truncated buffer, overflow
+		QVERIFY(!validateAudioBufferLayout(1024, 256, 16, 2, 3, false, false, layout));
+		QVERIFY(!validateAudioBufferLayout(1024, 256, 16, 0, 2, true, false, layout));
+		QVERIFY(!validateAudioBufferLayout(1024, 256, 0, 2, 4, true, false, layout));
+		QVERIFY(!validateAudioBufferLayout(1023, 256, 16, 2, 4, true, false, layout));
+		QVERIFY(!validateAudioBufferLayout(1024, std::numeric_limits<size_t>::max(), 16, 2, 4, true, false, layout));
+	}
+
+	// 4. selectDeviceIndex handles DefaultInputId, legacy DefaultOutputId, and fallbacks
+	{
+		const std::vector<bool> compat = { false, true, true };
+		// Default input (-2) and legacy default output (-1) select default device without fallback warning
+		const auto defIn = selectDeviceIndex(kDefaultInputId, 2, compat);
+		QCOMPARE(defIn.selectedIndex, 2);
+		QCOMPARE(defIn.usedFallback, false);
+		QCOMPARE(defIn.outOfRange, false);
+
+		const auto legacyDefOut = selectDeviceIndex(kDefaultOutputId, 2, compat);
+		QCOMPARE(legacyDefOut.selectedIndex, 2);
+		QCOMPARE(legacyDefOut.usedFallback, false);
+		QCOMPARE(legacyDefOut.outOfRange, false);
+
+		// Valid compatible index
+		const auto exact = selectDeviceIndex(1, 2, compat);
+		QCOMPARE(exact.selectedIndex, 1);
+		QCOMPARE(exact.usedFallback, false);
+
+		// Incompatible saved index falls back to default
+		const auto incompat = selectDeviceIndex(0, 2, compat);
+		QCOMPARE(incompat.selectedIndex, 2);
+		QCOMPARE(incompat.incompatibleSelected, true);
+		QCOMPARE(incompat.usedFallback, true);
+
+		// Out-of-range saved index falls back to default
+		const auto oor = selectDeviceIndex(99, 2, compat);
+		QCOMPARE(oor.selectedIndex, 2);
+		QCOMPARE(oor.outOfRange, true);
+		QCOMPARE(oor.usedFallback, true);
+
+		// Incompatible default falls back to first compatible device
+		const auto firstCompat = selectDeviceIndex(kDefaultInputId, 0, compat);
+		QCOMPARE(firstCompat.selectedIndex, 1);
+
+		// No compatible devices
+		const auto none = selectDeviceIndex(kDefaultInputId, 0, { false, false });
+		QCOMPARE(none.selectedIndex, -1);
+	}
+
+	// 5. decidePostAuthorizationAction uses live m_isRequested
+	{
+		const auto grantedStart = decidePostAuthorizationAction(true, true);
+		QVERIFY(grantedStart.shouldInit && grantedStart.shouldRequestDeviceList && grantedStart.shouldStart);
+		QVERIFY(!grantedStart.shouldClearEnabled);
+
+		const auto grantedNoStart = decidePostAuthorizationAction(true, false);
+		QVERIFY(grantedNoStart.shouldInit && grantedNoStart.shouldRequestDeviceList && !grantedNoStart.shouldStart);
+		QVERIFY(!grantedNoStart.shouldClearEnabled);
+
+		const auto denied = decidePostAuthorizationAction(false, true);
+		QVERIFY(!denied.shouldInit && !denied.shouldRequestDeviceList && !denied.shouldStart);
+		QVERIFY(denied.shouldClearEnabled);
+	}
+
+	// 6. SharedCaptureState staging isolation, sanitization, generation/alive gating, and thread stress
+	{
+		auto state = std::make_shared<SharedCaptureState>(kFftSize);
+		std::vector<float> noisy(kFftSize, 0.5f);
+		noisy[0] = std::numeric_limits<float>::quiet_NaN();
+		noisy[1] = std::numeric_limits<float>::infinity();
+		noisy[2] = -std::numeric_limits<float>::infinity();
+		noisy[3] = -2.0f;
+
+		std::vector<float> consumer(kFftSize, 9.0f);
+		unsigned int rate = 0;
+		// Before publishFft, consumeFft reports hasStagedSampleRate == false
+		QVERIFY(!state->consumeFft(consumer.data(), kFftSize, rate));
+		QCOMPARE(consumer[4], 0.0f);
+
+		state->publishFft(noisy.data(), kFftSize, 48000u);
+		// Publishing does not mutate consumer buffer directly
+		QCOMPARE(consumer[4], 0.0f);
+		QVERIFY(state->consumeFft(consumer.data(), kFftSize, rate));
+		QCOMPARE(rate, 48000u);
+		QCOMPARE(consumer[0], 0.0f);
+		QCOMPARE(consumer[1], 0.0f);
+		QCOMPARE(consumer[2], 0.0f);
+		QCOMPARE(consumer[3], 0.0f);
+		QCOMPARE(consumer[4], 0.5f);
+
+		state->clearFft();
+		QVERIFY(!state->consumeFft(consumer.data(), kFftSize, rate));
+		QCOMPARE(rate, kDefaultSampleRateHz);
+		QCOMPARE(consumer[4], 0.0f);
+
+		// frameUpdatePending coalesces until cleared
+		QCOMPARE(state->frameUpdatePending.exchange(true), false);
+		QCOMPARE(state->frameUpdatePending.exchange(true), true);
+		state->frameUpdatePending.store(false);
+		QCOMPARE(state->frameUpdatePending.exchange(true), false);
+
+		// Concurrent producer/consumer stress test under ASan/UBSan
+		std::atomic<bool> producerDone{ false };
+		std::atomic<bool> stopProducer{ false };
+		std::unique_ptr<QThread> producer(QThread::create([&]() {
+			const auto markDone = qScopeGuard([&]() { producerDone.store(true, std::memory_order_release); });
+			std::vector<float> frame(kFftSize, 0.25f);
+			for (int i = 0; i < 200 && !stopProducer.load(std::memory_order_relaxed); ++i) {
+				frame[0] = (i % 10 == 0) ? std::numeric_limits<float>::quiet_NaN() : static_cast<float>(i % 7);
+				state->publishFft(frame.data(), kFftSize, (i % 2 == 0) ? 44100u : 96000u);
+				if (i % 25 == 0)
+					state->clearFft();
+			}
+		}));
+		QVERIFY(producer != nullptr);
+		const auto joinProducer = qScopeGuard([&]() {
+			stopProducer.store(true, std::memory_order_relaxed);
+			if (producer && producer->isRunning())
+				producer->wait();
+		});
+		producer->start();
+
+		QElapsedTimer deadline;
+		deadline.start();
+		while (!producerDone.load(std::memory_order_acquire) && deadline.elapsed() < 15000) {
+			unsigned int r = 0;
+			state->consumeFft(consumer.data(), kFftSize, r);
+			for (float v : consumer)
+				QVERIFY(std::isfinite(v) && v >= 0.0f);
+		}
+		const bool timedOut = !producerDone.load(std::memory_order_acquire);
+		stopProducer.store(true, std::memory_order_relaxed);
+		QVERIFY(producer->wait(15000));
+		QVERIFY2(!timedOut, "SharedCaptureState producer timed out");
+	}
+}

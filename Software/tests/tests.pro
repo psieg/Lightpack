@@ -110,6 +110,7 @@ HEADERS += \
     ../src/SoundVisualizer.hpp \
     ../src/LiquidColorGenerator.hpp \
     ../src/WindowsSoundManagerPolicy.hpp \
+    ../src/MacOSSoundManagerPolicy.hpp \
     ../math/include/PrismatikFft.hpp \
     LightpackCommandLineParserTest.hpp \
     SettingsMigrationTest.hpp \

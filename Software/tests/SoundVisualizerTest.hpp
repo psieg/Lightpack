@@ -42,6 +42,7 @@ private Q_SLOTS:
 	void testPrismatikBoundaryBinsAreDisjoint();
 	void testTwinPeaksClearResetsPeakStateAndSanitizesNonFinite();
 	void testWindowsSoundManagerPolicy();
+	void testMacOSSoundManagerPolicy();
 #if defined(PULSEAUDIO_SUPPORT) || defined(WASAPI_SOUND_SUPPORT)
 	void testSoundManagerBaseRecoveryAndForceColorUpdate();
 #endif
