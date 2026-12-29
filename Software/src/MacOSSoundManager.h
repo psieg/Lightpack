@@ -8,7 +8,10 @@
 #pragma once
 
 #include "SoundManagerBase.hpp"
+#include "MacOSSoundManagerPolicy.hpp"
 
+#include <cstdint>
+#include <memory>
 #include <objc/objc-runtime.h>
 #ifdef __OBJC__
 @class MacOSNativeSoundCapture;
@@ -22,14 +25,21 @@ class MacOSSoundManager : public SoundManagerBase
 
 public:
 	explicit MacOSSoundManager(QObject *parent = 0);
-	~MacOSSoundManager();
-	virtual void start(bool isEnabled);
-	
+	~MacOSSoundManager() override;
+	void start(bool isEnabled) override;
+
+	void onAudioFrameReady(uint64_t generation);
+	void onCaptureRuntimeError(uint64_t generation);
+	void onAuthorizationCompleted(bool granted);
+
+protected:
+	bool init() override;
+	void populateDeviceList(QList<SoundManagerDeviceInfo>& devices, int& recommended) override;
+	void updateFft() override;
+
 private:
-	virtual bool init();
-	virtual void populateDeviceList(QList<SoundManagerDeviceInfo>& devices, int& recommended);
-	
 	bool m_isAuthorized{false};
 	bool m_awaitingAuthorization{false};
+	std::shared_ptr<MacOSSoundManagerPolicy::SharedCaptureState> m_sharedState;
 	MacOSNativeSoundCapture* _capture{nullptr};
 };

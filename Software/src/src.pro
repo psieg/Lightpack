@@ -183,7 +183,8 @@ macx{
 
     contains(DEFINES,SOUNDVIZ_SUPPORT) {
         SOURCES += MacOSSoundManager.mm
-        HEADERS += MacOSSoundManager.h
+        HEADERS += MacOSSoundManager.h \
+                   MacOSSoundManagerPolicy.hpp
     }
 
     # AGL.framework was removed in Xcode 26 / macOS 26 SDK (QTBUG-137687)
