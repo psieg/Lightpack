@@ -1,0 +1,8 @@
+<RCC>
+    <qresource prefix="/">
+        <file alias="icons/profile_new.png">../res/icons/profile_new.png</file>
+        <file alias="buttons/settings_24px.png">../res/buttons/settings_24px.png</file>
+        <file alias="buttons/settings_dark_24px.png">../res/buttons/settings_dark_24px.png</file>
+        <file alias="buttons/settings_light_24px.png">../res/buttons/settings_light_24px.png</file>
+    </qresource>
+</RCC>

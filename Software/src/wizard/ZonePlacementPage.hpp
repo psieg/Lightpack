@@ -57,6 +57,7 @@ protected:
 	void cleanupPage() override;
 	bool validatePage() override;
 	void changeEvent(QEvent *e) override;
+	void showEvent(QShowEvent *e) override;
 
 private slots:
 	void onAndromeda_clicked();
@@ -75,6 +76,8 @@ private:
 	void removeLastGrabArea();
 	void cleanupGrabAreas(int idx = -1);
 	void cleanupMonitors();
+	void hideOverlays();
+	void showOverlays();
 	void distributeAreas(AreaDistributor *distributor, bool invertIds = false, int idOffset = 0);
 	void resetNewAreaRect();
 	bool checkZoneIssues();
@@ -110,6 +113,7 @@ private:
 	QMap<int, MonitorSettings> _screens;
 	QList<GrabWidget*> _zonePool;
 	QTimer _ledNumberUpdate;
+	bool _overlaysHidden{ false };
 };
 
 #endif // ZONECONFIGURATION_HPP

@@ -23,27 +23,38 @@
 #include <QtTest>
 #include <QApplication>
 #include <QComboBox>
+#include <QCoreApplication>
+#include <QDir>
+#include <QEvent>
+#include <QFile>
 #include <QGuiApplication>
 #include <QImage>
 #include <QLabel>
 #include <QPalette>
 #include <QPixmap>
 #include <QPushButton>
+#include <QRadioButton>
 #include <QScopeGuard>
 #include <QScreen>
+#include <QSet>
 #include <QSlider>
 #include <QSpinBox>
 #include <QTemporaryDir>
 #include <QWeakPointer>
 #include <QWizard>
 #include <QWizardPage>
+#include <algorithm>
 
 #include "../src/GrabConfigWidget.hpp"
 #include "../src/GrabWidget.hpp"
 #include "../src/LedDeviceVirtual.hpp"
 #include "../src/Settings.hpp"
+#include "../src/wizard/ConfigureDevicePage.hpp"
+#include "../src/wizard/ConfigureDevicePowerPage.hpp"
+#include "../src/wizard/ConfigureUdpDevicePage.hpp"
 #include "../src/wizard/GlobalColorCoefPage.hpp"
 #include "../src/wizard/MonitorIdForm.hpp"
+#include "../src/wizard/SelectDevicePage.hpp"
 #include "../src/wizard/SelectProfilePage.hpp"
 #include "../src/wizard/Wizard.hpp"
 #include "../src/wizard/WizardThemeHelper.hpp"
@@ -77,14 +88,27 @@ QPalette makeLightPalette()
 	return pal;
 }
 
-int countTopLevelWidgetsOfType(const char *className)
+int countTopLevelWidgetsOfType(const char *className, bool visibleOnly = false)
 {
 	int count = 0;
 	for (QWidget *w : QApplication::topLevelWidgets()) {
-		if (w && w->inherits(className))
+		if (w && w->inherits(className) && (!visibleOnly || w->isVisible()))
 			++count;
 	}
 	return count;
+}
+
+QColor sampleOpaqueIconColor(const QIcon &icon)
+{
+	const QImage img = icon.pixmap(16, 16).toImage().convertToFormat(QImage::Format_ARGB32);
+	for (int y = 0; y < img.height(); ++y) {
+		for (int x = 0; x < img.width(); ++x) {
+			const QColor c = img.pixelColor(x, y);
+			if (c.alpha() == 255)
+				return c;
+		}
+	}
+	return QColor();
 }
 
 class CountingVirtualDevice : public LedDeviceVirtual
@@ -128,6 +152,13 @@ private:
 };
 
 } // namespace
+
+void WizardUiTest::initTestCase()
+{
+	static QTemporaryDir s_configDir;
+	QVERIFY(s_configDir.isValid());
+	SettingsScope::Settings::Initialize(s_configDir.path(), false);
+}
 
 void WizardUiTest::testGrabConfigWidgetUsesPaletteInDarkAndLightMode()
 {
@@ -205,6 +236,22 @@ void WizardUiTest::testWizardThemeHelperDarkAndLightAdaptation()
 	QVERIFY(WizardThemeHelper::isDarkPalette(darkPal));
 	QVERIFY(!WizardThemeHelper::isDarkPalette(lightPal));
 
+	// Real compiled icon resources must be loadable
+	QVERIFY(!QPixmap(QStringLiteral(":/icons/profile_new.png")).isNull());
+	QVERIFY(!QPixmap(QStringLiteral(":/buttons/settings_24px.png")).isNull());
+	QVERIFY(!QPixmap(QStringLiteral(":/buttons/settings_dark_24px.png")).isNull());
+	QVERIFY(!QPixmap(QStringLiteral(":/buttons/settings_light_24px.png")).isNull());
+
+	const QIcon darkIcon = WizardThemeHelper::tintedIconFromResource(
+		QStringLiteral(":/icons/profile_new.png"), darkPal, QPalette::ButtonText);
+	QVERIFY(!darkIcon.isNull());
+	QCOMPARE(sampleOpaqueIconColor(darkIcon), darkPal.color(QPalette::ButtonText));
+
+	const QIcon lightIcon = WizardThemeHelper::tintedIconFromResource(
+		QStringLiteral(":/icons/profile_new.png"), lightPal, QPalette::ButtonText);
+	QVERIFY(!lightIcon.isNull());
+	QCOMPARE(sampleOpaqueIconColor(lightIcon), lightPal.color(QPalette::ButtonText));
+
 	const QString baseHtml = QStringLiteral(
 		"<p>Click <img src=\":/buttons/settings_24px.png\" width=\"16\"/> for settings.</p>");
 	const QString darkHtml = WizardThemeHelper::adaptSettingsIconInHtml(baseHtml, darkPal);
@@ -239,10 +286,6 @@ void WizardUiTest::testGlobalColorCoefPageBackNextAndDestruction()
 	if (screens.isEmpty())
 		QSKIP("No screens available in test environment");
 
-	QTemporaryDir tempDir;
-	QVERIFY(tempDir.isValid());
-	SettingsScope::Settings::Initialize(tempDir.path(), false);
-
 	auto ts = QSharedPointer<TransientSettings>::create();
 	auto *dev = new CountingVirtualDevice();
 	ts->ledDevice.reset(dev);
@@ -262,10 +305,13 @@ void WizardUiTest::testGlobalColorCoefPageBackNextAndDestruction()
 		wizard.setPage(1, coefPage);
 		wizard.show();
 
-		// Verify dark-mode icon swap in page label HTML
+		// Verify dark-mode icon swap and LanguageChange preservation
 		auto *infoLabel = coefPage->findChild<QLabel *>(QStringLiteral("label"));
 		QVERIFY(infoLabel != nullptr);
 		coefPage->setPalette(makeDarkPalette());
+		QVERIFY(infoLabel->text().contains(QStringLiteral(":/buttons/settings_light_24px.png")));
+		QEvent langEvent(QEvent::LanguageChange);
+		QCoreApplication::sendEvent(coefPage, &langEvent);
 		QVERIFY(infoLabel->text().contains(QStringLiteral(":/buttons/settings_light_24px.png")));
 		coefPage->setPalette(makeLightPalette());
 		QVERIFY(infoLabel->text().contains(QStringLiteral(":/buttons/settings_24px.png")));
@@ -283,6 +329,12 @@ void WizardUiTest::testGlobalColorCoefPageBackNextAndDestruction()
 		QCOMPARE(cbMonitor->count(), screens.size());
 		QCOMPARE(countTopLevelWidgetsOfType("MonitorIdForm"), screens.size());
 		QCOMPARE(countTopLevelWidgetsOfType("GrabWidget"), 2);
+
+		// GlobalColorCoefPage's MonitorIdForm must stay pure white for white-balance calibration
+		for (QWidget *w : QApplication::topLevelWidgets()) {
+			if (w && w->inherits("MonitorIdForm"))
+				QCOMPARE(w->palette().color(QPalette::Window), QColor(Qt::white));
+		}
 
 		// Exercise coef and color temperature sliders
 		sbRed->setValue(50);
@@ -316,6 +368,15 @@ void WizardUiTest::testGlobalColorCoefPageBackNextAndDestruction()
 		QVERIFY(QMetaObject::invokeMethod(coefPage, "onMonitor_currentIndexChanged", Qt::DirectConnection, Q_ARG(int, 99)));
 		sbRed->setValue(80);
 
+		// Failed validatePage() (null device) must return false without tearing down the visible page
+		const QSharedPointer<AbstractLedDevice> savedDev = ts->ledDevice;
+		ts->ledDevice.clear();
+		QVERIFY(!static_cast<QWizardPage *>(coefPage)->validatePage());
+		QCOMPARE(cbMonitor->count(), screens.size());
+		QCOMPARE(countTopLevelWidgetsOfType("MonitorIdForm"), screens.size());
+		QCOMPARE(countTopLevelWidgetsOfType("GrabWidget"), 2);
+		ts->ledDevice = savedDev;
+
 		// Destroy QWizard while still on GlobalColorCoefPage (Cancel/close path)
 	}
 
@@ -328,51 +389,64 @@ void WizardUiTest::testGlobalColorCoefPageBackNextAndDestruction()
 	QCOMPARE(dev->wbUpdateCount, 0);
 }
 
-void WizardUiTest::testZonePlacementPageBackNextNoZonePoolUaf()
+void WizardUiTest::testZonePlacementPageBackNextAndNextBackNext()
 {
 	const QList<QScreen*> screens = QGuiApplication::screens();
 	if (screens.isEmpty())
 		QSKIP("No screens available in test environment");
 
-	QTemporaryDir tempDir;
-	QVERIFY(tempDir.isValid());
-	SettingsScope::Settings::Initialize(tempDir.path(), false);
-
 	auto ts = QSharedPointer<TransientSettings>::create();
-	ts->ledDevice.reset(new LedDeviceVirtual());
+	auto *virtualDev = new LedDeviceVirtual();
+	const int defaultLeds = virtualDev->defaultLedsCount();
+	ts->ledDevice.reset(virtualDev);
 
 	{
 		QWizard wizard;
 		wizard.setPage(0, new QWizardPage(&wizard));
 		auto *zonePage = new ZonePlacementPage(false, ts, &wizard);
 		wizard.setPage(1, zonePage);
+		wizard.setPage(2, new QWizardPage(&wizard));
 		wizard.show();
 
+		const QPalette darkPal = makeDarkPalette();
 		auto *labelHint = zonePage->findChild<QLabel *>(QStringLiteral("label_8"));
 		QVERIFY(labelHint != nullptr);
-		zonePage->setPalette(makeDarkPalette());
+		zonePage->setPalette(darkPal);
 		QVERIFY(labelHint->text().contains(QStringLiteral(":/buttons/settings_light_24px.png")));
-		zonePage->setPalette(makeLightPalette());
-		QVERIFY(labelHint->text().contains(QStringLiteral(":/buttons/settings_24px.png")));
+		QEvent langEvent(QEvent::LanguageChange);
+		QCoreApplication::sendEvent(zonePage, &langEvent);
+		QVERIFY(labelHint->text().contains(QStringLiteral(":/buttons/settings_light_24px.png")));
 
 		auto *cbMonitor = zonePage->findChild<QComboBox *>(QStringLiteral("cbMonitorSelect"));
 		auto *pbAndromeda = zonePage->findChild<QPushButton *>(QStringLiteral("pbAndromeda"));
 		auto *pbCassiopeia = zonePage->findChild<QPushButton *>(QStringLiteral("pbCassiopeia"));
 		auto *sbNumLeds = zonePage->findChild<QSpinBox *>(QStringLiteral("sbNumberOfLeds"));
+		auto *sbBottomLeds = zonePage->findChild<QSpinBox *>(QStringLiteral("sbBottomLeds"));
 		QVERIFY(cbMonitor != nullptr);
 		QVERIFY(pbAndromeda != nullptr);
 		QVERIFY(pbCassiopeia != nullptr);
 		QVERIFY(sbNumLeds != nullptr);
+		QVERIFY(sbBottomLeds != nullptr);
 
-		// First entry: Next -> populates zones and puts zones into _zonePool on redistribution
+		// 1. Page 0 -> Page 1 (ZonePlacementPage)
 		wizard.next();
 		QCOMPARE(wizard.currentId(), 1);
 		QCOMPARE(cbMonitor->count(), screens.size());
-		pbCassiopeia->click();
-		// Arm _ledNumberUpdate timer right before navigating Back
-		sbNumLeds->setValue(std::max(1, sbNumLeds->value() - 1));
+		QCOMPARE(sbNumLeds->value(), defaultLeds);
+		QCOMPARE(countTopLevelWidgetsOfType("GrabWidget", true), defaultLeds);
 
-		// Back must clear _zonePool (no UAF!), stop _ledNumberUpdate, and clear combo/monitors
+		// ZonePlacementPage's MonitorIdForm respects the page's dark palette
+		for (QWidget *w : QApplication::topLevelWidgets()) {
+			if (w && w->inherits("MonitorIdForm"))
+				QCOMPARE(w->palette().color(QPalette::Window), darkPal.color(QPalette::Window));
+		}
+
+		// Redistribute (populates _zonePool) and change sbNumberOfLeds to a custom value
+		pbCassiopeia->click();
+		const int modifiedLedCount = std::max(1, defaultLeds - 2);
+		sbNumLeds->setValue(modifiedLedCount);
+
+		// 2. Back to Page 0: clears _zonePool (no UAF!), stops _ledNumberUpdate, clears combo/monitors
 		wizard.back();
 		QCOMPARE(wizard.currentId(), 0);
 		QCOMPARE(cbMonitor->count(), 0);
@@ -383,15 +457,51 @@ void WizardUiTest::testZonePlacementPageBackNextNoZonePoolUaf()
 		QTest::qWait(600);
 		QCOMPARE(countTopLevelWidgetsOfType("GrabWidget"), 0);
 
-		// Re-enter ZonePlacementPage and redistribute — would UAF under ASan if _zonePool wasn't cleared
+		// 3. Re-enter Page 1 (Back -> Next): sbNumberOfLeds must be reset BEFORE onAndromeda_clicked()
+		//    so placed zone count matches defaultLeds, and no _zonePool UAF occurs
 		wizard.next();
 		QCOMPARE(wizard.currentId(), 1);
 		QCOMPARE(cbMonitor->count(), screens.size());
-		pbAndromeda->click();
+		QCOMPARE(sbNumLeds->value(), defaultLeds);
+		QCOMPARE(countTopLevelWidgetsOfType("GrabWidget", true), defaultLeds);
+
+		// 4. Advance forward: Page 1 -> Page 2 (validatePage() hides overlays without destroying state)
+		wizard.next();
+		QCOMPARE(wizard.currentId(), 2);
+		QCOMPARE(countTopLevelWidgetsOfType("MonitorIdForm", true), 0);
+		QCOMPARE(countTopLevelWidgetsOfType("GrabWidget", true), 0);
+		QCOMPARE(ts->zonePositions.size(), defaultLeds);
+		QCOMPARE(ts->ledCount, defaultLeds);
+
+		// 5. Return via Back: Page 2 -> Page 1 (QWizard::back() does NOT re-run initializePage())
+		//    Displays must remain listed, overlays must reappear, and controls must still be live!
+		wizard.back();
+		QCOMPARE(wizard.currentId(), 1);
+		QCoreApplication::processEvents();
+		QCOMPARE(cbMonitor->count(), screens.size());
+		QCOMPARE(countTopLevelWidgetsOfType("MonitorIdForm", true), screens.size());
+		QCOMPARE(countTopLevelWidgetsOfType("GrabWidget", true), defaultLeds);
+
+		// Clicking a distribution button after Next -> Back must still work
+		QVERIFY(sbBottomLeds->value() > 0);
 		pbCassiopeia->click();
-		QVERIFY(countTopLevelWidgetsOfType("GrabWidget") > 0);
+		QCOMPARE(sbBottomLeds->value(), 0);
+		QCOMPARE(countTopLevelWidgetsOfType("GrabWidget", true), defaultLeds);
+
+		// 6. Advance forward again: Page 1 -> Page 2 must preserve all zones (never wipe to 0)
+		wizard.next();
+		QCOMPARE(wizard.currentId(), 2);
+		QCOMPARE(ts->zonePositions.size(), defaultLeds);
+		QCOMPARE(ts->ledCount, defaultLeds);
+		QCOMPARE(countTopLevelWidgetsOfType("MonitorIdForm", true), 0);
+		QCOMPARE(countTopLevelWidgetsOfType("GrabWidget", true), 0);
+
+		// Verify light palette HTML restoration
+		zonePage->setPalette(makeLightPalette());
+		QVERIFY(labelHint->text().contains(QStringLiteral(":/buttons/settings_24px.png")));
 	}
 
+	// Destroying wizard deletes all hidden/visible MonitorIdForms and GrabWidgets
 	QCoreApplication::processEvents();
 	QCOMPARE(countTopLevelWidgetsOfType("MonitorIdForm"), 0);
 	QCOMPARE(countTopLevelWidgetsOfType("GrabWidget"), 0);
@@ -399,9 +509,19 @@ void WizardUiTest::testZonePlacementPageBackNextNoZonePoolUaf()
 
 void WizardUiTest::testSelectProfilePageBackNextNoDuplicateProfiles()
 {
-	QTemporaryDir tempDir;
-	QVERIFY(tempDir.isValid());
-	SettingsScope::Settings::Initialize(tempDir.path(), false);
+	const QString prevProfile = SettingsScope::Settings::getCurrentProfileName();
+	const QStringList beforeList = SettingsScope::Settings::findAllProfiles();
+	const QSet<QString> beforeSet(beforeList.begin(), beforeList.end());
+
+	auto cleanupProfiles = qScopeGuard([&prevProfile, &beforeSet]() {
+		if (!prevProfile.isEmpty())
+			SettingsScope::Settings::loadOrCreateProfile(prevProfile);
+		const QDir profilesDir(SettingsScope::Settings::getProfilesPath());
+		for (const QString &name : SettingsScope::Settings::findAllProfiles()) {
+			if (!beforeSet.contains(name))
+				QFile::remove(profilesDir.filePath(name + QStringLiteral(".ini")));
+		}
+	});
 
 	auto ts = QSharedPointer<TransientSettings>::create();
 	QWizard wizard;
@@ -415,7 +535,21 @@ void WizardUiTest::testSelectProfilePageBackNextNoDuplicateProfiles()
 	QVERIFY(cbProfile != nullptr);
 	QVERIFY(pbAddProfile != nullptr);
 
-	const int initialProfileCount = SettingsScope::Settings::findAllProfiles().size();
+	// Verify real profile_new.png icon tinting under dark/light palettes and LanguageChange
+	const QPalette darkPal = makeDarkPalette();
+	profilePage->setPalette(darkPal);
+	QVERIFY(!pbAddProfile->icon().isNull());
+	QCOMPARE(sampleOpaqueIconColor(pbAddProfile->icon()), darkPal.color(QPalette::ButtonText));
+
+	QEvent langEvent(QEvent::LanguageChange);
+	QCoreApplication::sendEvent(profilePage, &langEvent);
+	QCOMPARE(sampleOpaqueIconColor(pbAddProfile->icon()), darkPal.color(QPalette::ButtonText));
+
+	const QPalette lightPal = makeLightPalette();
+	profilePage->setPalette(lightPal);
+	QCOMPARE(sampleOpaqueIconColor(pbAddProfile->icon()), lightPal.color(QPalette::ButtonText));
+
+	const int initialProfileCount = beforeList.size();
 	wizard.next();
 	QCOMPARE(cbProfile->count(), initialProfileCount);
 
@@ -428,6 +562,56 @@ void WizardUiTest::testSelectProfilePageBackNextNoDuplicateProfiles()
 	// Clicking Add Profile once after Back -> Next must add exactly one profile (no duplicate signal)
 	pbAddProfile->click();
 	QCOMPARE(cbProfile->count(), initialProfileCount + 1);
+}
+
+void WizardUiTest::testSiblingWizardPagesBackNextAndNullDeviceSafety()
+{
+	auto ts = QSharedPointer<TransientSettings>::create();
+	QWizard wizard;
+	wizard.setPage(0, new QWizardPage(&wizard));
+	auto *selectDevicePage = new SelectDevicePage(false, ts, &wizard);
+	auto *cfgDevicePage = new ConfigureDevicePage(false, ts, &wizard);
+	auto *cfgUdpPage = new ConfigureUdpDevicePage(false, ts, &wizard);
+	auto *cfgPowerPage = new ConfigureDevicePowerPage(false, ts, &wizard);
+	wizard.setPage(1, selectDevicePage);
+	wizard.setPage(2, cfgDevicePage);
+	wizard.setPage(3, cfgUdpPage);
+	wizard.setPage(4, cfgPowerPage);
+	wizard.show();
+
+	// SelectDevicePage Back -> Next (registered fields in ctor must not duplicate)
+	wizard.next();
+	QCOMPARE(wizard.currentId(), 1);
+	wizard.back();
+	QCOMPARE(wizard.currentId(), 0);
+	wizard.next();
+	QCOMPARE(wizard.currentId(), 1);
+
+	// Select virtual device and verify validatePage populates ledDevice
+	auto *rbVirtual = selectDevicePage->findChild<QRadioButton *>(QStringLiteral("rbVirtual"));
+	QVERIFY(rbVirtual != nullptr);
+	rbVirtual->setChecked(true);
+	QVERIFY(static_cast<QWizardPage *>(selectDevicePage)->validatePage());
+	QVERIFY(!ts->ledDevice.isNull());
+
+	// ConfigureDevicePage & ConfigureUdpDevicePage initialize/cleanup cycles (matching field types)
+	QWizardPage *cfgDeviceBase = cfgDevicePage;
+	cfgDeviceBase->initializePage();
+	cfgDeviceBase->cleanupPage();
+	cfgDeviceBase->initializePage();
+	cfgDeviceBase->cleanupPage();
+
+	QWizardPage *cfgUdpBase = cfgUdpPage;
+	cfgUdpBase->initializePage();
+	cfgUdpBase->cleanupPage();
+	cfgUdpBase->initializePage();
+	cfgUdpBase->cleanupPage();
+
+	// ConfigureDevicePowerPage::validatePage() must not crash when ledDevice is null
+	ts->ledDevice.clear();
+	QWizardPage *cfgPowerBase = cfgPowerPage;
+	cfgPowerBase->initializePage();
+	QVERIFY(cfgPowerBase->validatePage());
 }
 
 void WizardUiTest::testWizardTransientSettingsOutlivesChildPages()

@@ -27,11 +27,13 @@ class WizardUiTest : public QObject
 	Q_OBJECT
 
 private slots:
+	void initTestCase();
 	void testGrabConfigWidgetUsesPaletteInDarkAndLightMode();
 	void testMonitorIdFormWhiteBackdropInDarkMode();
 	void testWizardThemeHelperDarkAndLightAdaptation();
 	void testGlobalColorCoefPageBackNextAndDestruction();
-	void testZonePlacementPageBackNextNoZonePoolUaf();
+	void testZonePlacementPageBackNextAndNextBackNext();
 	void testSelectProfilePageBackNextNoDuplicateProfiles();
+	void testSiblingWizardPagesBackNextAndNullDeviceSafety();
 	void testWizardTransientSettingsOutlivesChildPages();
 };

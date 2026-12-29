@@ -219,6 +219,8 @@ FORMS += \
     ../src/wizard/ZonePlacementPage.ui \
     ../src/wizard/GlobalColorCoefPage.ui
 
+RESOURCES += WizardTestResources.qrc
+
 win32{
     HEADERS += \
         ../src/LedDeviceAlienFx.hpp \

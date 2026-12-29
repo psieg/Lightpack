@@ -171,10 +171,8 @@ void GlobalColorCoefPage::initializePage()
 
 bool GlobalColorCoefPage::validatePage()
 {
-	if (!device() || !_transSettings) {
-		cleanupPage();
+	if (!device() || !_transSettings)
 		return false;
-	}
 
 	using namespace SettingsScope;
 	const QString deviceName = device()->name();
@@ -222,9 +220,9 @@ bool GlobalColorCoefPage::validatePage()
 
 	for (const GrabWidget * const widget : _grabAreas) {
 		const int id = widget->getId();
-		Settings::setLedPosition(id, _transSettings->zonePositions[id]);
-		Settings::setLedSize(id, _transSettings->zoneSizes[id]);
-		Settings::setLedEnabled(id, _transSettings->zoneEnabled[id]);
+		Settings::setLedPosition(id, _transSettings->zonePositions.value(id));
+		Settings::setLedSize(id, _transSettings->zoneSizes.value(id));
+		Settings::setLedEnabled(id, _transSettings->zoneEnabled.value(id, false));
 		Settings::setLedCoefRed(id, widget->getCoefRed());
 		Settings::setLedCoefGreen(id, widget->getCoefGreen());
 		Settings::setLedCoefBlue(id, widget->getCoefBlue());
@@ -340,7 +338,7 @@ void GlobalColorCoefPage::addGrabArea(const int id)
 		zone->setCoefGreen(SettingsScope::Settings::getLedCoefGreen(id));
 		zone->setCoefBlue(SettingsScope::Settings::getLedCoefBlue(id));
 	}
-	zone->setAreaEnabled(_transSettings->zoneEnabled.value(id, true));
+	zone->setAreaEnabled(_transSettings->zoneEnabled.value(id, false));
 	zone->fillBackgroundWhite();
 	zone->show();
 	_grabAreas.insert(id, zone);

@@ -95,8 +95,10 @@ bool ConfigureDevicePowerPage::validatePage()
 	Settings::setDeviceLedMilliAmps(device, ledMilliAmps);
 	Settings::setDevicePowerSupplyAmps(device, powerSupplyAmps);
 
-	_transSettings->ledDevice->setLedMilliAmps(ledMilliAmps);
-	_transSettings->ledDevice->setPowerSupplyAmps(powerSupplyAmps);
+	if (_transSettings && _transSettings->ledDevice) {
+		_transSettings->ledDevice->setLedMilliAmps(ledMilliAmps);
+		_transSettings->ledDevice->setPowerSupplyAmps(powerSupplyAmps);
+	}
 
 	return true;
 }

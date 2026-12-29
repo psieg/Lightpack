@@ -25,6 +25,7 @@
  */
 
 #include <QEvent>
+#include <QShowEvent>
 #include <QSignalBlocker>
 #include <algorithm>
 #include "ZonePlacementPage.hpp"
@@ -72,6 +73,13 @@ void ZonePlacementPage::changeEvent(QEvent *e)
 	}
 }
 
+void ZonePlacementPage::showEvent(QShowEvent *e)
+{
+	WizardPageUsingDevice::showEvent(e);
+	if (_overlaysHidden)
+		showOverlays();
+}
+
 void ZonePlacementPage::updateThemeIcons()
 {
 	if (!_ui)
@@ -89,11 +97,12 @@ void ZonePlacementPage::initializePage()
 		return;
 
 	int i = 0;
+	const QColor monitorBgColor = palette().color(QPalette::Window);
 	for (QScreen* const screen : QGuiApplication::screens()) {
 		if (!screen)
 			continue;
 		const QString& displayName = QStringLiteral("Display %1").arg(QString::number(i + 1));
-		MonitorIdForm* const monitorIdForm = new MonitorIdForm(displayName, screen->geometry());
+		MonitorIdForm* const monitorIdForm = new MonitorIdForm(displayName, screen->geometry(), Qt::gray, monitorBgColor);
 		monitorIdForm->show();
 		_monitorForms.append(monitorIdForm);
 
@@ -123,43 +132,45 @@ void ZonePlacementPage::initializePage()
 	connect(_ui->sbTopLeds, qOverload<int>(&QSpinBox::valueChanged), this, &ZonePlacementPage::onTopLeds_valueChanged);
 	connect(_ui->sbSideLeds, qOverload<int>(&QSpinBox::valueChanged), this, &ZonePlacementPage::onSideLeds_valueChanged);
 
-	_ui->sbNumberOfLeds->setMaximum(device()->maxLedsCount());
-	_ui->sbStartingLed->setMaximum(std::max(1, device()->maxLedsCount() - 1));
-	_ui->sbNumberOfLeds->blockSignals(true);
+	{
+		const QSignalBlocker numLedsBlocker(_ui->sbNumberOfLeds);
+		_ui->sbNumberOfLeds->setMaximum(device()->maxLedsCount());
+		_ui->sbStartingLed->setMaximum(std::max(1, device()->maxLedsCount() - 1));
 
-	int monitorLedCount = 0;
-	if (_isInitFromSettings) {
-		const int ledCount = Settings::getNumberOfLeds(Settings::getConnectedDevice());
-		_transSettings->ledCount = ledCount;
-		_zonePool.reserve(_transSettings->ledCount);
-		for (MonitorSettings& settings : _screens) {
-			if (!settings.screen)
-				continue;
-			const QRect screenGeom = settings.screen->geometry();
-			int startingLed = -1;
-			for (int led = 0; led < ledCount; led++) {
-				const QRect areaGeometry(Settings::getLedPosition(led), Settings::getLedSize(led));
-				if (screenGeom.contains(areaGeometry.center())) {
-					addGrabArea(settings.grabAreas, led, areaGeometry, Settings::isLedEnabled(led));
-					startingLed = startingLed < 0 ? led : std::min(led, startingLed);
+		int monitorLedCount = 0;
+		if (_isInitFromSettings) {
+			const int ledCount = Settings::getNumberOfLeds(Settings::getConnectedDevice());
+			_transSettings->ledCount = ledCount;
+			_zonePool.reserve(_transSettings->ledCount);
+			for (MonitorSettings& settings : _screens) {
+				if (!settings.screen)
+					continue;
+				const QRect screenGeom = settings.screen->geometry();
+				int startingLed = -1;
+				for (int led = 0; led < ledCount; led++) {
+					const QRect areaGeometry(Settings::getLedPosition(led), Settings::getLedSize(led));
+					if (screenGeom.contains(areaGeometry.center())) {
+						addGrabArea(settings.grabAreas, led, areaGeometry, Settings::isLedEnabled(led));
+						startingLed = startingLed < 0 ? led : std::min(led, startingLed);
+					}
 				}
+				settings.startingLed = startingLed;
 			}
-			settings.startingLed = startingLed;
-		}
-		const auto it = _screens.constFind(currentIdx);
-		if (it != _screens.constEnd()) {
-			monitorLedCount = it.value().grabAreas.count();
-			_ui->sbStartingLed->setValue(it.value().startingLed + 1);
-		}
-		if (monitorLedCount == 0)
+			const auto it = _screens.constFind(currentIdx);
+			if (it != _screens.constEnd()) {
+				monitorLedCount = it.value().grabAreas.count();
+				_ui->sbStartingLed->setValue(it.value().startingLed + 1);
+			}
+			if (monitorLedCount == 0)
+				monitorLedCount = device()->defaultLedsCount();
+			_ui->sbNumberOfLeds->setValue(monitorLedCount);
+		} else {
 			monitorLedCount = device()->defaultLedsCount();
-	} else {
-		monitorLedCount = device()->defaultLedsCount();
-		_transSettings->ledCount = device()->defaultLedsCount();
-		onAndromeda_clicked();
+			_transSettings->ledCount = monitorLedCount;
+			_ui->sbNumberOfLeds->setValue(monitorLedCount);
+			onAndromeda_clicked();
+		}
 	}
-	_ui->sbNumberOfLeds->setValue(monitorLedCount);
-	_ui->sbNumberOfLeds->blockSignals(false);
 	resetDeviceSettings();
 	turnLightsOff();
 	checkZoneIssues();
@@ -169,6 +180,7 @@ void ZonePlacementPage::initializePage()
 
 void ZonePlacementPage::cleanupPage()
 {
+	_overlaysHidden = false;
 	_ledNumberUpdate.stop();
 	disconnect(&_ledNumberUpdate, &QTimer::timeout, this, &ZonePlacementPage::onNumberOfLeds_timeout);
 	if (_ui) {
@@ -190,6 +202,39 @@ void ZonePlacementPage::cleanupPage()
 	cleanupGrabAreas();
 	_screens.clear();
 	cleanupMonitors();
+}
+
+void ZonePlacementPage::hideOverlays()
+{
+	_ledNumberUpdate.stop();
+	for (MonitorIdForm* const monitorId : _monitorForms) {
+		if (monitorId)
+			monitorId->hide();
+	}
+	for (MonitorSettings& settings : _screens) {
+		for (GrabWidget* const grabArea : settings.grabAreas) {
+			if (grabArea)
+				grabArea->hide();
+		}
+	}
+	_overlaysHidden = true;
+}
+
+void ZonePlacementPage::showOverlays()
+{
+	_overlaysHidden = false;
+	for (MonitorIdForm* const monitorId : _monitorForms) {
+		if (monitorId)
+			monitorId->show();
+	}
+	for (MonitorSettings& settings : _screens) {
+		for (GrabWidget* const grabArea : settings.grabAreas) {
+			if (grabArea)
+				grabArea->show();
+		}
+	}
+	this->activateWindow();
+	turnLightsOff();
 }
 
 void ZonePlacementPage::cleanupMonitors()
@@ -295,7 +340,7 @@ bool ZonePlacementPage::validatePage()
 		}
 	}
 
-	cleanupPage();
+	hideOverlays();
 	return true;
 }
 
@@ -376,7 +421,13 @@ void ZonePlacementPage::removeLastGrabArea()
 
 QRect ZonePlacementPage::screenRect() const
 {
-	const QScreen * const s = QGuiApplication::screens().value(_ui->cbMonitorSelect->currentIndex(), QGuiApplication::primaryScreen());
+	const int idx = _ui->cbMonitorSelect->currentIndex();
+	const QScreen *s = nullptr;
+	const auto it = _screens.constFind(idx);
+	if (it != _screens.constEnd() && it.value().screen)
+		s = it.value().screen.data();
+	if (!s)
+		s = QGuiApplication::screens().value(idx, QGuiApplication::primaryScreen());
 	if (!s)
 		return QRect();
 	QRect screen = s->geometry();

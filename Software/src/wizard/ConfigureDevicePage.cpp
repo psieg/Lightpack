@@ -42,6 +42,9 @@ ConfigureDevicePage::ConfigureDevicePage(bool isInitFromSettings, const QSharedP
 	ui(new Ui::ConfigureDevicePage)
 {
 	ui->setupUi(this);
+	registerField(QStringLiteral("serialPort"), ui->leSerialPortName);
+	registerField(QStringLiteral("baudRate"), ui->cbBaudRate, "currentText");
+	registerField(QStringLiteral("colorFormat"), ui->cbColorFormat, "currentText");
 }
 
 void ConfigureDevicePage::initializePage()
@@ -71,22 +74,20 @@ void ConfigureDevicePage::initializePage()
 		ui->leSerialPortName->setText(currentSerialPort);
 	if (!currentColorSequence.isEmpty())
 		ui->cbColorFormat->setCurrentText(currentColorSequence);
-
-	registerField(QStringLiteral("serialPort"), ui->leSerialPortName);
-	registerField(QStringLiteral("baudRate"), ui->cbBaudRate, "currentText");
-	registerField(QStringLiteral("colorFormat"), ui->cbColorFormat, "currentText");
-
 }
 
 void ConfigureDevicePage::cleanupPage()
 {
-	setField(QStringLiteral("serialPort"), "");
-	setField(QStringLiteral("baudRate"), 0);
-	setField(QStringLiteral("colorFormat"), "RGB");
+	setField(QStringLiteral("serialPort"), QString());
+	setField(QStringLiteral("baudRate"), QString());
+	setField(QStringLiteral("colorFormat"), QStringLiteral("RGB"));
 }
 
 bool ConfigureDevicePage::validatePage()
 {
+	if (!_transSettings)
+		return false;
+
 	QString portName = field(QStringLiteral("serialPort")).toString();
 	int baudRate = field(QStringLiteral("baudRate")).toInt();
 	if (field(QStringLiteral("isAdalight")).toBool()) {
@@ -98,6 +99,8 @@ bool ConfigureDevicePage::validatePage()
 		qCritical() << "couldn't create LedDevice, unexpected state, device is not selected or device is not configurable";
 		return false;
 	}
+	if (!_transSettings->ledDevice)
+		return false;
 	_transSettings->ledDevice->setColorSequence(field(QStringLiteral("colorFormat")).toString());
 	_transSettings->ledDevice->open();
 

@@ -46,6 +46,8 @@ LightpackDiscoveryPage::~LightpackDiscoveryPage()
 void LightpackDiscoveryPage::initializePage() {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO;
 
+	if (!_transSettings)
+		return;
 
 	LedDeviceLightpack *lpack = new LedDeviceLightpack();
 	_transSettings->ledDevice.reset(lpack);
@@ -62,6 +64,12 @@ void LightpackDiscoveryPage::initializePage() {
 		QString caption2 = tr("%n zones are available", 0, lpack->maxLedsCount());
 		_ui->labelLightpacksCount->setText(caption);
 		_ui->labelZonesAvailable->setText(caption2);
+	} else {
+		_ui->rbChooseAnotherDevice->setEnabled(false);
+		_ui->rbLightpackSelected->setEnabled(false);
+		_ui->rbChooseAnotherDevice->setChecked(true);
+		_ui->labelLightpacksCount->setText(tr("No Lightpacks connected"));
+		_ui->labelZonesAvailable->setText(tr("please connect Lightpack or setup another device"));
 	}
 }
 

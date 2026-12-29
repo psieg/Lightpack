@@ -25,6 +25,7 @@
 
 #include "GrabConfigWidget.hpp"
 #include "ui_GrabConfigWidget.h"
+#include <QEvent>
 #include <QPainter>
 #include <QBitmap>
 #if (QT_VERSION < QT_VERSION_CHECK(5, 10, 0))
@@ -254,8 +255,11 @@ void GrabConfigWidget::paintArrow(QPainter *p, ArrowSide side)
 	p->fillPath(pathArrow, bgColor);
 	p->drawPath(pathArrow);
 
+	p->save();
+	p->setCompositionMode(QPainter::CompositionMode_Source);
 	p->setPen(bgColor);
 	p->drawLine(lineArrow);
+	p->restore();
 }
 
 void GrabConfigWidget::paintEvent(QPaintEvent *)
