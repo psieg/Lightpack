@@ -92,7 +92,7 @@ void LedDeviceVirtual::setSmoothSlowdown(int /*value*/)
 	ack(true);
 }
 
-void LedDeviceVirtual::setColorSequence(const QString& /*value*/)
+void LedDeviceVirtual::setColorSequence(const QString& /*value*/, bool /*updateColors*/)
 {
 	ack(true);
 }

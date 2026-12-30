@@ -313,7 +313,8 @@ void LightpackApplication::setBacklightChanged(Lightpack::Mode mode)
 	// In ApiPersist mode, we keep the colors left behind by API until the Backlight is restarted by some action
 	if (m_deviceLockStatus == DeviceLocked::ApiPersist) {
 		setDeviceLockViaAPI(DeviceLocked::Unlocked, QList<QString>());
-		m_settingsWindow->setDeviceLockViaAPI(DeviceLocked::Unlocked, QList<QString>());
+		if (!m_noGui && m_settingsWindow)
+			m_settingsWindow->setDeviceLockViaAPI(DeviceLocked::Unlocked, QList<QString>());
 	}
 	startBacklight();
 }
@@ -324,6 +325,11 @@ void LightpackApplication::setDeviceLockViaAPI(const DeviceLocked::DeviceLockSta
 	if (m_isFinalQuit)
 		return;
 	m_deviceLockStatus = status;
+
+	if (m_ledDeviceManager) {
+		QMetaObject::invokeMethod(m_ledDeviceManager, "setBypassLedEnabled", Qt::QueuedConnection,
+								  Q_ARG(bool, status != DeviceLocked::Unlocked));
+	}
 
 	if (m_grabManager == NULL)
 		qFatal("%s m_grabManager == NULL", Q_FUNC_INFO);
@@ -742,6 +748,21 @@ void LightpackApplication::startApiServer()
 	connect(settings(), &Settings::dnrgbNumberOfLedsChanged,	m_apiServer, &ApiServer::updateApiDeviceNumberOfLeds);
 	connect(settings(), &Settings::warlsNumberOfLedsChanged,	m_apiServer, &ApiServer::updateApiDeviceNumberOfLeds);
 	connect(settings(), &Settings::virtualNumberOfLedsChanged,	m_apiServer, &ApiServer::updateApiDeviceNumberOfLeds);
+	connect(settings(), &Settings::connectedDeviceChanged, this, [this](SupportedDevices::DeviceType device) {
+		const int numLeds = Settings::getNumberOfLeds(device);
+		if (m_apiServer)
+			QMetaObject::invokeMethod(m_apiServer, "updateApiDeviceNumberOfLeds", Qt::QueuedConnection, Q_ARG(int, numLeds));
+		if (m_pluginInterface)
+			m_pluginInterface->setNumberOfLeds(numLeds);
+	});
+
+	connect(settings(), &Settings::lightpackNumberOfLedsChanged,	m_pluginInterface, &LightpackPluginInterface::setNumberOfLeds);
+	connect(settings(), &Settings::adalightNumberOfLedsChanged,	m_pluginInterface, &LightpackPluginInterface::setNumberOfLeds);
+	connect(settings(), &Settings::ardulightNumberOfLedsChanged,	m_pluginInterface, &LightpackPluginInterface::setNumberOfLeds);
+	connect(settings(), &Settings::drgbNumberOfLedsChanged,		m_pluginInterface, &LightpackPluginInterface::setNumberOfLeds);
+	connect(settings(), &Settings::dnrgbNumberOfLedsChanged,	m_pluginInterface, &LightpackPluginInterface::setNumberOfLeds);
+	connect(settings(), &Settings::warlsNumberOfLedsChanged,	m_pluginInterface, &LightpackPluginInterface::setNumberOfLeds);
+	connect(settings(), &Settings::virtualNumberOfLedsChanged,	m_pluginInterface, &LightpackPluginInterface::setNumberOfLeds);
 
 	if (!m_noGui)
 	{

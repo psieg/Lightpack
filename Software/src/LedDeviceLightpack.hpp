@@ -62,9 +62,9 @@ public slots:
 	virtual void setRefreshDelay(int value);
 	virtual void setColorDepth(int value);
 	virtual void setSmoothSlowdown(int value);
-	virtual void setColorSequence(const QString& /*value*/);
-	virtual void requestFirmwareVersion();
-	virtual void updateDeviceSettings();
+	void setColorSequence(const QString& /*value*/, bool /*updateColors*/ = true) override;
+	void requestFirmwareVersion() override;
+	void updateDeviceSettings(bool updateColors = true) override;
 
 private:
 	bool readDataFromDevice();

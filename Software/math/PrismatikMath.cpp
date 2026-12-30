@@ -279,8 +279,8 @@ namespace PrismatikMath
 
 		StructLab result;
 		result.l = round((116 * y) - 16);
-		result.a = withinRange<double, char>(round(500 * ( x - y )), -128, 127);
-		result.b = withinRange<double, char>(round(200 * ( y - z )), -128, 127);
+		result.a = withinRange<double, signed char>(round(500 * ( x - y )), -128, 127);
+		result.b = withinRange<double, signed char>(round(200 * ( y - z )), -128, 127);
 
 		return result;
 	}

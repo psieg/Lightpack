@@ -39,7 +39,7 @@ public:
 
 public slots:
 	void requestFirmwareVersion() override;
-	void updateDeviceSettings() override;
+	void updateDeviceSettings(bool updateColors = true) override;
 
 protected:
 	void resizeColorsBuffer(int buffSize) override;

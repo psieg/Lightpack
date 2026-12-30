@@ -89,11 +89,12 @@ signals:
 	void ledDeviceSetLuminosityThreshold(int value, bool);
 	void ledDeviceSetMinimumLuminosityEnabled(bool, bool);
 	void ledDeviceSetDitheringEnabled(bool isEnabled, bool);
-	void ledDeviceSetColorSequence(QString value);
+	void ledDeviceSetColorSequence(QString value, bool updateColors);
 	void ledDeviceRequestFirmwareVersion();
-	void ledDeviceUpdateWBAdjustments();
+	void ledDeviceUpdateWBAdjustments(bool updateColors);
 	void ledDeviceUpdateLedEnabled(bool updateColors);
-	void ledDeviceUpdateDeviceSettings();
+	void ledDeviceSetBypassLedEnabled(bool bypass);
+	void ledDeviceUpdateDeviceSettings(bool updateColors);
 
 	// Internal signal used by switchOffLedsSync
 	void offLedsWaitFinished();
@@ -121,6 +122,7 @@ public slots:
 	void requestFirmwareVersion();
 	void updateWBAdjustments();
 	void updateLedEnabled();
+	void setBypassLedEnabled(bool bypass);
 	void updateDeviceSettings();
 	void onSessionChange(SystemSession::Status status);
 
@@ -167,6 +169,7 @@ private:
 	LinkState m_linkState{ LinkState::Closed };
 	QHash<AbstractLedDevice *, int> m_pendingOpens;
 	QHash<AbstractLedDevice *, bool> m_deviceHasNonEmptyColors;
+	QHash<AbstractLedDevice *, bool> m_deviceBypassLedEnabled;
 	int m_consecutiveOpenTimeouts{ 0 };
 	bool m_isSleeping{ false };
 	bool m_isPreparingForSleep{ false };
@@ -193,6 +196,7 @@ private:
 	int m_savedLuminosityThreshold{ SettingsScope::Profile::Grab::LuminosityThresholdDefault };
 	bool m_savedIsMinimumLuminosityEnabled{ SettingsScope::Profile::Grab::IsMinimumLuminosityEnabledDefault };
 	bool m_savedDitheringEnabled{ SettingsScope::Profile::Device::IsDitheringEnabledDefault };
+	bool m_savedBypassLedEnabled{ false };
 	QString m_savedColorSequence;
 
 	QList<AbstractLedDevice *> m_ledDevices;

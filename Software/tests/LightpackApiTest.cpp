@@ -158,6 +158,13 @@ void LightpackApiTest::cleanup()
 	QVERIFY(m_socket != NULL);
 
 	m_socket->abort();
+	if (m_apiServer && m_apiServerThread && m_apiServerThread->isRunning())
+	{
+		QMetaObject::invokeMethod(m_apiServer, [this]() {
+			m_apiServer->disconnectAllClients();
+			QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		}, Qt::BlockingQueuedConnection);
+	}
 }
 
 //

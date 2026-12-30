@@ -131,7 +131,12 @@ void AbstractLedDevice::updateLedEnabled(const QList<bool> &enabled, bool update
 		ack(true);
 }
 
-void AbstractLedDevice::updateDeviceSettings()
+void AbstractLedDevice::setBypassLedEnabled(bool bypass) {
+	m_bypassLedEnabled = bypass;
+	ack(true);
+}
+
+void AbstractLedDevice::updateDeviceSettings(bool updateColors)
 {
 	AckBatch batch(this);
 	using namespace SettingsScope;
@@ -144,7 +149,8 @@ void AbstractLedDevice::updateDeviceSettings()
 	updateWBAdjustments(Settings::getLedCoefs(), false);
 	updateLedEnabled(Settings::getLedEnabled(), false);
 
-	setColors(m_colorsSaved);
+	if (updateColors)
+		setColors(m_colorsSaved);
 }
 
 /*!
@@ -154,12 +160,12 @@ void AbstractLedDevice::updateDeviceSettings()
 */
 void AbstractLedDevice::applyColorModifications(const QList<QRgb> &inColors, QList<StructRgb> &outColors, const bool rawColors) {
 
-	const int count = qMin(inColors.count(), outColors.count());
-	const bool isApplyWBAdjustments = m_wbAdjustments.count() == inColors.count();
-	const bool hasLedEnabled = m_ledEnabled.count() == inColors.count();
+	const int count = static_cast<int>(qMin(inColors.count(), outColors.count()));
+	const bool isApplyWBAdjustments = static_cast<int>(m_wbAdjustments.count()) == count;
+	const bool hasLedEnabled = !m_bypassLedEnabled && static_cast<int>(m_ledEnabled.count()) == count;
 
 	for (int i = 0; i < count; i++) {
-		if (hasLedEnabled && !m_ledEnabled[i]) {
+		if (hasLedEnabled && !m_ledEnabled.at(i)) {
 			outColors[i].r = 0;
 			outColors[i].g = 0;
 			outColors[i].b = 0;
@@ -168,9 +174,9 @@ void AbstractLedDevice::applyColorModifications(const QList<QRgb> &inColors, QLi
 
 		//renormalize to 12bit
 		const constexpr double k = 4095/255.0;
-		outColors[i].r = qRed(inColors[i]) * k;
-		outColors[i].g = qGreen(inColors[i]) * k;
-		outColors[i].b = qBlue(inColors[i]) * k;
+		outColors[i].r = qRed(inColors.at(i)) * k;
+		outColors[i].g = qGreen(inColors.at(i)) * k;
+		outColors[i].b = qBlue(inColors.at(i)) * k;
 
 		if (!rawColors)
 			PrismatikMath::gammaCorrection(m_gamma, outColors[i]);
@@ -181,23 +187,19 @@ void AbstractLedDevice::applyColorModifications(const QList<QRgb> &inColors, QLi
 		return;
 
 	StructRgb avgRgb;
-	if (hasLedEnabled) {
-		int enabledCount = 0;
-		for (int i = 0; i < count; ++i) {
-			if (m_ledEnabled[i]) {
-				avgRgb.r += outColors[i].r;
-				avgRgb.g += outColors[i].g;
-				avgRgb.b += outColors[i].b;
-				++enabledCount;
-			}
+	int enabledCount = 0;
+	for (int i = 0; i < count; ++i) {
+		if (!hasLedEnabled || m_ledEnabled.at(i)) {
+			avgRgb.r += outColors[i].r;
+			avgRgb.g += outColors[i].g;
+			avgRgb.b += outColors[i].b;
+			++enabledCount;
 		}
-		if (enabledCount > 0) {
-			avgRgb.r /= enabledCount;
-			avgRgb.g /= enabledCount;
-			avgRgb.b /= enabledCount;
-		}
-	} else {
-		avgRgb = PrismatikMath::avgColor(outColors);
+	}
+	if (enabledCount > 0) {
+		avgRgb.r /= static_cast<unsigned>(enabledCount);
+		avgRgb.g /= static_cast<unsigned>(enabledCount);
+		avgRgb.b /= static_cast<unsigned>(enabledCount);
 	}
 	const StructLab avgColor = PrismatikMath::toLab(avgRgb);
 
@@ -205,21 +207,25 @@ void AbstractLedDevice::applyColorModifications(const QList<QRgb> &inColors, QLi
 	double estimatedTotalAmps = 0.0;
 
 	for (int i = 0; i < count; ++i) {
-		if (hasLedEnabled && !m_ledEnabled[i])
+		if (hasLedEnabled && !m_ledEnabled.at(i))
 			continue;
 
 		StructLab lab = PrismatikMath::toLab(outColors[i]);
 		const int dl = m_luminosityThreshold - lab.l;
 		if (dl > 0) {
 			if (m_isMinimumLuminosityEnabled) { // apply minimum luminosity or dead-zone
-				// Cross-fade a and b channels to avarage value within kFadingRange, fadingFactor = (dL - fadingRange)^2 / (fadingRange^2)
+				// Smooth quadratic cross-fade of a/b channels toward avgColor within kFadingRange:
+				// 0.0 at dl == 0, rising smoothly to 1.0 at dl >= kFadingRange.
 				constexpr int kFadingRange = 5;
-				const double fadingCoeff = dl < kFadingRange ? (dl - kFadingRange)*(dl - kFadingRange)/(kFadingRange*kFadingRange): 1;
-				const char da = avgColor.a - lab.a;
-				const char db = avgColor.b - lab.b;
-				lab.l = m_luminosityThreshold;
-				lab.a += PrismatikMath::round(da * fadingCoeff);
-				lab.b += PrismatikMath::round(db * fadingCoeff);
+				const double dist = static_cast<double>(kFadingRange - dl);
+				const double fadingCoeff = dl < kFadingRange
+					? 1.0 - (dist * dist) / static_cast<double>(kFadingRange * kFadingRange)
+					: 1.0;
+				const int da = static_cast<int>(avgColor.a) - static_cast<int>(lab.a);
+				const int db = static_cast<int>(avgColor.b) - static_cast<int>(lab.b);
+				lab.l = static_cast<unsigned char>(qBound(0, m_luminosityThreshold, 255));
+				lab.a = static_cast<signed char>(qBound(-128, static_cast<int>(lab.a) + static_cast<int>(PrismatikMath::round(da * fadingCoeff)), 127));
+				lab.b = static_cast<signed char>(qBound(-128, static_cast<int>(lab.b) + static_cast<int>(PrismatikMath::round(db * fadingCoeff)), 127));
 				const StructRgb rgb = PrismatikMath::toRgb(lab);
 				outColors[i] = rgb;
 			} else {
@@ -232,16 +238,20 @@ void AbstractLedDevice::applyColorModifications(const QList<QRgb> &inColors, QLi
 		PrismatikMath::brightnessCorrection(m_brightness, outColors[i]);
 
 		if (isApplyWBAdjustments) {
-			outColors[i].r *= m_wbAdjustments[i].red;
-			outColors[i].g *= m_wbAdjustments[i].green;
-			outColors[i].b *= m_wbAdjustments[i].blue;
+			const WBAdjustment &wb = m_wbAdjustments.at(i);
+			outColors[i].r *= wb.red;
+			outColors[i].g *= wb.green;
+			outColors[i].b *= wb.blue;
 		}
 		if (m_brightnessCap < SettingsScope::Profile::Device::BrightnessCapMax) {
-			const double bcapFactor = (m_brightnessCap / 100.0 * 4095 * 3) / (outColors[i].r + outColors[i].g + outColors[i].b);
-			if (bcapFactor < 1.0) {
-				outColors[i].r *= bcapFactor;
-				outColors[i].g *= bcapFactor;
-				outColors[i].b *= bcapFactor;
+			const double colorSum = static_cast<double>(outColors[i].r) + static_cast<double>(outColors[i].g) + static_cast<double>(outColors[i].b);
+			if (colorSum > 0.0) {
+				const double bcapFactor = (m_brightnessCap / 100.0 * 4095 * 3) / colorSum;
+				if (bcapFactor < 1.0) {
+					outColors[i].r *= bcapFactor;
+					outColors[i].g *= bcapFactor;
+					outColors[i].b *= bcapFactor;
+				}
 			}
 		}
 
@@ -251,7 +261,7 @@ void AbstractLedDevice::applyColorModifications(const QList<QRgb> &inColors, QLi
 	if (m_powerSupplyAmps > 0.0 && m_powerSupplyAmps < estimatedTotalAmps) {
 		const double powerRatio = m_powerSupplyAmps / estimatedTotalAmps;
 		for (int i = 0; i < count; ++i) {
-			if (hasLedEnabled && !m_ledEnabled[i])
+			if (hasLedEnabled && !m_ledEnabled.at(i))
 				continue;
 			outColors[i].r *= powerRatio;
 			outColors[i].g *= powerRatio;
@@ -262,10 +272,11 @@ void AbstractLedDevice::applyColorModifications(const QList<QRgb> &inColors, QLi
 
 void AbstractLedDevice::applyDithering(QList<StructRgb>& colors, int colorDepth)
 {
+	const int clampedDepth = qBound(1, colorDepth, 30);
 	const unsigned int maxColorValueIn = 4095;
-	const unsigned int maxColorValueOut = (1 << colorDepth) - 1;
+	const unsigned int maxColorValueOut = (1u << clampedDepth) - 1u;
 
-	const double k = (double)maxColorValueIn / (double)maxColorValueOut;
+	const double k = static_cast<double>(maxColorValueIn) / static_cast<double>(maxColorValueOut);
 
 	double carryR = 0;
 	double carryG = 0;
@@ -275,13 +286,14 @@ void AbstractLedDevice::applyDithering(QList<StructRgb>& colors, int colorDepth)
 	double meanIndG = 0;
 	double meanIndB = 0;
 
-	const bool hasLedEnabled = m_ledEnabled.count() == colors.count();
+	const int count = static_cast<int>(colors.count());
+	const bool hasLedEnabled = !m_bypassLedEnabled && static_cast<int>(m_ledEnabled.count()) == count;
 	QList<int> enabledIndices;
 	if (hasLedEnabled)
-		enabledIndices.reserve(colors.count());
+		enabledIndices.reserve(count);
 
-	for (int i = 0; i < colors.count(); ++i) {
-		if (hasLedEnabled && !m_ledEnabled[i]) {
+	for (int i = 0; i < count; ++i) {
+		if (hasLedEnabled && !m_ledEnabled.at(i)) {
 			colors[i].r = 0;
 			colors[i].g = 0;
 			colors[i].b = 0;
@@ -290,29 +302,33 @@ void AbstractLedDevice::applyDithering(QList<StructRgb>& colors, int colorDepth)
 
 		double ditherIdx = i;
 		if (hasLedEnabled) {
-			ditherIdx = enabledIndices.count();
+			ditherIdx = static_cast<double>(enabledIndices.count());
 			enabledIndices.append(i);
 		}
 
-		const double tempR = colors[i].r;
-		const double tempG = colors[i].g;
-		const double tempB = colors[i].b;
+		const double tempR = qMin(static_cast<double>(colors[i].r), static_cast<double>(maxColorValueIn));
+		const double tempG = qMin(static_cast<double>(colors[i].g), static_cast<double>(maxColorValueIn));
+		const double tempB = qMin(static_cast<double>(colors[i].b), static_cast<double>(maxColorValueIn));
 
-		colors[i].r = (double)colors[i].r / k;
-		colors[i].g = (double)colors[i].g / k;
-		colors[i].b = (double)colors[i].b / k;
+		colors[i].r = qMin(static_cast<unsigned int>(tempR / k), maxColorValueOut);
+		colors[i].g = qMin(static_cast<unsigned int>(tempG / k), maxColorValueOut);
+		colors[i].b = qMin(static_cast<unsigned int>(tempB / k), maxColorValueOut);
 
 		if (m_isDitheringEnabled) {
 			auto ditherChannel = [&](double temp, unsigned StructRgb::*channel, double &carry, double &meanInd) {
-				const double err = temp - (double)(colors[i].*channel) * k;
+				const double err = temp - static_cast<double>(colors[i].*channel) * k;
 				carry += err;
 				meanInd += err * ditherIdx;
 				if (carry >= k) {
 					const int rawInd = static_cast<int>((meanInd - (carry - k) * ditherIdx) / k);
 					const int target = hasLedEnabled
-						? enabledIndices[qBound(0, rawInd, static_cast<int>(enabledIndices.count()) - 1)]
+						? enabledIndices.at(qBound(0, rawInd, static_cast<int>(enabledIndices.count()) - 1))
 						: qBound(0, rawInd, i);
-					(colors[target].*channel)++;
+					if (colors[target].*channel < maxColorValueOut) {
+						(colors[target].*channel)++;
+					} else if (colors[i].*channel < maxColorValueOut) {
+						(colors[i].*channel)++;
+					}
 					carry -= k;
 					meanInd = carry * ditherIdx;
 				}

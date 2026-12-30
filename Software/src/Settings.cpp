@@ -253,17 +253,6 @@ bool setNewOptionLocked(QSettings *settings, const QString &name, const QVariant
 	// else option exists do nothing
 	return false;
 }
-
-inline const WBAdjustment getLedAdjustment(int ledIndex)
-{
-	using namespace SettingsScope;
-
-	WBAdjustment wba;
-	wba.red = Settings::getLedCoefRed(ledIndex);
-	wba.green = Settings::getLedCoefGreen(ledIndex);
-	wba.blue = Settings::getLedCoefBlue(ledIndex);
-	return wba;
-}
 }
 
 //
@@ -1566,8 +1555,7 @@ int Settings::getNumberOfLeds(SupportedDevices::DeviceType device)
 		return MaximumNumberOfLeds::Default;
 	}
 
-	// TODO: validator on maximum number of leds for current 'device'
-	return valueMain(key).toInt();
+	return qBound(0, valueMain(key).toInt(), static_cast<int>(MaximumNumberOfLeds::AbsoluteMaximum));
 }
 
 void Settings::setDeviceLedMilliAmps(const SupportedDevices::DeviceType device, const int mAmps)
@@ -2300,11 +2288,38 @@ void Settings::setSoundVisualizerLiquidSpeed(int value)
 QList<WBAdjustment> Settings::getLedCoefs()
 {
 	QList<WBAdjustment> result;
-	const int numOfLeds = getNumberOfLeds(getConnectedDevice());
+	QMutexLocker locker(&m_mutex);
+
+	SupportedDevices::DeviceType device = SupportedDevices::DefaultDeviceType;
+	if (m_mainConfig != nullptr) {
+		const QString deviceName = m_mainConfig->value(Main::Key::ConnectedDevice).toString();
+		device = m_devicesTypeToNameMap.key(deviceName, SupportedDevices::DefaultDeviceType);
+	}
+	const QString numKey = m_devicesTypeToKeyNumberOfLedsMap.value(device);
+	const int rawNumOfLeds = (m_mainConfig != nullptr && !numKey.isEmpty())
+		? m_mainConfig->value(numKey).toInt()
+		: MaximumNumberOfLeds::Default;
+	const int numOfLeds = qBound(0, rawNumOfLeds, static_cast<int>(MaximumNumberOfLeds::AbsoluteMaximum));
 
 	result.reserve(numOfLeds);
-	for (int led = 0; led < numOfLeds; ++led)
-		result.append(getLedAdjustment(led));
+	auto readCoefLocked = [](int ledIndex, const QString &keyCoef) -> double {
+		if (m_currentProfile == nullptr)
+			return Profile::Led::CoefDefault;
+		const QString fullKey = QStringLiteral("%1%2/%3").arg(Profile::Key::Led::Prefix, QString::number(ledIndex + 1), keyCoef);
+		bool ok = false;
+		const double coef = m_currentProfile->value(fullKey).toDouble(&ok);
+		if (!ok || coef < Profile::Led::CoefMin || coef > Profile::Led::CoefMax)
+			return Profile::Led::CoefDefault;
+		return coef;
+	};
+
+	for (int led = 0; led < numOfLeds; ++led) {
+		WBAdjustment wba;
+		wba.red = readCoefLocked(led, Profile::Key::Led::CoefRed);
+		wba.green = readCoefLocked(led, Profile::Key::Led::CoefGreen);
+		wba.blue = readCoefLocked(led, Profile::Key::Led::CoefBlue);
+		result.append(wba);
+	}
 
 	return result;
 }
@@ -2382,11 +2397,29 @@ bool Settings::isLedEnabled(int ledIndex)
 QList<bool> Settings::getLedEnabled()
 {
 	QList<bool> result;
-	const int numOfLeds = getNumberOfLeds(getConnectedDevice());
+	QMutexLocker locker(&m_mutex);
+
+	SupportedDevices::DeviceType device = SupportedDevices::DefaultDeviceType;
+	if (m_mainConfig != nullptr) {
+		const QString deviceName = m_mainConfig->value(Main::Key::ConnectedDevice).toString();
+		device = m_devicesTypeToNameMap.key(deviceName, SupportedDevices::DefaultDeviceType);
+	}
+	const QString numKey = m_devicesTypeToKeyNumberOfLedsMap.value(device);
+	const int rawNumOfLeds = (m_mainConfig != nullptr && !numKey.isEmpty())
+		? m_mainConfig->value(numKey).toInt()
+		: MaximumNumberOfLeds::Default;
+	const int numOfLeds = qBound(0, rawNumOfLeds, static_cast<int>(MaximumNumberOfLeds::AbsoluteMaximum));
 
 	result.reserve(numOfLeds);
-	for (int led = 0; led < numOfLeds; ++led)
-		result.append(isLedEnabled(led));
+	for (int led = 0; led < numOfLeds; ++led) {
+		if (m_currentProfile == nullptr) {
+			result.append(Profile::Led::IsEnabledDefault);
+			continue;
+		}
+		const QVariant val = m_currentProfile->value(
+			QStringLiteral("%1%2/%3").arg(Profile::Key::Led::Prefix, QString::number(led + 1), Profile::Key::Led::IsEnabled));
+		result.append(val.isNull() ? Profile::Led::IsEnabledDefault : val.toBool());
+	}
 
 	return result;
 }

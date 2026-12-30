@@ -179,6 +179,7 @@ enum Cmd {
 	RequestFirmwareVersion,
 	UpdateWBAdjustments,
 	UpdateLedEnabled,
+	SetBypassLedEnabled,
 	UpdateDeviceSettings
 };
 }

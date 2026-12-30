@@ -20,7 +20,8 @@ LightpackPluginInterface::LightpackPluginInterface(QObject *parent) :
 	m_smooth = SettingsScope::Profile::Device::SmoothDefault;
 	m_persistOnUnlock = false;
 
-	initColors(10);
+	const int configuredLeds = Settings::getNumberOfLeds(Settings::getConnectedDevice());
+	initColors(configuredLeds > 0 ? configuredLeds : MaximumNumberOfLeds::Default);
 	m_timerLock = new QTimer(this);
 	using namespace std::chrono_literals;
 	m_timerLock->start(5s); // check in 5000 ms
@@ -357,7 +358,7 @@ bool LightpackPluginInterface::SetColor(const QString& sessionKey, int ind,int r
 	if (lockSessionKeys.isEmpty()) return false;
 	if (lockSessionKeys[0]!=sessionKey) return false;
 	lockAlive = true;
-	if (ind>m_setColors.size()-1) return false;
+	if (ind < 0 || ind >= m_setColors.size()) return false;
 	m_setColors[ind] = qRgb(r,g,b);
 	m_curColors = m_setColors;
 	emit updateLedsColors(m_setColors);

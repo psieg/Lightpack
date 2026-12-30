@@ -473,6 +473,14 @@ void LedDeviceManager::updateLedEnabled()
 	enqueueOrSendCommand(LedDeviceCommands::UpdateLedEnabled);
 }
 
+void LedDeviceManager::setBypassLedEnabled(bool bypass)
+{
+	DEBUG_LOW_LEVEL << Q_FUNC_INFO << bypass << "Is last command completed:" << m_isLastCommandCompleted;
+
+	m_savedBypassLedEnabled = bypass;
+	enqueueOrSendCommand(LedDeviceCommands::SetBypassLedEnabled);
+}
+
 void LedDeviceManager::ledDeviceCommandCompleted(bool ok)
 {
 	DEBUG_HIGH_LEVEL << Q_FUNC_INFO << ok;
@@ -610,6 +618,9 @@ void LedDeviceManager::onCommandSucceeded()
 void LedDeviceManager::replayDeviceState()
 {
 	enqueueOrSendCommand(LedDeviceCommands::UpdateDeviceSettings);
+	if (m_ledDevice != nullptr && m_deviceBypassLedEnabled.value(m_ledDevice, false) != m_savedBypassLedEnabled) {
+		enqueueOrSendCommand(LedDeviceCommands::SetBypassLedEnabled);
+	}
 	if (m_backlightStatus == Backlight::StatusOff) {
 		enqueueOrSendCommand(LedDeviceCommands::OffLeds);
 	} else if (m_isColorsSaved) {
@@ -790,11 +801,15 @@ void LedDeviceManager::connectSignalSlotsLedDevice()
 	connect(this, &LedDeviceManager::ledDeviceSetMinimumLuminosityEnabled,	m_ledDevice, &AbstractLedDevice::setMinimumLuminosityThresholdEnabled,	Qt::QueuedConnection);
 	connect(this, &LedDeviceManager::ledDeviceSetDitheringEnabled,			m_ledDevice, &AbstractLedDevice::setDitheringEnabled,					Qt::QueuedConnection);
 	connect(this, &LedDeviceManager::ledDeviceRequestFirmwareVersion,			m_ledDevice, &AbstractLedDevice::requestFirmwareVersion,					Qt::QueuedConnection);
-	connect(this, &LedDeviceManager::ledDeviceUpdateWBAdjustments,				m_ledDevice, qOverload<>(&AbstractLedDevice::updateWBAdjustments),						Qt::QueuedConnection);
+	connect(this, &LedDeviceManager::ledDeviceUpdateWBAdjustments,
+			m_ledDevice, [device = m_ledDevice](bool updateColors) {
+				device->updateWBAdjustments(Settings::getLedCoefs(), updateColors);
+			}, Qt::QueuedConnection);
 	connect(this, &LedDeviceManager::ledDeviceUpdateLedEnabled,
 			m_ledDevice, [device = m_ledDevice](bool updateColors) {
 				device->updateLedEnabled(Settings::getLedEnabled(), updateColors);
 			}, Qt::QueuedConnection);
+	connect(this, &LedDeviceManager::ledDeviceSetBypassLedEnabled,				m_ledDevice, &AbstractLedDevice::setBypassLedEnabled,						Qt::QueuedConnection);
 	connect(this, &LedDeviceManager::ledDeviceUpdateDeviceSettings,				m_ledDevice, &AbstractLedDevice::updateDeviceSettings,						Qt::QueuedConnection);
 }
 
@@ -840,7 +855,13 @@ void LedDeviceManager::cmdQueueAppend(LedDeviceCommands::Cmd cmd)
 {
 	DEBUG_MID_LEVEL << Q_FUNC_INFO << cmd;
 
-	if (m_cmdQueue.contains(cmd) == false)
+	if (cmd == LedDeviceCommands::SetColors)
+	{
+		// Keep the latest SetColors after any queued setting/lock updates
+		m_cmdQueue.removeAll(cmd);
+		m_cmdQueue.append(cmd);
+	}
+	else if (m_cmdQueue.contains(cmd) == false)
 	{
 		m_cmdQueue.append(cmd);
 	}
@@ -910,7 +931,7 @@ void LedDeviceManager::sendCommand(LedDeviceCommands::Cmd cmd)
 		break;
 
 	case LedDeviceCommands::SetColorSequence:
-		emit ledDeviceSetColorSequence(m_savedColorSequence);
+		emit ledDeviceSetColorSequence(m_savedColorSequence, m_backlightStatus != Backlight::StatusOff);
 		break;
 
 	case LedDeviceCommands::SetLuminosityThreshold:
@@ -930,15 +951,21 @@ void LedDeviceManager::sendCommand(LedDeviceCommands::Cmd cmd)
 		break;
 
 	case LedDeviceCommands::UpdateDeviceSettings:
-		emit ledDeviceUpdateDeviceSettings();
+		emit ledDeviceUpdateDeviceSettings(m_backlightStatus != Backlight::StatusOff);
 		break;
 
 	case LedDeviceCommands::UpdateWBAdjustments:
-		emit ledDeviceUpdateWBAdjustments();
+		emit ledDeviceUpdateWBAdjustments(m_backlightStatus != Backlight::StatusOff);
 		break;
 
 	case LedDeviceCommands::UpdateLedEnabled:
 		emit ledDeviceUpdateLedEnabled(m_backlightStatus != Backlight::StatusOff);
+		break;
+
+	case LedDeviceCommands::SetBypassLedEnabled:
+		if (m_ledDevice != nullptr)
+			m_deviceBypassLedEnabled[m_ledDevice] = m_savedBypassLedEnabled;
+		emit ledDeviceSetBypassLedEnabled(m_savedBypassLedEnabled);
 		break;
 
 	default:
