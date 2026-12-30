@@ -672,8 +672,19 @@ QList<QRect> LightpackPluginInterface::GetLeds()
 
 QList<QRgb> LightpackPluginInterface::GetColors()
 {
-	QMutexLocker locker(&m_colorsMutex);
-	return m_curColors;
+	const QList<bool> ledEnabled = Settings::getLedEnabled();
+	QList<QRgb> colors;
+	{
+		QMutexLocker locker(&m_colorsMutex);
+		colors = m_curColors;
+	}
+	const int maskCount = qMin(colors.size(), ledEnabled.size());
+	for (int i = 0; i < maskCount; ++i)
+	{
+		if (!ledEnabled.at(i))
+			colors[i] = qRgb(0, 0, 0);
+	}
+	return colors;
 }
 
 double LightpackPluginInterface::GetFPS()

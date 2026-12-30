@@ -913,6 +913,43 @@ void LightpackApiTest::testCase_KeyRotationRevokesAndRateLimitsAuth()
 	QMetaObject::invokeMethod(m_apiServer, "updateApiKey", Qt::BlockingQueuedConnection, Q_ARG(QString, QString()));
 }
 
+void LightpackApiTest::testCase_GetColorsMasksDisabledLeds()
+{
+	const bool prevEnabled0 = Settings::isLedEnabled(0);
+	const bool prevEnabled1 = Settings::isLedEnabled(1);
+	const auto restoreEnabled = qScopeGuard([&]() {
+		Settings::setLedEnabled(0, prevEnabled0);
+		Settings::setLedEnabled(1, prevEnabled1);
+	});
+
+	Settings::setLedEnabled(0, true);
+	Settings::setLedEnabled(1, false);
+
+	QVERIFY(lock(m_socket));
+
+	QVERIFY(writeCommandWithCheck(m_socket, "setcolor:1-200,10,20;2-30,210,40;", ApiServer::CmdSetResult_Ok));
+
+	// Wait for queued taskParseSetColorDone -> updateColorsCache on the main thread
+	QTRY_VERIFY_WITH_TIMEOUT(m_interfaceApi->GetColors().size() >= 2 && m_interfaceApi->GetColors().at(0) == qRgb(200, 10, 20), 3000);
+
+	writeCommand(m_socket, ApiServer::CmdGetColors);
+	const QByteArray maskedResult = readResult(m_socket);
+	QVERIFY(m_sockReadLineOk);
+	QVERIFY(maskedResult.startsWith(ApiServer::CmdResultGetColors));
+	QVERIFY2(maskedResult.contains("0-200,10,20;"), maskedResult.constData());
+	QVERIFY2(maskedResult.contains("1-0,0,0;"), maskedResult.constData());
+
+	Settings::setLedEnabled(1, true);
+	writeCommand(m_socket, ApiServer::CmdGetColors);
+	const QByteArray unmaskedResult = readResult(m_socket);
+	QVERIFY(m_sockReadLineOk);
+	QVERIFY(unmaskedResult.startsWith(ApiServer::CmdResultGetColors));
+	QVERIFY2(unmaskedResult.contains("0-200,10,20;"), unmaskedResult.constData());
+	QVERIFY2(unmaskedResult.contains("1-30,210,40;"), unmaskedResult.constData());
+
+	QVERIFY(unlock(m_socket));
+}
+
 // Private help functions
 
 QByteArray LightpackApiTest::readResult(QTcpSocket * socket)

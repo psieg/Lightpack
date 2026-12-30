@@ -131,11 +131,6 @@ void AbstractLedDevice::updateLedEnabled(const QList<bool> &enabled, bool update
 		ack(true);
 }
 
-void AbstractLedDevice::setBypassLedEnabled(bool bypass) {
-	m_bypassLedEnabled = bypass;
-	ack(true);
-}
-
 void AbstractLedDevice::updateDeviceSettings(bool updateColors)
 {
 	AckBatch batch(this);
@@ -162,7 +157,7 @@ void AbstractLedDevice::applyColorModifications(const QList<QRgb> &inColors, QLi
 
 	const int count = static_cast<int>(qMin(inColors.count(), outColors.count()));
 	const bool isApplyWBAdjustments = static_cast<int>(m_wbAdjustments.count()) == count;
-	const bool hasLedEnabled = !m_bypassLedEnabled && static_cast<int>(m_ledEnabled.count()) == count;
+	const bool hasLedEnabled = static_cast<int>(m_ledEnabled.count()) == count;
 
 	for (int i = 0; i < count; i++) {
 		if (hasLedEnabled && !m_ledEnabled.at(i)) {
@@ -287,7 +282,7 @@ void AbstractLedDevice::applyDithering(QList<StructRgb>& colors, int colorDepth)
 	double meanIndB = 0;
 
 	const int count = static_cast<int>(colors.count());
-	const bool hasLedEnabled = !m_bypassLedEnabled && static_cast<int>(m_ledEnabled.count()) == count;
+	const bool hasLedEnabled = static_cast<int>(m_ledEnabled.count()) == count;
 	QList<int> enabledIndices;
 	if (hasLedEnabled)
 		enabledIndices.reserve(count);

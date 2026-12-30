@@ -327,11 +327,6 @@ void LightpackApplication::setDeviceLockViaAPI(const DeviceLocked::DeviceLockSta
 		return;
 	m_deviceLockStatus = status;
 
-	if (m_ledDeviceManager) {
-		QMetaObject::invokeMethod(m_ledDeviceManager, "setBypassLedEnabled", Qt::QueuedConnection,
-								  Q_ARG(bool, status != DeviceLocked::Unlocked));
-	}
-
 	if (m_grabManager == NULL)
 		qFatal("%s m_grabManager == NULL", Q_FUNC_INFO);
 	startBacklight();
@@ -817,7 +812,6 @@ void LightpackApplication::startLedDeviceManager()
 
 	if (!m_noGui)
 	{
-		connect(m_pluginInterface, &LightpackPluginInterface::updateLedsColors,	m_settingsWindow, &SettingsWindow::updateVirtualLedsColors);
 		connect(m_pluginInterface, &LightpackPluginInterface::updateDeviceLockStatus, m_settingsWindow, &SettingsWindow::setDeviceLockViaAPI);
 		connect(m_pluginInterface, &LightpackPluginInterface::updateProfile,						m_settingsWindow, &SettingsWindow::profileSwitch);
 		connect(m_pluginInterface, &LightpackPluginInterface::updateStatus,				m_settingsWindow, &SettingsWindow::setBacklightStatus);

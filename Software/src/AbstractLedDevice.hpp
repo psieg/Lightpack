@@ -96,7 +96,6 @@ public slots:
 	virtual void updateWBAdjustments(const QList<WBAdjustment> &coefs, bool updateColors = true);
 	virtual void updateLedEnabled(); // Reads from settings
 	virtual void updateLedEnabled(const QList<bool> &enabled, bool updateColors = true);
-	virtual void setBypassLedEnabled(bool bypass);
 	virtual void requestFirmwareVersion() = 0;
 	virtual void updateDeviceSettings(bool updateColors = true);
 
@@ -149,7 +148,6 @@ protected:
 
 	QList<WBAdjustment> m_wbAdjustments;
 	QList<bool> m_ledEnabled;
-	bool m_bypassLedEnabled{ false };
 
 	QList<QRgb> m_colorsSaved;
 	QList<StructRgb> m_colorsBuffer;

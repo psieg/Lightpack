@@ -126,7 +126,7 @@ private Q_SLOTS:
 	void testDisabledLedsExcludedFromColorModifications();
 	void testDisabledLedsSkippedInDithering();
 	void testLedEnabledSettingsAndManagerUpdate();
-	void testColorPipelineMathDitheringAndBypassLedEnabled();
+	void testColorPipelineMathAndDithering();
 	void testStatusOffSuppressesColorRewriteAndGrabWidgetSync();
 	void testSerialDevicesOpenDtrBehavior();
 	void testConcurrentSettingsReadWriteAndSync();

@@ -473,14 +473,6 @@ void LedDeviceManager::updateLedEnabled()
 	enqueueOrSendCommand(LedDeviceCommands::UpdateLedEnabled);
 }
 
-void LedDeviceManager::setBypassLedEnabled(bool bypass)
-{
-	DEBUG_LOW_LEVEL << Q_FUNC_INFO << bypass << "Is last command completed:" << m_isLastCommandCompleted;
-
-	m_savedBypassLedEnabled = bypass;
-	enqueueOrSendCommand(LedDeviceCommands::SetBypassLedEnabled);
-}
-
 void LedDeviceManager::ledDeviceCommandCompleted(bool ok)
 {
 	DEBUG_HIGH_LEVEL << Q_FUNC_INFO << ok;
@@ -617,9 +609,6 @@ void LedDeviceManager::onCommandSucceeded()
 
 void LedDeviceManager::replayDeviceState()
 {
-	if (m_ledDevice != nullptr && m_deviceBypassLedEnabled.value(m_ledDevice, false) != m_savedBypassLedEnabled) {
-		enqueueOrSendCommand(LedDeviceCommands::SetBypassLedEnabled);
-	}
 	enqueueOrSendCommand(LedDeviceCommands::UpdateDeviceSettings);
 	if (m_backlightStatus == Backlight::StatusOff) {
 		enqueueOrSendCommand(LedDeviceCommands::OffLeds);
@@ -809,7 +798,6 @@ void LedDeviceManager::connectSignalSlotsLedDevice()
 			m_ledDevice, [device = m_ledDevice](bool updateColors) {
 				device->updateLedEnabled(Settings::getLedEnabled(), updateColors);
 			}, Qt::QueuedConnection);
-	connect(this, &LedDeviceManager::ledDeviceSetBypassLedEnabled,				m_ledDevice, &AbstractLedDevice::setBypassLedEnabled,						Qt::QueuedConnection);
 	connect(this, &LedDeviceManager::ledDeviceUpdateDeviceSettings,				m_ledDevice, &AbstractLedDevice::updateDeviceSettings,						Qt::QueuedConnection);
 }
 
@@ -855,23 +843,7 @@ void LedDeviceManager::cmdQueueAppend(LedDeviceCommands::Cmd cmd)
 {
 	DEBUG_MID_LEVEL << Q_FUNC_INFO << cmd;
 
-	if (cmd == LedDeviceCommands::SetColors)
-	{
-		// Keep the latest SetColors after any queued setting/lock updates
-		m_cmdQueue.removeAll(cmd);
-		m_cmdQueue.append(cmd);
-	}
-	else if (cmd == LedDeviceCommands::SetBypassLedEnabled)
-	{
-		// Ensure SetBypassLedEnabled runs ahead of any queued color-writing commands
-		// (SetColors, UpdateDeviceSettings, etc.) without delaying an already-queued OffLeds.
-		if (!m_cmdQueue.contains(cmd))
-		{
-			const int insertIdx = (!m_cmdQueue.isEmpty() && m_cmdQueue.first() == LedDeviceCommands::OffLeds) ? 1 : 0;
-			m_cmdQueue.insert(insertIdx, cmd);
-		}
-	}
-	else if (m_cmdQueue.contains(cmd) == false)
+	if (m_cmdQueue.contains(cmd) == false)
 	{
 		m_cmdQueue.append(cmd);
 	}
@@ -970,12 +942,6 @@ void LedDeviceManager::sendCommand(LedDeviceCommands::Cmd cmd)
 
 	case LedDeviceCommands::UpdateLedEnabled:
 		emit ledDeviceUpdateLedEnabled(m_backlightStatus != Backlight::StatusOff);
-		break;
-
-	case LedDeviceCommands::SetBypassLedEnabled:
-		if (m_ledDevice != nullptr)
-			m_deviceBypassLedEnabled[m_ledDevice] = m_savedBypassLedEnabled;
-		emit ledDeviceSetBypassLedEnabled(m_savedBypassLedEnabled);
 		break;
 
 	default:

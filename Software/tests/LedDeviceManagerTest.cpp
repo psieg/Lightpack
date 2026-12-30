@@ -1988,11 +1988,6 @@ public:
 		return m_ledEnabledSnapshot;
 	}
 
-	void resetBypassLedEnabledForTest(bool bypass)
-	{
-		m_bypassLedEnabled = bypass;
-	}
-
 private:
 	mutable QMutex m_ledEnabledMutex;
 	QList<bool> m_ledEnabledSnapshot;
@@ -3046,9 +3041,9 @@ void LedDeviceManagerTest::testSettingsWindowsReparseTagClassification()
 	QCOMPARE(Settings::isSafeWindowsReparseTag(0xFFFFFFFFu), false);
 }
 
-void LedDeviceManagerTest::testColorPipelineMathDitheringAndBypassLedEnabled()
+void LedDeviceManagerTest::testColorPipelineMathAndDithering()
 {
-	// 1. setBypassLedEnabled(true) allows API/Plugin to illuminate disabled LEDs without desync
+	// 1. Disabled LEDs are always masked to black; re-enabling them restores output
 	{
 		TestableColorModDevice dev;
 		dev.setLuminosityThreshold(0, false);
@@ -3066,7 +3061,7 @@ void LedDeviceManagerTest::testColorPipelineMathDitheringAndBypassLedEnabled()
 			qRgb(200, 200, 0)
 		};
 
-		// Normal mode: LEDs 1 & 3 are masked off
+		// Disabled LEDs 1 & 3 are masked off
 		dev.setColors(input);
 		QCOMPARE(spy.count(), 1);
 		QList<QRgb> out = spy.takeFirst().at(0).value<QList<QRgb>>();
@@ -3075,8 +3070,8 @@ void LedDeviceManagerTest::testColorPipelineMathDitheringAndBypassLedEnabled()
 		QVERIFY(qBlue(out[2]) > 150);
 		QCOMPARE(out[3], qRgb(0, 0, 0));
 
-		// Bypass active (API/Plugin lock): disabled LEDs illuminate
-		dev.setBypassLedEnabled(true);
+		// Re-enabling LEDs 1 & 3 illuminates all four
+		dev.updateLedEnabled({ true, true, true, true }, false);
 		dev.setColors(input);
 		QCOMPARE(spy.count(), 1);
 		out = spy.takeFirst().at(0).value<QList<QRgb>>();
@@ -3085,8 +3080,8 @@ void LedDeviceManagerTest::testColorPipelineMathDitheringAndBypassLedEnabled()
 		QVERIFY(qBlue(out[2]) > 150);
 		QVERIFY(qRed(out[3]) > 150 && qGreen(out[3]) > 150);
 
-		// Bypass cleared: disabled LEDs return to black
-		dev.setBypassLedEnabled(false);
+		// Disabling LEDs 1 & 3 again masks them back to black
+		dev.updateLedEnabled({ true, false, true, false }, false);
 		dev.setColors(input);
 		QCOMPARE(spy.count(), 1);
 		out = spy.takeFirst().at(0).value<QList<QRgb>>();
@@ -3263,11 +3258,15 @@ void LedDeviceManagerTest::testStatusOffSuppressesColorRewriteAndGrabWidgetSync(
 		QCOMPARE(blueSpy.count(), 0);
 	}
 
-	// 2. LedDeviceManager in StatusOff must not turn LEDs back on for updateWBAdjustments,
-	//    updateDeviceSettings, or setColorSequence; and setBypassLedEnabled must work end-to-end.
+	// 2. LedDeviceManager must keep disabled LED 1 black on setColors and reconnect replay,
+	//    and in StatusOff must not turn LEDs back on for updateWBAdjustments,
+	//    updateDeviceSettings, or setColorSequence.
 	{
 		Settings::setConnectedDevice(SupportedDevices::DeviceTypeVirtual);
 		Settings::setNumberOfLeds(SupportedDevices::DeviceTypeVirtual, 2);
+		Settings::setLedCoefRed(0, 1.0);
+		Settings::setLedCoefGreen(0, 1.0);
+		Settings::setLedCoefBlue(0, 1.0);
 		Settings::setLedEnabled(0, true);
 		Settings::setLedEnabled(1, false);
 
@@ -3285,65 +3284,27 @@ void LedDeviceManagerTest::testStatusOffSuppressesColorRewriteAndGrabWidgetSync(
 		QTRY_VERIFY_WITH_TIMEOUT(openSpy.count() == 1 && mgr.m_linkState == LedDeviceManager::LinkState::Ready, 3000);
 		QTRY_VERIFY_WITH_TIMEOUT(ioSpy.count() >= 1 && mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty(), 3000);
 
-		// Verify setBypassLedEnabled(true) through LedDeviceManager lets disabled LED 1 illuminate,
-		// and setBypassLedEnabled(false) re-enables disabled-LED masking.
+		// Disabled LED 1 must remain masked to black on setColors()
 		colorsSpy.clear();
-		mgr.setBypassLedEnabled(true);
 		mgr.setColors({ qRgb(200, 0, 0), qRgb(0, 200, 0) });
 		QTRY_COMPARE_WITH_TIMEOUT(colorsSpy.count(), 1, 3000);
-		QList<QRgb> apiOut = colorsSpy.takeFirst().at(0).value<QList<QRgb>>();
-		QVERIFY(qGreen(apiOut[1]) > 100);
+		QList<QRgb> out = colorsSpy.takeFirst().at(0).value<QList<QRgb>>();
+		QCOMPARE(out.size(), 2);
+		QVERIFY(qRed(out[0]) > 100);
+		QCOMPARE(out[1], qRgb(0, 0, 0));
 
-		// Verify replayDeviceState() puts SetBypassLedEnabled ahead of UpdateDeviceSettings on reconnect
-		// so UpdateDeviceSettings(true) does not transiently flash disabled LED 1 black.
+		// Reconnect replay must continue keeping disabled LED 1 black across all replayed frames
 		colorsSpy.clear();
 		ioSpy.clear();
 		openSpy.clear();
-		QStringList replayCmdOrder;
-		QMetaObject::Connection bypassConn = connect(&mgr, &LedDeviceManager::ledDeviceSetBypassLedEnabled,
-			&mgr, [&replayCmdOrder](bool) { replayCmdOrder.append(QStringLiteral("SetBypassLedEnabled")); });
-		QMetaObject::Connection settingsConn = connect(&mgr, &LedDeviceManager::ledDeviceUpdateDeviceSettings,
-			&mgr, [&replayCmdOrder](bool) { replayCmdOrder.append(QStringLiteral("UpdateDeviceSettings")); });
-		auto disconnectReplaySpies = qScopeGuard([&]() {
-			disconnect(bypassConn);
-			disconnect(settingsConn);
-		});
-		QVERIFY(QMetaObject::invokeMethod(virt, [virt]() {
-			virt->resetBypassLedEnabledForTest(false);
-		}, Qt::BlockingQueuedConnection));
-		mgr.m_deviceBypassLedEnabled[virt] = false; // simulate fresh/reopened device with bypass=false
 		mgr.recreateLedDevice();
 		QTRY_VERIFY_WITH_TIMEOUT(openSpy.count() == 1 && mgr.m_linkState == LedDeviceManager::LinkState::Ready, 3000);
 		QTRY_VERIFY_WITH_TIMEOUT(mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty() && colorsSpy.count() >= 1, 3000);
-		const int bypassIdx = replayCmdOrder.indexOf(QStringLiteral("SetBypassLedEnabled"));
-		const int settingsIdx = replayCmdOrder.indexOf(QStringLiteral("UpdateDeviceSettings"));
-		QVERIFY2(bypassIdx >= 0 && settingsIdx > bypassIdx,
-			qPrintable(QStringLiteral("Expected SetBypassLedEnabled before UpdateDeviceSettings, got: %1").arg(replayCmdOrder.join(','))));
 		for (int i = 0; i < colorsSpy.count(); ++i) {
 			const QList<QRgb> frame = colorsSpy.at(i).at(0).value<QList<QRgb>>();
-			QVERIFY2(frame.size() == 2 && qGreen(frame[1]) > 100,
-				qPrintable(QStringLiteral("Reconnect frame %1 unexpectedly masked disabled LED 1 while bypass active").arg(i)));
+			QVERIFY2(frame.size() == 2 && qRed(frame[0]) > 100 && frame[1] == qRgb(0, 0, 0),
+				qPrintable(QStringLiteral("Reconnect frame %1 failed disabled-LED masking").arg(i)));
 		}
-
-		// Verify cmdQueueAppend orders SetBypassLedEnabled ahead of queued UpdateDeviceSettings and SetColors
-		mgr.m_isLastCommandCompleted = false;
-		mgr.m_cmdQueue.clear();
-		mgr.cmdQueueAppend(LedDeviceCommands::UpdateDeviceSettings);
-		mgr.cmdQueueAppend(LedDeviceCommands::SetColors);
-		mgr.cmdQueueAppend(LedDeviceCommands::SetBypassLedEnabled);
-		QCOMPARE(mgr.m_cmdQueue.indexOf(LedDeviceCommands::SetBypassLedEnabled), 0);
-		QCOMPARE(mgr.m_cmdQueue.indexOf(LedDeviceCommands::UpdateDeviceSettings), 1);
-		QCOMPARE(mgr.m_cmdQueue.indexOf(LedDeviceCommands::SetColors), 2);
-		mgr.m_cmdQueue.clear();
-		mgr.m_isLastCommandCompleted = true;
-
-		// Turning bypass back off must mask disabled LED 1 again
-		colorsSpy.clear();
-		mgr.setBypassLedEnabled(false);
-		mgr.setColors({ qRgb(200, 0, 0), qRgb(0, 200, 0) });
-		QTRY_COMPARE_WITH_TIMEOUT(colorsSpy.count(), 1, 3000);
-		QList<QRgb> grabOut = colorsSpy.takeFirst().at(0).value<QList<QRgb>>();
-		QCOMPARE(grabOut[1], qRgb(0, 0, 0));
 
 		// Switch OFF -> updateWBAdjustments / updateDeviceSettings / setColorSequence must ack WITHOUT emitting colorsUpdated
 		ioSpy.clear();
@@ -3430,6 +3391,39 @@ void LedDeviceManagerTest::testStatusOffSuppressesColorRewriteAndGrabWidgetSync(
 		const QList<QRgb> sent = ledsSpy.takeFirst().at(0).value<QList<QRgb>>();
 		QCOMPARE(sent.size(), 4);
 		QCOMPARE(sent[3], qRgb(10, 20, 30));
+
+		// GetColors() must mask disabled LED 1 across SetColors(), SetFrame(), SetColor(),
+		// and updateColorsCache(), and reflect live Settings::setLedEnabled() toggles.
+		Settings::setLedEnabled(0, true);
+		Settings::setLedEnabled(1, false);
+		QVERIFY(pluginIface.SetColors(apiKey, 11, 22, 33));
+		QList<QRgb> cur = pluginIface.GetColors();
+		QCOMPARE(cur.size(), 4);
+		QCOMPARE(cur[0], qRgb(11, 22, 33));
+		QCOMPARE(cur[1], qRgb(0, 0, 0));
+
+		QVERIFY(pluginIface.SetFrame(apiKey, { QColor(44, 55, 66), QColor(77, 88, 99) }));
+		cur = pluginIface.GetColors();
+		QCOMPARE(cur[0], qRgb(44, 55, 66));
+		QCOMPARE(cur[1], qRgb(0, 0, 0));
+
+		QVERIFY(pluginIface.SetColor(apiKey, 1, 123, 124, 125));
+		cur = pluginIface.GetColors();
+		QCOMPARE(cur[0], qRgb(44, 55, 66));
+		QCOMPARE(cur[1], qRgb(0, 0, 0));
+
+		pluginIface.updateColorsCache({ qRgb(10, 20, 30), qRgb(40, 50, 60), qRgb(70, 80, 90), qRgb(100, 110, 120) });
+		cur = pluginIface.GetColors();
+		QCOMPARE(cur[0], qRgb(10, 20, 30));
+		QCOMPARE(cur[1], qRgb(0, 0, 0));
+
+		Settings::setLedEnabled(1, true);
+		cur = pluginIface.GetColors();
+		QCOMPARE(cur[1], qRgb(40, 50, 60));
+
+		Settings::setLedEnabled(1, false);
+		cur = pluginIface.GetColors();
+		QCOMPARE(cur[1], qRgb(0, 0, 0));
 
 		// Concurrent GetColors() vs setNumberOfLeds()/updateColorsCache() must be race-free
 		std::atomic<bool> stopReader{ false };
