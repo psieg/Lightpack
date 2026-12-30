@@ -1988,6 +1988,11 @@ public:
 		return m_ledEnabledSnapshot;
 	}
 
+	void resetBypassLedEnabledForTest(bool bypass)
+	{
+		m_bypassLedEnabled = bypass;
+	}
+
 private:
 	mutable QMutex m_ledEnabledMutex;
 	QList<bool> m_ledEnabledSnapshot;
@@ -3294,23 +3299,41 @@ void LedDeviceManagerTest::testStatusOffSuppressesColorRewriteAndGrabWidgetSync(
 		colorsSpy.clear();
 		ioSpy.clear();
 		openSpy.clear();
+		QStringList replayCmdOrder;
+		QMetaObject::Connection bypassConn = connect(&mgr, &LedDeviceManager::ledDeviceSetBypassLedEnabled,
+			&mgr, [&replayCmdOrder](bool) { replayCmdOrder.append(QStringLiteral("SetBypassLedEnabled")); });
+		QMetaObject::Connection settingsConn = connect(&mgr, &LedDeviceManager::ledDeviceUpdateDeviceSettings,
+			&mgr, [&replayCmdOrder](bool) { replayCmdOrder.append(QStringLiteral("UpdateDeviceSettings")); });
+		auto disconnectReplaySpies = qScopeGuard([&]() {
+			disconnect(bypassConn);
+			disconnect(settingsConn);
+		});
+		QVERIFY(QMetaObject::invokeMethod(virt, [virt]() {
+			virt->resetBypassLedEnabledForTest(false);
+		}, Qt::BlockingQueuedConnection));
 		mgr.m_deviceBypassLedEnabled[virt] = false; // simulate fresh/reopened device with bypass=false
 		mgr.recreateLedDevice();
 		QTRY_VERIFY_WITH_TIMEOUT(openSpy.count() == 1 && mgr.m_linkState == LedDeviceManager::LinkState::Ready, 3000);
 		QTRY_VERIFY_WITH_TIMEOUT(mgr.m_isLastCommandCompleted && mgr.m_cmdQueue.isEmpty() && colorsSpy.count() >= 1, 3000);
+		const int bypassIdx = replayCmdOrder.indexOf(QStringLiteral("SetBypassLedEnabled"));
+		const int settingsIdx = replayCmdOrder.indexOf(QStringLiteral("UpdateDeviceSettings"));
+		QVERIFY2(bypassIdx >= 0 && settingsIdx > bypassIdx,
+			qPrintable(QStringLiteral("Expected SetBypassLedEnabled before UpdateDeviceSettings, got: %1").arg(replayCmdOrder.join(','))));
 		for (int i = 0; i < colorsSpy.count(); ++i) {
 			const QList<QRgb> frame = colorsSpy.at(i).at(0).value<QList<QRgb>>();
 			QVERIFY2(frame.size() == 2 && qGreen(frame[1]) > 100,
 				qPrintable(QStringLiteral("Reconnect frame %1 unexpectedly masked disabled LED 1 while bypass active").arg(i)));
 		}
 
-		// Verify cmdQueueAppend orders SetBypassLedEnabled ahead of an already-queued SetColors
+		// Verify cmdQueueAppend orders SetBypassLedEnabled ahead of queued UpdateDeviceSettings and SetColors
 		mgr.m_isLastCommandCompleted = false;
 		mgr.m_cmdQueue.clear();
+		mgr.cmdQueueAppend(LedDeviceCommands::UpdateDeviceSettings);
 		mgr.cmdQueueAppend(LedDeviceCommands::SetColors);
 		mgr.cmdQueueAppend(LedDeviceCommands::SetBypassLedEnabled);
 		QCOMPARE(mgr.m_cmdQueue.indexOf(LedDeviceCommands::SetBypassLedEnabled), 0);
-		QCOMPARE(mgr.m_cmdQueue.indexOf(LedDeviceCommands::SetColors), 1);
+		QCOMPARE(mgr.m_cmdQueue.indexOf(LedDeviceCommands::UpdateDeviceSettings), 1);
+		QCOMPARE(mgr.m_cmdQueue.indexOf(LedDeviceCommands::SetColors), 2);
 		mgr.m_cmdQueue.clear();
 		mgr.m_isLastCommandCompleted = true;
 
@@ -3379,18 +3402,22 @@ void LedDeviceManagerTest::testStatusOffSuppressesColorRewriteAndGrabWidgetSync(
 		QCOMPARE(Settings::getNumberOfLeds(SupportedDevices::DeviceTypeVirtual), static_cast<int>(MaximumNumberOfLeds::AbsoluteMaximum));
 		QCOMPARE(Settings::getLedEnabled().size(), static_cast<int>(MaximumNumberOfLeds::AbsoluteMaximum));
 
-		// setNumberOfLeds() itself must clamp negative and oversized values
+		// setNumberOfLeds() itself must clamp negative and oversized values and normalize raw config on disk
 		Settings::setNumberOfLeds(SupportedDevices::DeviceTypeVirtual, -10);
 		QCOMPARE(Settings::getNumberOfLeds(SupportedDevices::DeviceTypeVirtual), 0);
+		QCOMPARE(Settings::valueMain(QStringLiteral("Virtual/NumberOfLeds")).toInt(), 0);
+		Settings::setValueMain(QStringLiteral("Virtual/NumberOfLeds"), 999999);
 		Settings::setNumberOfLeds(SupportedDevices::DeviceTypeVirtual, 999999);
 		QCOMPARE(Settings::getNumberOfLeds(SupportedDevices::DeviceTypeVirtual), static_cast<int>(MaximumNumberOfLeds::AbsoluteMaximum));
+		QCOMPARE(Settings::valueMain(QStringLiteral("Virtual/NumberOfLeds")).toInt(), static_cast<int>(MaximumNumberOfLeds::AbsoluteMaximum));
 
 		Settings::setNumberOfLeds(SupportedDevices::DeviceTypeVirtual, 4);
-		// NaN coef in profile must fall back to CoefDefault instead of passing range check
+		// NaN coef in profile must fall back to CoefDefault in both getLedCoefs() and getLedCoefRed()
 		Settings::setValue(QStringLiteral("LED_1/CoefRed"), QStringLiteral("nan"));
 		const QList<WBAdjustment> coefsWithNan = Settings::getLedCoefs();
 		QCOMPARE(coefsWithNan.size(), 4);
 		QCOMPARE(coefsWithNan[0].red, SettingsScope::Profile::Led::CoefDefault);
+		QCOMPARE(Settings::getLedCoefRed(0), SettingsScope::Profile::Led::CoefDefault);
 
 		LightpackPluginInterface pluginIface;
 		const QString apiKey = QStringLiteral("APILockTest");

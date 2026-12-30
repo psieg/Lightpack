@@ -863,12 +863,13 @@ void LedDeviceManager::cmdQueueAppend(LedDeviceCommands::Cmd cmd)
 	}
 	else if (cmd == LedDeviceCommands::SetBypassLedEnabled)
 	{
-		// Ensure SetBypassLedEnabled runs ahead of any already-queued SetColors
-		const bool hadSetColors = m_cmdQueue.removeAll(LedDeviceCommands::SetColors) > 0;
+		// Ensure SetBypassLedEnabled runs ahead of any queued color-writing commands
+		// (SetColors, UpdateDeviceSettings, etc.) without delaying an already-queued OffLeds.
 		if (!m_cmdQueue.contains(cmd))
-			m_cmdQueue.append(cmd);
-		if (hadSetColors)
-			m_cmdQueue.append(LedDeviceCommands::SetColors);
+		{
+			const int insertIdx = (!m_cmdQueue.isEmpty() && m_cmdQueue.first() == LedDeviceCommands::OffLeds) ? 1 : 0;
+			m_cmdQueue.insert(insertIdx, cmd);
+		}
 	}
 	else if (m_cmdQueue.contains(cmd) == false)
 	{

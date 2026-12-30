@@ -1498,10 +1498,6 @@ void Settings::setNumberOfLeds(SupportedDevices::DeviceType device, int numberOf
 
 	numberOfLeds = qBound(0, numberOfLeds, static_cast<int>(MaximumNumberOfLeds::AbsoluteMaximum));
 
-	if(getNumberOfLeds(device) == numberOfLeds)
-		//nothing to do
-		return;
-
 	QString key = m_devicesTypeToKeyNumberOfLedsMap.value(device);
 
 	if (key.isEmpty())
@@ -1509,6 +1505,13 @@ void Settings::setNumberOfLeds(SupportedDevices::DeviceType device, int numberOf
 		qCritical() << Q_FUNC_INFO << "Device type not recognized, device ==" << device << "numberOfLeds ==" << numberOfLeds;
 		return;
 	}
+
+	const QVariant rawVal = valueMain(key);
+	bool rawOk = false;
+	const int rawNum = rawVal.toInt(&rawOk);
+	if (rawOk && rawNum == numberOfLeds)
+		//nothing to do
+		return;
 
 	setValueMain(key, numberOfLeds);
 	{
@@ -2555,7 +2558,7 @@ double Settings::getValidLedCoef(int ledIndex, const QString & keyCoef)
 	QString error;
 	if (ok == false){
 		error = QStringLiteral("Error: Convert to double.");
-	} else if (coef < Profile::Led::CoefMin || coef > Profile::Led::CoefMax){
+	} else if (!(coef >= Profile::Led::CoefMin && coef <= Profile::Led::CoefMax)){
 		error = QStringLiteral("Error: outside the valid values (coef < %1 || coef > %2)")
 					.arg(QString::number(Profile::Led::CoefMin), QString::number(Profile::Led::CoefMax));
 	} else {
