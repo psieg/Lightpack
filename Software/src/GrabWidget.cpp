@@ -624,6 +624,8 @@ void GrabWidget::cancelResizeOrMove()
 
 void GrabWidget::hideEvent(QHideEvent *event)
 {
+	if (m_configWidget)
+		m_configWidget->hide();
 	cancelResizeOrMove();
 	QWidget::hideEvent(event);
 }

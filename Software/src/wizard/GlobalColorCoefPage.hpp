@@ -28,6 +28,8 @@
 #define GLOBALCOLORCOEFPAGE_HPP
 
 #include <QList>
+#include <QPointer>
+#include <QScreen>
 #include <QTimer>
 #include "WizardPageUsingDevice.hpp"
 #include "SettingsAwareTrait.hpp"
@@ -42,13 +44,14 @@ class GlobalColorCoefPage : public WizardPageUsingDevice
 	Q_OBJECT
 
 public:
-	explicit GlobalColorCoefPage(bool isInitFromSettings, TransientSettings *ts, QWidget *parent = 0);
+	explicit GlobalColorCoefPage(bool isInitFromSettings, const QSharedPointer<TransientSettings> &ts, QWidget *parent = 0);
 	~GlobalColorCoefPage();
 
 protected:
-	virtual void initializePage();
-	virtual void cleanupPage();
-	virtual bool validatePage();
+	void initializePage() override;
+	void cleanupPage() override;
+	bool validatePage() override;
+	void changeEvent(QEvent *e) override;
 
 private slots:
 	void onCoefValueChanged(int value);
@@ -60,6 +63,7 @@ private:
 	void cleanupMonitors();
 	void addGrabArea(const int id);
 	void cleanupGrabAreas();
+	void updateThemeIcons();
 
 	struct MonitorSettings {
 		int red{ 100 };
@@ -67,7 +71,7 @@ private:
 		int blue{ 100 };
 		int colorTemp{ 6500 };
 
-		const QScreen* screen;
+		QPointer<QScreen> screen;
 	};
 
 	Ui::GlobalColorCoefPage *_ui;

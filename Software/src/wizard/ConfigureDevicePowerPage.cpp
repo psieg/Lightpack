@@ -36,7 +36,7 @@
 
 using namespace SettingsScope;
 
-ConfigureDevicePowerPage::ConfigureDevicePowerPage(bool isInitFromSettings, TransientSettings *ts, QWidget *parent):
+ConfigureDevicePowerPage::ConfigureDevicePowerPage(bool isInitFromSettings, const QSharedPointer<TransientSettings> &ts, QWidget *parent):
 	QWizardPage(parent),
 	SettingsAwareTrait(isInitFromSettings, ts),
 	ui(new Ui::ConfigureDevicePowerPage)
@@ -44,25 +44,30 @@ ConfigureDevicePowerPage::ConfigureDevicePowerPage(bool isInitFromSettings, Tran
 	ui->setupUi(this);
 }
 
+SupportedDevices::DeviceType ConfigureDevicePowerPage::resolveDeviceType() const
+{
+	if (field(QStringLiteral("isLightpack")).toBool())
+		return SupportedDevices::DeviceTypeLightpack;
+	if (field(QStringLiteral("isDrgb")).toBool())
+		return SupportedDevices::DeviceTypeDrgb;
+	if (field(QStringLiteral("isDnrgb")).toBool())
+		return SupportedDevices::DeviceTypeDnrgb;
+	if (field(QStringLiteral("isWarls")).toBool())
+		return SupportedDevices::DeviceTypeWarls;
+	if (field(QStringLiteral("isAdalight")).toBool())
+		return SupportedDevices::DeviceTypeAdalight;
+	if (field(QStringLiteral("isArdulight")).toBool())
+		return SupportedDevices::DeviceTypeArdulight;
+	if (field(QStringLiteral("isVirtual")).toBool())
+		return SupportedDevices::DeviceTypeVirtual;
+	if (field(QStringLiteral("isAlienFx")).toBool())
+		return SupportedDevices::DeviceTypeAlienFx;
+	return SupportedDevices::DefaultDeviceType;
+}
+
 void ConfigureDevicePowerPage::initializePage()
 {
-	SupportedDevices::DeviceType device = SupportedDevices::DefaultDeviceType;
-	if (field(QStringLiteral("isDrgb")).toBool())
-		device = SupportedDevices::DeviceTypeDrgb;
-	else if (field(QStringLiteral("isDnrgb")).toBool())
-		device = SupportedDevices::DeviceTypeDnrgb;
-	else if (field(QStringLiteral("isWarls")).toBool())
-		device = SupportedDevices::DeviceTypeWarls;
-	else if (field(QStringLiteral("isLightpack")).toBool())
-		device = SupportedDevices::DeviceTypeLightpack;
-	else if (field(QStringLiteral("isAdalight")).toBool())
-		device = SupportedDevices::DeviceTypeAdalight;
-	else if (field(QStringLiteral("isArdulight")).toBool())
-		device = SupportedDevices::DeviceTypeArdulight;
-	else if (field(QStringLiteral("isVirtual")).toBool())
-		device = SupportedDevices::DeviceTypeVirtual;
-	else if (field(QStringLiteral("isAlienFx")).toBool())
-		device = SupportedDevices::DeviceTypeAlienFx;
+	const SupportedDevices::DeviceType device = resolveDeviceType();
 
 	ui->sbLedMilliAmps->setValue(Settings::getDeviceLedMilliAmps(device));
 	ui->sbPowerSupplyAmps->setValue(Settings::getDevicePowerSupplyAmps(device));
@@ -71,23 +76,7 @@ void ConfigureDevicePowerPage::initializePage()
 
 bool ConfigureDevicePowerPage::validatePage()
 {
-	SupportedDevices::DeviceType device = SupportedDevices::DefaultDeviceType;
-	if (field(QStringLiteral("isDrgb")).toBool())
-		device = SupportedDevices::DeviceTypeDrgb;
-	else if (field(QStringLiteral("isDnrgb")).toBool())
-		device = SupportedDevices::DeviceTypeDnrgb;
-	else if (field(QStringLiteral("isWarls")).toBool())
-		device = SupportedDevices::DeviceTypeWarls;
-	else if (field(QStringLiteral("isLightpack")).toBool())
-		device = SupportedDevices::DeviceTypeLightpack;
-	else if (field(QStringLiteral("isAdalight")).toBool())
-		device = SupportedDevices::DeviceTypeAdalight;
-	else if (field(QStringLiteral("isArdulight")).toBool())
-		device = SupportedDevices::DeviceTypeArdulight;
-	else if (field(QStringLiteral("isVirtual")).toBool())
-		device = SupportedDevices::DeviceTypeVirtual;
-	else if (field(QStringLiteral("isAlienFx")).toBool())
-		device = SupportedDevices::DeviceTypeAlienFx;
+	const SupportedDevices::DeviceType device = resolveDeviceType();
 
 	const int ledMilliAmps = ui->sbLedMilliAmps->value();
 	const double powerSupplyAmps = ui->sbPowerSupplyAmps->value();
@@ -95,8 +84,10 @@ bool ConfigureDevicePowerPage::validatePage()
 	Settings::setDeviceLedMilliAmps(device, ledMilliAmps);
 	Settings::setDevicePowerSupplyAmps(device, powerSupplyAmps);
 
-	_transSettings->ledDevice->setLedMilliAmps(ledMilliAmps);
-	_transSettings->ledDevice->setPowerSupplyAmps(powerSupplyAmps);
+	if (_transSettings && _transSettings->ledDevice) {
+		_transSettings->ledDevice->setLedMilliAmps(ledMilliAmps);
+		_transSettings->ledDevice->setPowerSupplyAmps(powerSupplyAmps);
+	}
 
 	return true;
 }

@@ -54,6 +54,8 @@ public:
 	explicit Wizard(bool isInitFromSettings, QWidget *parent = 0);
 	~Wizard();
 
+	const QSharedPointer<TransientSettings> &transientSettings() const { return _transSettings; }
+
 public slots:
 
 private:

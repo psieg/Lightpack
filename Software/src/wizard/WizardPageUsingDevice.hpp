@@ -38,7 +38,7 @@ class WizardPageUsingDevice : public QWizardPage, protected SettingsAwareTrait
 	Q_OBJECT
 
 public:
-	explicit WizardPageUsingDevice(bool isInitFromSettings, TransientSettings *ts, QWidget *parent = 0);
+	explicit WizardPageUsingDevice(bool isInitFromSettings, const QSharedPointer<TransientSettings> &ts, QWidget *parent = 0);
 	~WizardPageUsingDevice();
 
 protected slots:

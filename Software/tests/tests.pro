@@ -55,6 +55,7 @@ win32 {
 
 INCLUDEPATH += . \
                ../src \
+               ../src/wizard \
                ../src/hidapi \
                ../alienfx \
                ../hooks \
@@ -105,6 +106,21 @@ HEADERS += \
     ../src/GrabManagerPolicy.hpp \
     ../src/GrabWidget.hpp \
     ../src/GrabConfigWidget.hpp \
+    ../src/wizard/SettingsAwareTrait.hpp \
+    ../src/wizard/WizardThemeHelper.hpp \
+    ../src/wizard/Wizard.hpp \
+    ../src/wizard/WizardPageUsingDevice.hpp \
+    ../src/wizard/MonitorIdForm.hpp \
+    ../src/wizard/AreaDistributor.hpp \
+    ../src/wizard/CustomDistributor.hpp \
+    ../src/wizard/LightpackDiscoveryPage.hpp \
+    ../src/wizard/SelectDevicePage.hpp \
+    ../src/wizard/ConfigureDevicePage.hpp \
+    ../src/wizard/ConfigureUdpDevicePage.hpp \
+    ../src/wizard/ConfigureDevicePowerPage.hpp \
+    ../src/wizard/SelectProfilePage.hpp \
+    ../src/wizard/ZonePlacementPage.hpp \
+    ../src/wizard/GlobalColorCoefPage.hpp \
     ../src/TimeEvaluations.hpp \
     ../src/WindowsPowerThrottling.hpp \
     ../src/SoundVisualizer.hpp \
@@ -127,7 +143,8 @@ HEADERS += \
     WinAPIRecoveryTest.hpp \
     GrabManagerRecoveryTest.hpp \
     HdrToneMappingTest.hpp \
-    WinNightLightParserTest.hpp
+    WinNightLightParserTest.hpp \
+    WizardUiTest.hpp
 
 SOURCES += \
     ../src/ApiServerSetColorTask.cpp \
@@ -149,6 +166,18 @@ SOURCES += \
     ../src/LedDeviceManager.cpp \
     ../src/GrabWidget.cpp \
     ../src/GrabConfigWidget.cpp \
+    ../src/wizard/Wizard.cpp \
+    ../src/wizard/WizardPageUsingDevice.cpp \
+    ../src/wizard/MonitorIdForm.cpp \
+    ../src/wizard/CustomDistributor.cpp \
+    ../src/wizard/LightpackDiscoveryPage.cpp \
+    ../src/wizard/SelectDevicePage.cpp \
+    ../src/wizard/ConfigureDevicePage.cpp \
+    ../src/wizard/ConfigureUdpDevicePage.cpp \
+    ../src/wizard/ConfigureDevicePowerPage.cpp \
+    ../src/wizard/SelectProfilePage.cpp \
+    ../src/wizard/ZonePlacementPage.cpp \
+    ../src/wizard/GlobalColorCoefPage.cpp \
     ../src/TimeEvaluations.cpp \
     ../src/SoundVisualizer.cpp \
     ../src/LiquidColorGenerator.cpp \
@@ -173,11 +202,24 @@ SOURCES += \
     WinAPIRecoveryTest.cpp \
     GrabManagerRecoveryTest.cpp \
     HdrToneMappingTest.cpp \
-    WinNightLightParserTest.cpp
+    WinNightLightParserTest.cpp \
+    WizardUiTest.cpp
 
 FORMS += \
     ../src/GrabWidget.ui \
-    ../src/GrabConfigWidget.ui
+    ../src/GrabConfigWidget.ui \
+    ../src/wizard/Wizard.ui \
+    ../src/wizard/MonitorIdForm.ui \
+    ../src/wizard/LightpackDiscoveryPage.ui \
+    ../src/wizard/SelectDevicePage.ui \
+    ../src/wizard/ConfigureDevicePage.ui \
+    ../src/wizard/ConfigureUdpDevicePage.ui \
+    ../src/wizard/ConfigureDevicePowerPage.ui \
+    ../src/wizard/SelectProfilePage.ui \
+    ../src/wizard/ZonePlacementPage.ui \
+    ../src/wizard/GlobalColorCoefPage.ui
+
+RESOURCES += WizardTestResources.qrc
 
 win32{
     HEADERS += \

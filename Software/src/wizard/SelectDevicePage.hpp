@@ -39,7 +39,7 @@ class SelectDevicePage : public QWizardPage, SettingsAwareTrait
 	Q_OBJECT
 
 public:
-	explicit SelectDevicePage(bool isInitFromSettings, TransientSettings *ts, QWidget *parent = 0);
+	explicit SelectDevicePage(bool isInitFromSettings, const QSharedPointer<TransientSettings> &ts, QWidget *parent = 0);
 	~SelectDevicePage();
 
 	int nextId() const;

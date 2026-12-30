@@ -31,12 +31,18 @@
 #include "LedDeviceDrgb.hpp"
 #include "Settings.hpp"
 
-SelectDevicePage::SelectDevicePage(bool isInitFromSettings, TransientSettings *ts, QWidget *parent):
+SelectDevicePage::SelectDevicePage(bool isInitFromSettings, const QSharedPointer<TransientSettings> &ts, QWidget *parent):
 	QWizardPage(parent),
 	SettingsAwareTrait(isInitFromSettings, ts),
 	ui(new Ui::SelectDevicePage)
 {
 	ui->setupUi(this);
+	registerField(QStringLiteral("isAdalight"), ui->rbAdalight);
+	registerField(QStringLiteral("isArdulight"), ui->rbArdulight);
+	registerField(QStringLiteral("isVirtual"), ui->rbVirtual);
+	registerField(QStringLiteral("isDrgb"), ui->rbDrgb);
+	registerField(QStringLiteral("isDnrgb"), ui->rbDnrgb);
+	registerField(QStringLiteral("isWarls"), ui->rbWarls);
 }
 
 SelectDevicePage::~SelectDevicePage()
@@ -47,23 +53,17 @@ SelectDevicePage::~SelectDevicePage()
 void SelectDevicePage::initializePage()
 {
 	const SupportedDevices::DeviceType deviceType = SettingsScope::Settings::getConnectedDevice();
-	registerField(QStringLiteral("isAdalight"), ui->rbAdalight);
 	if (deviceType == SupportedDevices::DeviceTypeAdalight)
 		ui->rbAdalight->setChecked(true);
-	registerField(QStringLiteral("isArdulight"), ui->rbArdulight);
-	if (deviceType == SupportedDevices::DeviceTypeArdulight)
+	else if (deviceType == SupportedDevices::DeviceTypeArdulight)
 		ui->rbArdulight->setChecked(true);
-	registerField(QStringLiteral("isVirtual"), ui->rbVirtual);
-	if (deviceType == SupportedDevices::DeviceTypeVirtual)
+	else if (deviceType == SupportedDevices::DeviceTypeVirtual)
 		ui->rbVirtual->setChecked(true);
-    registerField(QStringLiteral("isDrgb"), ui->rbDrgb);
-	if (deviceType == SupportedDevices::DeviceTypeDrgb)
+	else if (deviceType == SupportedDevices::DeviceTypeDrgb)
 		ui->rbDrgb->setChecked(true);
-    registerField(QStringLiteral("isDnrgb"), ui->rbDnrgb);
-	if (deviceType == SupportedDevices::DeviceTypeDnrgb)
+	else if (deviceType == SupportedDevices::DeviceTypeDnrgb)
 		ui->rbDnrgb->setChecked(true);
-    registerField(QStringLiteral("isWarls"), ui->rbWarls);
-	if (deviceType == SupportedDevices::DeviceTypeWarls)
+	else if (deviceType == SupportedDevices::DeviceTypeWarls)
 		ui->rbWarls->setChecked(true);
 }
 
@@ -79,6 +79,8 @@ void SelectDevicePage::cleanupPage()
 
 bool SelectDevicePage::validatePage()
 {
+	if (!_transSettings)
+		return false;
 	if (field(QStringLiteral("isVirtual")).toBool()) {
 		_transSettings->ledDevice.reset(new LedDeviceVirtual());
 	}

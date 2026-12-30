@@ -30,7 +30,7 @@
 #include "types.h"
 
 
-WizardPageUsingDevice::WizardPageUsingDevice(bool isInitFromSettings, TransientSettings *ts, QWidget *parent) :
+WizardPageUsingDevice::WizardPageUsingDevice(bool isInitFromSettings, const QSharedPointer<TransientSettings> &ts, QWidget *parent) :
 QWizardPage(parent),
 SettingsAwareTrait(isInitFromSettings, ts)
 {
@@ -42,9 +42,12 @@ WizardPageUsingDevice::~WizardPageUsingDevice()
 
 void WizardPageUsingDevice::resetDeviceSettings()
 {
+	AbstractLedDevice * const ledDevice = device();
+	if (!ledDevice)
+		return;
 
 	QList<WBAdjustment> adjustments;
-	const int numOfLeds = device()->maxLedsCount();
+	const int numOfLeds = ledDevice->maxLedsCount();
 	adjustments.reserve(numOfLeds);
 
 	for (int led = 0; led < numOfLeds; ++led) {
@@ -55,23 +58,25 @@ void WizardPageUsingDevice::resetDeviceSettings()
 		adjustments.append(wba);
 	}
 
-	device()->updateWBAdjustments(adjustments);
-	device()->updateLedEnabled(QList<bool>(), false);
-	device()->setBrightness(SettingsScope::Profile::Device::BrightnessDefault);
-	device()->setSmoothSlowdown(SettingsScope::Profile::Device::SmoothDefault);
-	device()->setGamma(SettingsScope::Profile::Device::GammaDefault);
-	device()->setMinimumLuminosityThresholdEnabled(false);
-
-
+	ledDevice->updateWBAdjustments(adjustments);
+	ledDevice->updateLedEnabled(QList<bool>(), false);
+	ledDevice->setBrightness(SettingsScope::Profile::Device::BrightnessDefault);
+	ledDevice->setSmoothSlowdown(SettingsScope::Profile::Device::SmoothDefault);
+	ledDevice->setGamma(SettingsScope::Profile::Device::GammaDefault);
+	ledDevice->setMinimumLuminosityThresholdEnabled(false);
 }
 
 AbstractLedDevice * WizardPageUsingDevice::device()
 {
-	return _transSettings->ledDevice.data();
+	return _transSettings ? _transSettings->ledDevice.data() : nullptr;
 }
 
 void WizardPageUsingDevice::turnLightOn(int id)
 {
+	AbstractLedDevice * const ledDevice = device();
+	if (!ledDevice)
+		return;
+
 	QList<QRgb> lights;
 	lights.reserve(_transSettings->ledCount);
 	for (int i = 0; i < _transSettings->ledCount; i++)
@@ -81,32 +86,40 @@ void WizardPageUsingDevice::turnLightOn(int id)
 		else
 			lights.append(0);
 	}
-	device()->setColors(lights);
+	ledDevice->setColors(lights);
 }
 
 void WizardPageUsingDevice::turnLightsOn(QRgb color)
 {
+	AbstractLedDevice * const ledDevice = device();
+	if (!ledDevice)
+		return;
+
 	QList<QRgb> lights;
 	lights.reserve(_transSettings->ledCount);
 	for (int i = 0; i < _transSettings->ledCount; i++)
 	{
-		if (_transSettings->zoneEnabled[i])
+		if (_transSettings->zoneEnabled.value(i, false))
 			lights.append(color);
 		else
 			lights.append(0);
 	}
-	device()->setColors(lights);
+	ledDevice->setColors(lights);
 }
 
 void WizardPageUsingDevice::turnLightsOff()
 {
+	AbstractLedDevice * const ledDevice = device();
+	if (!ledDevice)
+		return;
+
 	QList<QRgb> lights;
 	lights.reserve(_transSettings->ledCount);
 	for (int i = 0; i < _transSettings->ledCount; i++)
 	{
 		lights.append(0);
 	}
-	device()->setColors(lights);
+	ledDevice->setColors(lights);
 }
 
 void WizardPageUsingDevice::turnLightsOff(int value)

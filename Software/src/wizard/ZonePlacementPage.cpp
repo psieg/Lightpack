@@ -24,8 +24,13 @@
  *
  */
 
+#include <QEvent>
+#include <QShowEvent>
+#include <QSignalBlocker>
+#include <algorithm>
 #include "ZonePlacementPage.hpp"
 #include "ui_ZonePlacementPage.h"
+#include "WizardThemeHelper.hpp"
 #include "AbstractLedDevice.hpp"
 #include "Settings.hpp"
 #include "CustomDistributor.hpp"
@@ -34,27 +39,74 @@
 #include "MonitorIdForm.hpp"
 
 
-ZonePlacementPage::ZonePlacementPage(bool isInitFromSettings, TransientSettings *ts, QWidget *parent):
+ZonePlacementPage::ZonePlacementPage(bool isInitFromSettings, const QSharedPointer<TransientSettings> &ts, QWidget *parent):
 	WizardPageUsingDevice(isInitFromSettings, ts, parent),
 	_ui(new Ui::ZonePlacementPage)
 {
 	_ui->setupUi(this);
 	_ledNumberUpdate.setSingleShot(true);
+	updateThemeIcons();
 }
 
 ZonePlacementPage::~ZonePlacementPage()
 {
+	cleanupPage();
 	delete _ui;
+	_ui = nullptr;
+}
+
+void ZonePlacementPage::changeEvent(QEvent *e)
+{
+	WizardPageUsingDevice::changeEvent(e);
+	switch (e->type()) {
+	case QEvent::LanguageChange:
+		if (_ui)
+			_ui->retranslateUi(this);
+		updateThemeIcons();
+		break;
+	case QEvent::PaletteChange:
+	case QEvent::ApplicationPaletteChange:
+		updateThemeIcons();
+		for (MonitorIdForm* const monitorId : _monitorForms) {
+			if (monitorId)
+				monitorId->setBackgroundColor(palette().color(QPalette::Window));
+		}
+		break;
+	default:
+		break;
+	}
+}
+
+void ZonePlacementPage::showEvent(QShowEvent *e)
+{
+	WizardPageUsingDevice::showEvent(e);
+	if (_overlaysHidden)
+		showOverlays();
+}
+
+void ZonePlacementPage::updateThemeIcons()
+{
+	if (!_ui)
+		return;
+	_ui->label_8->setText(WizardThemeHelper::adaptSettingsIconInHtml(_ui->label_8->text(), palette()));
 }
 
 void ZonePlacementPage::initializePage()
 {
 	using namespace SettingsScope;
 
+	cleanupPage();
+
+	if (!device() || !_transSettings)
+		return;
+
 	int i = 0;
-	for (const QScreen* const screen : QGuiApplication::screens()) {
+	const QColor monitorBgColor = palette().color(QPalette::Window);
+	for (QScreen* const screen : QGuiApplication::screens()) {
+		if (!screen)
+			continue;
 		const QString& displayName = QStringLiteral("Display %1").arg(QString::number(i + 1));
-		MonitorIdForm* const monitorIdForm = new MonitorIdForm(displayName, screen->geometry());
+		MonitorIdForm* const monitorIdForm = new MonitorIdForm(displayName, screen->geometry(), Qt::gray, monitorBgColor);
 		monitorIdForm->show();
 		_monitorForms.append(monitorIdForm);
 
@@ -66,7 +118,9 @@ void ZonePlacementPage::initializePage()
 		++i;
 	}
 	this->activateWindow();
-	_monitorForms[_ui->cbMonitorSelect->currentIndex()]->setActive(true);
+	const int currentIdx = _ui->cbMonitorSelect->currentIndex();
+	if (currentIdx >= 0 && currentIdx < _monitorForms.size())
+		_monitorForms[currentIdx]->setActive(true);
 	resetNewAreaRect();
 
 	device()->setSmoothSlowdown(70);
@@ -82,37 +136,45 @@ void ZonePlacementPage::initializePage()
 	connect(_ui->sbTopLeds, qOverload<int>(&QSpinBox::valueChanged), this, &ZonePlacementPage::onTopLeds_valueChanged);
 	connect(_ui->sbSideLeds, qOverload<int>(&QSpinBox::valueChanged), this, &ZonePlacementPage::onSideLeds_valueChanged);
 
-	_ui->sbNumberOfLeds->setMaximum(device()->maxLedsCount());
-	_ui->sbStartingLed->setMaximum(device()->maxLedsCount() - 1);
-	_ui->sbNumberOfLeds->blockSignals(true);
+	{
+		const QSignalBlocker numLedsBlocker(_ui->sbNumberOfLeds);
+		_ui->sbNumberOfLeds->setMaximum(device()->maxLedsCount());
+		_ui->sbStartingLed->setMaximum(std::max(1, device()->maxLedsCount() - 1));
 
-	int monitorLedCount = 0;
-	if (_isInitFromSettings) {
-		const int ledCount = Settings::getNumberOfLeds(Settings::getConnectedDevice());
-		_transSettings->ledCount = ledCount;
-		_zonePool.reserve(_transSettings->ledCount);
-		for (MonitorSettings& settings : _screens) {
-			int startingLed = -1;
-			for (int i = 0; i < ledCount; i++) {
-				const QRect areaGeometry(Settings::getLedPosition(i), Settings::getLedSize(i));
-				if (settings.screen->geometry().contains(areaGeometry.center())) {
-					addGrabArea(settings.grabAreas, i, areaGeometry, Settings::isLedEnabled(i));
-					startingLed = startingLed < 0 ? i : std::min(i, startingLed);
+		int monitorLedCount = 0;
+		if (_isInitFromSettings) {
+			const int ledCount = Settings::getNumberOfLeds(Settings::getConnectedDevice());
+			_transSettings->ledCount = ledCount;
+			_zonePool.reserve(_transSettings->ledCount);
+			for (MonitorSettings& settings : _screens) {
+				if (!settings.screen)
+					continue;
+				const QRect screenGeom = settings.screen->geometry();
+				int startingLed = -1;
+				for (int led = 0; led < ledCount; led++) {
+					const QRect areaGeometry(Settings::getLedPosition(led), Settings::getLedSize(led));
+					if (screenGeom.contains(areaGeometry.center())) {
+						addGrabArea(settings.grabAreas, led, areaGeometry, Settings::isLedEnabled(led));
+						startingLed = startingLed < 0 ? led : std::min(led, startingLed);
+					}
 				}
+				settings.startingLed = startingLed;
 			}
-			settings.startingLed = startingLed;
-		}
-		monitorLedCount = _screens[_ui->cbMonitorSelect->currentIndex()].grabAreas.count();
-		if (monitorLedCount == 0)
+			const auto it = _screens.constFind(currentIdx);
+			if (it != _screens.constEnd()) {
+				monitorLedCount = it.value().grabAreas.count();
+				_ui->sbStartingLed->setValue(it.value().startingLed + 1);
+			}
+			if (monitorLedCount == 0)
+				monitorLedCount = device()->defaultLedsCount();
+			_ui->sbNumberOfLeds->setValue(monitorLedCount);
+		} else {
 			monitorLedCount = device()->defaultLedsCount();
-		_ui->sbStartingLed->setValue(_screens[_ui->cbMonitorSelect->currentIndex()].startingLed + 1);
-	} else {
-		monitorLedCount = device()->defaultLedsCount();
-		_transSettings->ledCount = device()->defaultLedsCount();
-		onAndromeda_clicked();
+			_transSettings->ledCount = monitorLedCount;
+			_ui->sbNumberOfLeds->setValue(monitorLedCount);
+			onAndromeda_clicked();
+		}
 	}
-	_ui->sbNumberOfLeds->setValue(monitorLedCount);
-	_ui->sbNumberOfLeds->blockSignals(false);
 	resetDeviceSettings();
 	turnLightsOff();
 	checkZoneIssues();
@@ -122,9 +184,62 @@ void ZonePlacementPage::initializePage()
 
 void ZonePlacementPage::cleanupPage()
 {
+	_overlaysHidden = false;
+	_ledNumberUpdate.stop();
+	disconnect(&_ledNumberUpdate, &QTimer::timeout, this, &ZonePlacementPage::onNumberOfLeds_timeout);
+	if (_ui) {
+		disconnect(_ui->pbAndromeda, &QPushButton::clicked, this, &ZonePlacementPage::onAndromeda_clicked);
+		disconnect(_ui->pbCassiopeia, &QPushButton::clicked, this, &ZonePlacementPage::onCassiopeia_clicked);
+		disconnect(_ui->pbPegasus, &QPushButton::clicked, this, &ZonePlacementPage::onPegasus_clicked);
+		disconnect(_ui->pbApply, &QPushButton::clicked, this, &ZonePlacementPage::onApply_clicked);
+		disconnect(_ui->pbClearDisplay, &QPushButton::clicked, this, &ZonePlacementPage::onClearDisplay_clicked);
+		disconnect(_ui->cbMonitorSelect, qOverload<int>(&QComboBox::currentIndexChanged), this, &ZonePlacementPage::onMonitor_currentIndexChanged);
+		disconnect(_ui->sbNumberOfLeds, qOverload<int>(&QSpinBox::valueChanged), this, &ZonePlacementPage::onNumberOfLeds_valueChanged);
+		disconnect(_ui->sbTopLeds, qOverload<int>(&QSpinBox::valueChanged), this, &ZonePlacementPage::onTopLeds_valueChanged);
+		disconnect(_ui->sbSideLeds, qOverload<int>(&QSpinBox::valueChanged), this, &ZonePlacementPage::onSideLeds_valueChanged);
+
+		const QSignalBlocker comboBlocker(_ui->cbMonitorSelect);
+		_ui->cbMonitorSelect->clear();
+	}
 	qDeleteAll(_zonePool);
+	_zonePool.clear();
 	cleanupGrabAreas();
+	_screens.clear();
 	cleanupMonitors();
+}
+
+void ZonePlacementPage::hideOverlays()
+{
+	_ledNumberUpdate.stop();
+	for (MonitorIdForm* const monitorId : _monitorForms) {
+		if (monitorId)
+			monitorId->hide();
+	}
+	for (MonitorSettings& settings : _screens) {
+		for (GrabWidget* const grabArea : settings.grabAreas) {
+			if (grabArea)
+				grabArea->hide();
+		}
+	}
+	_overlaysHidden = true;
+}
+
+void ZonePlacementPage::showOverlays()
+{
+	_overlaysHidden = false;
+	for (auto it = _screens.begin(); it != _screens.end(); ++it) {
+		if (!it.value().screen)
+			continue;
+		const int idx = it.key();
+		if (idx >= 0 && idx < _monitorForms.size() && _monitorForms[idx])
+			_monitorForms[idx]->show();
+		for (GrabWidget* const grabArea : it.value().grabAreas) {
+			if (grabArea)
+				grabArea->show();
+		}
+	}
+	this->activateWindow();
+	turnLightsOff();
 }
 
 void ZonePlacementPage::cleanupMonitors()
@@ -214,6 +329,14 @@ bool ZonePlacementPage::checkZoneIssues()
 
 bool ZonePlacementPage::validatePage()
 {
+	if (!_transSettings)
+		return false;
+
+	if (_ledNumberUpdate.isActive()) {
+		_ledNumberUpdate.stop();
+		onNumberOfLeds_timeout();
+	}
+
 	if (!checkZoneIssues())
 		return false;
 
@@ -230,7 +353,7 @@ bool ZonePlacementPage::validatePage()
 		}
 	}
 
-	cleanupPage();
+	hideOverlays();
 	return true;
 }
 
@@ -245,7 +368,10 @@ void ZonePlacementPage::resetNewAreaRect()
 
 void ZonePlacementPage::distributeAreas(AreaDistributor *distributor, bool invertIds, int idOffset)
 {
-	QList<GrabWidget*>& grabAreas = _screens[_ui->cbMonitorSelect->currentIndex()].grabAreas;
+	auto it = _screens.find(_ui->cbMonitorSelect->currentIndex());
+	if (it == _screens.end())
+		return;
+	QList<GrabWidget*>& grabAreas = it.value().grabAreas;
 	const int startId = _ui->sbStartingLed->value() - 1;
 
 	for (GrabWidget* const widget : grabAreas)
@@ -298,14 +424,29 @@ void ZonePlacementPage::addGrabArea(QList<GrabWidget*>& list, int id, const QRec
 
 void ZonePlacementPage::removeLastGrabArea()
 {
-	QList<GrabWidget*>& grabAreas = _screens[_ui->cbMonitorSelect->currentIndex()].grabAreas;
+	auto it = _screens.find(_ui->cbMonitorSelect->currentIndex());
+	if (it == _screens.end() || it.value().grabAreas.isEmpty())
+		return;
+	QList<GrabWidget*>& grabAreas = it.value().grabAreas;
 	_zonePool.append(grabAreas.takeLast());
 	_zonePool.last()->hide();
 }
 
 QRect ZonePlacementPage::screenRect() const
 {
-	QRect screen = QGuiApplication::screens().value(_ui->cbMonitorSelect->currentIndex(), QGuiApplication::primaryScreen())->geometry();
+	const int idx = _ui->cbMonitorSelect->currentIndex();
+	const QScreen *s = nullptr;
+	const auto it = _screens.constFind(idx);
+	if (it != _screens.constEnd()) {
+		if (!it.value().screen)
+			return QRect();
+		s = it.value().screen.data();
+	} else {
+		s = QGuiApplication::screens().value(idx, QGuiApplication::primaryScreen());
+	}
+	if (!s)
+		return QRect();
+	QRect screen = s->geometry();
 	const int topMargin = std::floor(screen.height() * _ui->doubleSpinBox_topMargin->value() / 100.0);
 	const int sideMargin = std::floor(screen.width() * _ui->doubleSpinBox_sideMargin->value() / 100.0);
 	const int bottomMargin = std::floor(screen.height() * _ui->doubleSpinBox_bottomMargin->value() / 100.0);
@@ -316,14 +457,18 @@ QRect ZonePlacementPage::screenRect() const
 
 void ZonePlacementPage::onAndromeda_clicked()
 {
+	auto it = _screens.find(_ui->cbMonitorSelect->currentIndex());
 	const QRect screen = screenRect();
+	const int numLeds = _ui->sbNumberOfLeds->value();
+	if (it == _screens.end() || screen.isEmpty() || numLeds <= 0)
+		return;
 	const int bottomWidth = screen.width() * (1.0 - _ui->sbStandWidth->value() / 100.0);
 	const int perimeter = screen.width() + screen.height() * 2 + bottomWidth;
-	const int ledSize = perimeter / _ui->sbNumberOfLeds->value();
+	const int ledSize = std::max(1, perimeter / numLeds);
 
 	const int bottomLeds = ((bottomWidth / ledSize) + 1) & ~1;//round up / down to next even number
 	const int sideLeds = screen.height() / ledSize;
-	const int topLeds = _ui->sbNumberOfLeds->value() - bottomLeds - sideLeds * 2;
+	const int topLeds = numLeds - bottomLeds - sideLeds * 2;
 	CustomDistributor custom(
 		screen,
 		topLeds,
@@ -339,17 +484,20 @@ void ZonePlacementPage::onAndromeda_clicked()
 	_ui->sbSideLeds->setValue(sideLeds);
 	_ui->sbBottomLeds->setValue(bottomLeds);
 
-	MonitorSettings& settings = _screens[_ui->cbMonitorSelect->currentIndex()];
-	saveMonitorSettings(settings);
+	saveMonitorSettings(it.value());
 }
 
 void ZonePlacementPage::onCassiopeia_clicked()
 {
+	auto it = _screens.find(_ui->cbMonitorSelect->currentIndex());
 	const QRect screen = screenRect();
+	const int numLeds = _ui->sbNumberOfLeds->value();
+	if (it == _screens.end() || screen.isEmpty() || numLeds <= 0)
+		return;
 	const int perimeter = screen.width() + screen.height() * 2;
-	const int ledSize = perimeter / _ui->sbNumberOfLeds->value();
+	const int ledSize = std::max(1, perimeter / numLeds);
 	const int sideLeds = screen.height() / ledSize;
-	const int topLeds = _ui->sbNumberOfLeds->value() - sideLeds * 2;
+	const int topLeds = numLeds - sideLeds * 2;
 	CustomDistributor custom(
 		screen,
 		topLeds,
@@ -365,13 +513,15 @@ void ZonePlacementPage::onCassiopeia_clicked()
 	_ui->sbSideLeds->setValue(sideLeds);
 	_ui->sbBottomLeds->setValue(0);
 
-	MonitorSettings& settings = _screens[_ui->cbMonitorSelect->currentIndex()];
-	saveMonitorSettings(settings);
+	saveMonitorSettings(it.value());
 }
 
 void ZonePlacementPage::onPegasus_clicked()
 {
+	auto it = _screens.find(_ui->cbMonitorSelect->currentIndex());
 	const QRect screen = screenRect();
+	if (it == _screens.end() || screen.isEmpty())
+		return;
 	const int sideLeds = _ui->sbNumberOfLeds->value() / 2;
 	CustomDistributor custom(
 		screen,
@@ -388,14 +538,16 @@ void ZonePlacementPage::onPegasus_clicked()
 	_ui->sbSideLeds->setValue(sideLeds);
 	_ui->sbBottomLeds->setValue(0);
 
-	MonitorSettings& settings = _screens[_ui->cbMonitorSelect->currentIndex()];
-	saveMonitorSettings(settings);
+	saveMonitorSettings(it.value());
 }
 
 
 void ZonePlacementPage::onApply_clicked()
 {
+	auto it = _screens.find(_ui->cbMonitorSelect->currentIndex());
 	const QRect screen = screenRect();
+	if (it == _screens.end() || screen.isEmpty())
+		return;
 	CustomDistributor custom(
 		screen,
 		_ui->sbTopLeds->value(),
@@ -408,16 +560,20 @@ void ZonePlacementPage::onApply_clicked()
 
 	distributeAreas(&custom, _ui->cbInvertOrder->isChecked(), _ui->sbNumberingOffset->value());
 
-	MonitorSettings& settings = _screens[_ui->cbMonitorSelect->currentIndex()];
+	MonitorSettings& settings = it.value();
 	_ui->sbNumberOfLeds->setValue(settings.grabAreas.size());
 	saveMonitorSettings(settings);
 }
 
 void ZonePlacementPage::onNumberOfLeds_timeout()
 {
+	auto it = _screens.find(_ui->cbMonitorSelect->currentIndex());
+	if (it == _screens.end())
+		return;
+
 	const int numOfLed = _ui->sbNumberOfLeds->value();
 
-	QList<GrabWidget*>& grabAreas = _screens[_ui->cbMonitorSelect->currentIndex()].grabAreas;
+	QList<GrabWidget*>& grabAreas = it.value().grabAreas;
 	while (numOfLed < grabAreas.size())
 		removeLastGrabArea();
 
@@ -456,13 +612,17 @@ void ZonePlacementPage::onNumberOfLeds_valueChanged(int numOfLed)
 void ZonePlacementPage::onTopLeds_valueChanged(int numOfLed)
 {
 	_ui->sbBottomLeds->setValue(_ui->sbNumberOfLeds->value() - numOfLed - _ui->sbSideLeds->value() * 2);
-	_screens[_ui->cbMonitorSelect->currentIndex()].topLeds = numOfLed;
+	auto it = _screens.find(_ui->cbMonitorSelect->currentIndex());
+	if (it != _screens.end())
+		it.value().topLeds = numOfLed;
 }
 
 void ZonePlacementPage::onSideLeds_valueChanged(int numOfLed)
 {
 	_ui->sbBottomLeds->setValue(_ui->sbNumberOfLeds->value() - _ui->sbTopLeds->value() - numOfLed * 2);
-	_screens[_ui->cbMonitorSelect->currentIndex()].sideLeds = numOfLed;
+	auto it = _screens.find(_ui->cbMonitorSelect->currentIndex());
+	if (it != _screens.end())
+		it.value().sideLeds = numOfLed;
 }
 
 void ZonePlacementPage::onMonitor_currentIndexChanged(int idx)
@@ -473,11 +633,16 @@ void ZonePlacementPage::onMonitor_currentIndexChanged(int idx)
 
 	resetNewAreaRect();
 
-	const MonitorSettings& settings = _screens[idx];
+	const auto it = _screens.constFind(idx);
+	if (it == _screens.constEnd())
+		return;
+
+	const MonitorSettings& settings = it.value();
 	_ui->sbStartingLed->setValue(settings.startingLed + 1);
 	_ui->sbNumberOfLeds->blockSignals(true);
 	const int ledCount = settings.grabAreas.count();
-	_ui->sbNumberOfLeds->setValue(ledCount > 0 ? ledCount : device()->defaultLedsCount());
+	const int defaultLedCount = device() ? device()->defaultLedsCount() : 0;
+	_ui->sbNumberOfLeds->setValue(ledCount > 0 ? ledCount : defaultLedCount);
 	_ui->sbNumberOfLeds->blockSignals(false);
 	_ui->sbTopLeds->setValue(settings.topLeds);
 	_ui->sbSideLeds->setValue(settings.sideLeds);

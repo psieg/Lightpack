@@ -36,12 +36,15 @@
 
 using namespace SettingsScope;
 
-ConfigureUdpDevicePage::ConfigureUdpDevicePage(bool isInitFromSettings, TransientSettings *ts, QWidget *parent):
+ConfigureUdpDevicePage::ConfigureUdpDevicePage(bool isInitFromSettings, const QSharedPointer<TransientSettings> &ts, QWidget *parent):
 	QWizardPage(parent),
 	SettingsAwareTrait(isInitFromSettings, ts),
 	ui(new Ui::ConfigureUdpDevicePage)
 {
 	ui->setupUi(this);
+	registerField(QStringLiteral("address"), ui->leAddress);
+	registerField(QStringLiteral("port"), ui->lePort);
+	registerField(QStringLiteral("timeout"), ui->sbTimeout);
 }
 
 void ConfigureUdpDevicePage::initializePage()
@@ -72,21 +75,20 @@ void ConfigureUdpDevicePage::initializePage()
 		ui->lePort->setText(currentPort);
 	if (currentTimeout != 0)
 		ui->sbTimeout->setValue(currentTimeout);
-
-	registerField(QStringLiteral("address"), ui->leAddress);
-	registerField(QStringLiteral("port"), ui->lePort);
-	registerField(QStringLiteral("timeout"), ui->sbTimeout);
 }
 
 void ConfigureUdpDevicePage::cleanupPage()
 {
-	setField(QStringLiteral("address"), "");
-	setField(QStringLiteral("port"), "");
-	setField(QStringLiteral("timeout"), "");
+	setField(QStringLiteral("address"), QString());
+	setField(QStringLiteral("port"), QString());
+	setField(QStringLiteral("timeout"), ui->sbTimeout->maximum());
 }
 
 bool ConfigureUdpDevicePage::validatePage()
 {
+	if (!_transSettings)
+		return false;
+
 	QString address = field(QStringLiteral("address")).toString();
 	QString port = field(QStringLiteral("port")).toString();
 	int timeout = field(QStringLiteral("timeout")).toInt();
@@ -105,6 +107,8 @@ bool ConfigureUdpDevicePage::validatePage()
 		qCritical() << "couldn't create LedDevice, unexpected state, device is not selected or device is not configurable";
 		return false;
 	}
+	if (!_transSettings->ledDevice)
+		return false;
 	_transSettings->ledDevice->open();
 
 	return true;

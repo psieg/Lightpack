@@ -27,6 +27,8 @@
 #ifndef ZONECONFIGURATION_HPP
 #define ZONECONFIGURATION_HPP
 
+#include <QPointer>
+#include <QScreen>
 #include <QTimer>
 #include "WizardPageUsingDevice.hpp"
 #include "SettingsAwareTrait.hpp"
@@ -47,13 +49,15 @@ class ZonePlacementPage : public WizardPageUsingDevice
 	Q_OBJECT
 
 public:
-	explicit ZonePlacementPage(bool isInitFromSettings, TransientSettings *ts, QWidget *parent = 0);
+	explicit ZonePlacementPage(bool isInitFromSettings, const QSharedPointer<TransientSettings> &ts, QWidget *parent = 0);
 	~ZonePlacementPage();
 
 protected:
-	void initializePage();
-	void cleanupPage();
-	bool validatePage();
+	void initializePage() override;
+	void cleanupPage() override;
+	bool validatePage() override;
+	void changeEvent(QEvent *e) override;
+	void showEvent(QShowEvent *e) override;
 
 private slots:
 	void onAndromeda_clicked();
@@ -72,10 +76,13 @@ private:
 	void removeLastGrabArea();
 	void cleanupGrabAreas(int idx = -1);
 	void cleanupMonitors();
+	void hideOverlays();
+	void showOverlays();
 	void distributeAreas(AreaDistributor *distributor, bool invertIds = false, int idOffset = 0);
 	void resetNewAreaRect();
 	bool checkZoneIssues();
 	QRect screenRect() const;
+	void updateThemeIcons();
 
 	Ui::ZonePlacementPage *_ui;
 	QRect _newAreaRect;
@@ -97,7 +104,7 @@ private:
 		bool invertOrder{ false };
 
 		QList<GrabWidget*> grabAreas;
-		const QScreen* screen;
+		QPointer<QScreen> screen;
 
 		int startingLed{ 0 };
 	};
@@ -106,6 +113,7 @@ private:
 	QMap<int, MonitorSettings> _screens;
 	QList<GrabWidget*> _zonePool;
 	QTimer _ledNumberUpdate;
+	bool _overlaysHidden{ false };
 };
 
 #endif // ZONECONFIGURATION_HPP

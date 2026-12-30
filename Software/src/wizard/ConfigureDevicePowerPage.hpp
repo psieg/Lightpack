@@ -29,6 +29,7 @@
 
 #include <QWizardPage>
 #include "SettingsAwareTrait.hpp"
+#include "enums.hpp"
 
 namespace Ui {
 class ConfigureDevicePowerPage;
@@ -39,14 +40,16 @@ class ConfigureDevicePowerPage : public QWizardPage, SettingsAwareTrait
 	Q_OBJECT
 
 public:
-	explicit ConfigureDevicePowerPage(bool isInitFromSettings, TransientSettings *ts, QWidget *parent = 0);
+	explicit ConfigureDevicePowerPage(bool isInitFromSettings, const QSharedPointer<TransientSettings> &ts, QWidget *parent = 0);
 	~ConfigureDevicePowerPage();
 
 protected:
-	void initializePage();
-	bool validatePage();
+	void initializePage() override;
+	bool validatePage() override;
 
 private:
+	SupportedDevices::DeviceType resolveDeviceType() const;
+
 	Ui::ConfigureDevicePowerPage*ui;
 };
 

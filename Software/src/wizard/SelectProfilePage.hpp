@@ -39,18 +39,22 @@ class SelectProfilePage : public QWizardPage, SettingsAwareTrait
 	Q_OBJECT
 
 public:
-	explicit SelectProfilePage(bool isInitFromSettings, TransientSettings *ts, QWidget *parent = 0);
+	explicit SelectProfilePage(bool isInitFromSettings, const QSharedPointer<TransientSettings> &ts, QWidget *parent = 0);
 	~SelectProfilePage();
 
 protected:
-	void initializePage();
-	bool validatePage();
+	void initializePage() override;
+	void cleanupPage() override;
+	bool validatePage() override;
+	void changeEvent(QEvent *e) override;
 
 private slots:
 	void onAddProfile_clicked();
 	void profileRename();
 
 private:
+	void updateThemeIcons();
+
 	Ui::SelectProfilePage *ui;
 };
 
