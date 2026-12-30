@@ -1496,6 +1496,8 @@ void Settings::setNumberOfLeds(SupportedDevices::DeviceType device, int numberOf
 {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO;
 
+	numberOfLeds = qBound(0, numberOfLeds, static_cast<int>(MaximumNumberOfLeds::AbsoluteMaximum));
+
 	if(getNumberOfLeds(device) == numberOfLeds)
 		//nothing to do
 		return;
@@ -2308,7 +2310,7 @@ QList<WBAdjustment> Settings::getLedCoefs()
 		const QString fullKey = QStringLiteral("%1%2/%3").arg(Profile::Key::Led::Prefix, QString::number(ledIndex + 1), keyCoef);
 		bool ok = false;
 		const double coef = m_currentProfile->value(fullKey).toDouble(&ok);
-		if (!ok || coef < Profile::Led::CoefMin || coef > Profile::Led::CoefMax)
+		if (!ok || !(coef >= Profile::Led::CoefMin && coef <= Profile::Led::CoefMax))
 			return Profile::Led::CoefDefault;
 		return coef;
 	};

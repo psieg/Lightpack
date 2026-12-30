@@ -20,8 +20,7 @@ LightpackPluginInterface::LightpackPluginInterface(QObject *parent) :
 	m_smooth = SettingsScope::Profile::Device::SmoothDefault;
 	m_persistOnUnlock = false;
 
-	const int configuredLeds = Settings::getNumberOfLeds(Settings::getConnectedDevice());
-	initColors(configuredLeds > 0 ? configuredLeds : MaximumNumberOfLeds::Default);
+	initColors(Settings::getNumberOfLeds(Settings::getConnectedDevice()));
 	m_timerLock = new QTimer(this);
 	using namespace std::chrono_literals;
 	m_timerLock->start(5s); // check in 5000 ms
@@ -98,10 +97,14 @@ Plugin* LightpackPluginInterface::findSessionKey(const QString& sessionKey)
 
 void LightpackPluginInterface::initColors(int numberOfLeds)
 {
-	DEBUG_LOW_LEVEL << Q_FUNC_INFO << numberOfLeds;
+	const int clampedLeds = qBound(0, numberOfLeds, static_cast<int>(MaximumNumberOfLeds::AbsoluteMaximum));
+	DEBUG_LOW_LEVEL << Q_FUNC_INFO << clampedLeds;
+	QMutexLocker locker(&m_colorsMutex);
 	m_curColors.clear();
 	m_setColors.clear();
-	for (int i = 0; i < numberOfLeds; i++)
+	m_curColors.reserve(clampedLeds);
+	m_setColors.reserve(clampedLeds);
+	for (int i = 0; i < clampedLeds; i++)
 	{
 		m_setColors << 0;
 		m_curColors << 0;
@@ -162,6 +165,7 @@ void LightpackPluginInterface::refreshScreenRect(QRect rect)
 void LightpackPluginInterface::updateColorsCache(const QList<QRgb> & colors)
 {
 	DEBUG_HIGH_LEVEL << Q_FUNC_INFO;
+	QMutexLocker locker(&m_colorsMutex);
 	m_curColors = colors;
 }
 
@@ -327,13 +331,18 @@ bool LightpackPluginInterface::SetColors(const QString& sessionKey, int r, int g
 {
 	if (lockSessionKeys.isEmpty()) return false;
 	if (lockSessionKeys[0]!=sessionKey) return false;
-		lockAlive = true;
-	for (int i = 0; i < m_setColors.size(); i++)
+	lockAlive = true;
+	QList<QRgb> colorsToEmit;
 	{
+		QMutexLocker locker(&m_colorsMutex);
+		for (int i = 0; i < m_setColors.size(); i++)
+		{
 			m_setColors[i] = qRgb(r,g,b);
+		}
+		m_curColors = m_setColors;
+		colorsToEmit = m_setColors;
 	}
-	m_curColors = m_setColors;
-	emit updateLedsColors(m_setColors);
+	emit updateLedsColors(colorsToEmit);
 	return true;
 }
 
@@ -342,13 +351,18 @@ bool LightpackPluginInterface::SetFrame(const QString& sessionKey, QList<QColor>
 	if (lockSessionKeys.isEmpty()) return false;
 	if (lockSessionKeys[0]!=sessionKey) return false;
 	lockAlive = true;
-	int availSize = colors.size() < m_setColors.size() ? colors.size() : m_setColors.size();
-	for (int i = 0; i < availSize; i++)
+	QList<QRgb> colorsToEmit;
 	{
+		QMutexLocker locker(&m_colorsMutex);
+		int availSize = colors.size() < m_setColors.size() ? colors.size() : m_setColors.size();
+		for (int i = 0; i < availSize; i++)
+		{
 			m_setColors[i] = colors[i].rgb();
+		}
+		m_curColors = m_setColors;
+		colorsToEmit = m_setColors;
 	}
-	m_curColors = m_setColors;
-	emit updateLedsColors(m_setColors);
+	emit updateLedsColors(colorsToEmit);
 	return true;
 }
 
@@ -358,10 +372,15 @@ bool LightpackPluginInterface::SetColor(const QString& sessionKey, int ind,int r
 	if (lockSessionKeys.isEmpty()) return false;
 	if (lockSessionKeys[0]!=sessionKey) return false;
 	lockAlive = true;
-	if (ind < 0 || ind >= m_setColors.size()) return false;
-	m_setColors[ind] = qRgb(r,g,b);
-	m_curColors = m_setColors;
-	emit updateLedsColors(m_setColors);
+	QList<QRgb> colorsToEmit;
+	{
+		QMutexLocker locker(&m_colorsMutex);
+		if (ind < 0 || ind >= m_setColors.size()) return false;
+		m_setColors[ind] = qRgb(r,g,b);
+		m_curColors = m_setColors;
+		colorsToEmit = m_setColors;
+	}
+	emit updateLedsColors(colorsToEmit);
 	return true;
 }
 
@@ -653,6 +672,7 @@ QList<QRect> LightpackPluginInterface::GetLeds()
 
 QList<QRgb> LightpackPluginInterface::GetColors()
 {
+	QMutexLocker locker(&m_colorsMutex);
 	return m_curColors;
 }
 

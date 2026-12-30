@@ -155,9 +155,8 @@ void LightpackApiTest::init()
 
 void LightpackApiTest::cleanup()
 {
-	QVERIFY(m_socket != NULL);
-
-	m_socket->abort();
+	// Disconnect server-side sockets first so ApiServer::clientDisconnected() cannot
+	// fire/log concurrently while QTest advances between test rows.
 	if (m_apiServer && m_apiServerThread && m_apiServerThread->isRunning())
 	{
 		QMetaObject::invokeMethod(m_apiServer, [this]() {
@@ -165,6 +164,9 @@ void LightpackApiTest::cleanup()
 			QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
 		}, Qt::BlockingQueuedConnection);
 	}
+
+	QVERIFY(m_socket != NULL);
+	m_socket->abort();
 }
 
 //

@@ -1483,7 +1483,7 @@ void ApiServer::disconnectAllClients()
 		QTcpSocket * client = i.key();
 
 		QString sessionKey = i.value().sessionKey;
-		if (lightpack && lightpack->CheckLock(sessionKey) == 1)
+		if (lightpack && lightpack->CheckLock(sessionKey) != 0)
 			lightpack->UnLock(sessionKey);
 
 		disconnect(client, &QTcpSocket::readyRead, this, &ApiServer::clientProcessCommands);

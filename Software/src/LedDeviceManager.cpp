@@ -617,10 +617,10 @@ void LedDeviceManager::onCommandSucceeded()
 
 void LedDeviceManager::replayDeviceState()
 {
-	enqueueOrSendCommand(LedDeviceCommands::UpdateDeviceSettings);
 	if (m_ledDevice != nullptr && m_deviceBypassLedEnabled.value(m_ledDevice, false) != m_savedBypassLedEnabled) {
 		enqueueOrSendCommand(LedDeviceCommands::SetBypassLedEnabled);
 	}
+	enqueueOrSendCommand(LedDeviceCommands::UpdateDeviceSettings);
 	if (m_backlightStatus == Backlight::StatusOff) {
 		enqueueOrSendCommand(LedDeviceCommands::OffLeds);
 	} else if (m_isColorsSaved) {
@@ -860,6 +860,15 @@ void LedDeviceManager::cmdQueueAppend(LedDeviceCommands::Cmd cmd)
 		// Keep the latest SetColors after any queued setting/lock updates
 		m_cmdQueue.removeAll(cmd);
 		m_cmdQueue.append(cmd);
+	}
+	else if (cmd == LedDeviceCommands::SetBypassLedEnabled)
+	{
+		// Ensure SetBypassLedEnabled runs ahead of any already-queued SetColors
+		const bool hadSetColors = m_cmdQueue.removeAll(LedDeviceCommands::SetColors) > 0;
+		if (!m_cmdQueue.contains(cmd))
+			m_cmdQueue.append(cmd);
+		if (hadSetColors)
+			m_cmdQueue.append(LedDeviceCommands::SetColors);
 	}
 	else if (m_cmdQueue.contains(cmd) == false)
 	{
