@@ -6,6 +6,7 @@
 //
 
 #include "MacUtils.h"
+#include "PrismatikMath.hpp"
 #include "../src/debug.h"
 #include <Foundation/Foundation.h>
 #include <algorithm>
@@ -114,7 +115,7 @@ namespace MacUtils
 
     void NightShift::apply(QList<QRgb> &colors, const double gamma)
     {
-        BlueLightReduction::applyBlueLightReduction(colors, _impl->getColorTemperature(), gamma);
+        PrismatikMath::applyBlueLightReduction(colors, _impl->getColorTemperature(), gamma);
     }
     
     

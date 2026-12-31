@@ -20,7 +20,6 @@
 
 #include "WinNightLightParserTest.hpp"
 #include "WinNightLightParser.hpp"
-#include "BlueLightReduction.hpp"
 #include "PrismatikMath.hpp"
 
 #include <QtTest>
@@ -516,20 +515,20 @@ void WinNightLightParserTest::testBlendedColorTemperatureContinuity()
 
 	// Empty list is a no-op
 	QList<QRgb> empty;
-	BlueLightReduction::applyBlueLightReduction(empty, 4500, 1.2);
+	PrismatikMath::applyBlueLightReduction(empty, 4500, 1.2);
 	QVERIFY(empty.isEmpty());
 
 	// 6500 K and above are exact identity
 	for (std::uint16_t neutral : { std::uint16_t{ 6500 }, std::uint16_t{ 7000 } })
 	{
 		QList<QRgb> out = baseColors;
-		BlueLightReduction::applyBlueLightReduction(out, neutral, 1.2);
+		PrismatikMath::applyBlueLightReduction(out, neutral, 1.2);
 		QCOMPARE(out, baseColors);
 	}
 
 	// 6500 K -> 6499 K must be continuous (<= 1 LSB, no +25% R jump on (64,64,64))
 	QList<QRgb> at6499 = baseColors;
-	BlueLightReduction::applyBlueLightReduction(at6499, 6499, 1.2);
+	PrismatikMath::applyBlueLightReduction(at6499, 6499, 1.2);
 	QVERIFY2(maxChannelDelta(baseColors, at6499) <= 1,
 		qPrintable(QStringLiteral("Discontinuity at 6499 K: max delta %1").arg(maxChannelDelta(baseColors, at6499))));
 
@@ -539,7 +538,7 @@ void WinNightLightParserTest::testBlendedColorTemperatureContinuity()
 	for (int temp = 6499; temp >= 6000; --temp)
 	{
 		QList<QRgb> curr = baseColors;
-		BlueLightReduction::applyBlueLightReduction(curr, static_cast<std::uint16_t>(temp), 1.2);
+		PrismatikMath::applyBlueLightReduction(curr, static_cast<std::uint16_t>(temp), 1.2);
 		const int delta = maxChannelDelta(prev, curr);
 		const int maxAllowed = (temp % 100 == 99) ? 3 : 1;
 		QVERIFY2(delta <= maxAllowed,
@@ -552,18 +551,18 @@ void WinNightLightParserTest::testBlendedColorTemperatureContinuity()
 	{
 		QList<QRgb> blended = baseColors;
 		QList<QRgb> direct = baseColors;
-		BlueLightReduction::applyBlueLightReduction(blended, temp, 1.2);
+		PrismatikMath::applyBlueLightReduction(blended, temp, 1.2);
 		PrismatikMath::applyColorTemperature(direct, temp, 1.2);
 		QCOMPARE(blended, direct);
 	}
 
 	// Lower-bound clamp: temperatures below 1000 K must match 1000 K bit-for-bit without UB
 	QList<QRgb> ref1000 = baseColors;
-	BlueLightReduction::applyBlueLightReduction(ref1000, 1000, 1.2);
+	PrismatikMath::applyBlueLightReduction(ref1000, 1000, 1.2);
 	for (std::uint16_t lowTemp : { std::uint16_t{ 0 }, std::uint16_t{ 100 }, std::uint16_t{ 250 }, std::uint16_t{ 500 }, std::uint16_t{ 999 } })
 	{
 		QList<QRgb> out = baseColors;
-		BlueLightReduction::applyBlueLightReduction(out, lowTemp, 1.2);
+		PrismatikMath::applyBlueLightReduction(out, lowTemp, 1.2);
 		QCOMPARE(out, ref1000);
 	}
 
@@ -571,14 +570,14 @@ void WinNightLightParserTest::testBlendedColorTemperatureContinuity()
 	for (double gamma : { 0.5, 2.2 })
 	{
 		QList<QRgb> step6499 = baseColors;
-		BlueLightReduction::applyBlueLightReduction(step6499, 6499, gamma);
+		PrismatikMath::applyBlueLightReduction(step6499, 6499, gamma);
 		QVERIFY2(maxChannelDelta(baseColors, step6499) <= 1,
 			qPrintable(QStringLiteral("Discontinuity at 6499 K for gamma %1: max delta %2").arg(gamma).arg(maxChannelDelta(baseColors, step6499))));
 		for (std::uint16_t temp : { std::uint16_t{ 6000 }, std::uint16_t{ 4500 } })
 		{
 			QList<QRgb> blended = baseColors;
 			QList<QRgb> direct = baseColors;
-			BlueLightReduction::applyBlueLightReduction(blended, temp, gamma);
+			PrismatikMath::applyBlueLightReduction(blended, temp, gamma);
 			PrismatikMath::applyColorTemperature(direct, temp, gamma);
 			QCOMPARE(blended, direct);
 		}
@@ -588,11 +587,11 @@ void WinNightLightParserTest::testBlendedColorTemperatureContinuity()
 	for (std::uint16_t temp : { std::uint16_t{ 6250 }, std::uint16_t{ 4500 } })
 	{
 		QList<QRgb> refGamma1 = baseColors;
-		BlueLightReduction::applyBlueLightReduction(refGamma1, temp, 1.0);
+		PrismatikMath::applyBlueLightReduction(refGamma1, temp, 1.0);
 		for (double badGamma : { 0.0, -1.5, std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity() })
 		{
 			QList<QRgb> out = baseColors;
-			BlueLightReduction::applyBlueLightReduction(out, temp, badGamma);
+			PrismatikMath::applyBlueLightReduction(out, temp, badGamma);
 			QCOMPARE(out, refGamma1);
 		}
 	}
@@ -601,7 +600,7 @@ void WinNightLightParserTest::testBlendedColorTemperatureContinuity()
 	for (std::uint16_t temp : { std::uint16_t{ 6500 }, std::uint16_t{ 6250 }, std::uint16_t{ 4500 } })
 	{
 		QList<QRgb> withAlpha = { qRgba(64, 128, 200, 0x5A) };
-		BlueLightReduction::applyBlueLightReduction(withAlpha, temp, 1.2);
+		PrismatikMath::applyBlueLightReduction(withAlpha, temp, 1.2);
 		QCOMPARE(qAlpha(withAlpha.at(0)), 0x5A);
 	}
 
@@ -612,8 +611,8 @@ void WinNightLightParserTest::testBlendedColorTemperatureContinuity()
 		vcgtColors.append(qRgb(qRed(c), static_cast<int>(qGreen(c) * 0.85), static_cast<int>(qBlue(c) * 0.6)));
 	QList<QRgb> vcgtAt6500 = vcgtColors;
 	QList<QRgb> vcgtAt6499 = vcgtColors;
-	BlueLightReduction::applyBlueLightReduction(vcgtAt6500, 6500, 1.2);
-	BlueLightReduction::applyBlueLightReduction(vcgtAt6499, 6499, 1.2);
+	PrismatikMath::applyBlueLightReduction(vcgtAt6500, 6500, 1.2);
+	PrismatikMath::applyBlueLightReduction(vcgtAt6499, 6499, 1.2);
 	QCOMPARE(vcgtAt6500, vcgtColors);
 	QVERIFY(maxChannelDelta(vcgtAt6500, vcgtAt6499) <= 1);
 }

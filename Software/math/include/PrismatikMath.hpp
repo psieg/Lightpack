@@ -42,7 +42,11 @@ namespace PrismatikMath
 	int min(const QRgb);
 	QRgb withValueHSV(const QRgb, int);
 	QRgb withChromaHSV(const QRgb, int);
+	inline constexpr quint16 kNeutralColorTemperature = 6500;
+	inline constexpr double kBlueLightBlendBandKelvin = 500.0;
+
 	void applyColorTemperature(QList<QRgb>&, const quint16, double gamma);
+	void applyBlueLightReduction(QList<QRgb>& colors, const quint16 colorTemperature, double gamma);
 	StructRgb whitePoint(const quint16 colorTemperature);
 	StructRgb avgColor(const QList<StructRgb> &);
 	StructXyz toXyz(const StructRgb &);

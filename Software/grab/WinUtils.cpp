@@ -30,6 +30,7 @@
 
 #ifdef NIGHTLIGHT_SUPPORT
 #include "WinNightLightParser.hpp"
+#include "PrismatikMath.hpp"
 #include <atomic>
 #include <exception>
 #include <memory>
@@ -808,7 +809,7 @@ namespace
 		_gammaRamp.apply(colors, gamma);
 		std::uint16_t colorTemp = Grab::WinNightLight::kMaxColorTemperature;
 		if (_client && _client->sample(colorTemp))
-			BlueLightReduction::applyBlueLightReduction(colors, colorTemp, gamma);
+			PrismatikMath::applyBlueLightReduction(colors, colorTemp, gamma);
 	}
 #endif // NIGHTLIGHT_SUPPORT
 
