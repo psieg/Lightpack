@@ -8,6 +8,8 @@
 #include "MacUtils.h"
 #include "../src/debug.h"
 #include <Foundation/Foundation.h>
+#include <algorithm>
+#include <cmath>
 
 #pragma mark - NightShift private API
 @interface CBBlueLightClient : NSObject
@@ -81,7 +83,8 @@ namespace MacUtils
             // TODO: on/off transition
             if (!_status.enabled)
                 return kMaxTemperature;
-            return static_cast<uint16_t>(kMaxTemperature + (kMinTemperature - kMaxTemperature) * _strength);
+            const float strength = std::isfinite(_strength) ? std::clamp(_strength, 0.0f, 1.0f) : 0.0f;
+            return static_cast<uint16_t>(kMaxTemperature + (kMinTemperature - kMaxTemperature) * strength);
         }
     private:
         enum Mode {
@@ -92,8 +95,8 @@ namespace MacUtils
         const uint16_t kMaxTemperature = 6500;
         const uint16_t kMinTemperature = 2500;
         CBBlueLightClient* _client;
-        Status _status;
-        float _strength;
+        Status _status{};
+        float _strength{ 0.0f };
     };
     
     NightShift::NightShift() : _impl(new NightShiftImpl())

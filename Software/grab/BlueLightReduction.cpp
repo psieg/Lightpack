@@ -15,6 +15,8 @@ namespace BlueLightReduction
 		if (colors.isEmpty() || colorTemperature >= kNeutralColorTemperature)
 			return;
 
+		colorTemperature = std::max(colorTemperature, kMinColorTemperature);
+
 		const double clampedGamma = (std::isfinite(gamma) && gamma > 0.0) ? gamma : 1.0;
 		const double blend = std::clamp(
 			static_cast<double>(kNeutralColorTemperature - colorTemperature) / kGammaBlendBandKelvin,
@@ -22,14 +24,18 @@ namespace BlueLightReduction
 			1.0);
 		const double effectiveGamma = 1.0 + (clampedGamma - 1.0) * blend;
 
-		if (blend >= 1.0)
-		{
-			PrismatikMath::applyColorTemperature(colors, colorTemperature, effectiveGamma);
-			return;
-		}
-
 		QList<QRgb> warmColors = colors;
 		PrismatikMath::applyColorTemperature(warmColors, colorTemperature, effectiveGamma);
+
+		if (blend >= 1.0)
+		{
+			for (int i = 0; i < colors.size(); ++i)
+			{
+				const QRgb warm = warmColors.at(i);
+				colors[i] = qRgba(qRed(warm), qGreen(warm), qBlue(warm), qAlpha(colors.at(i)));
+			}
+			return;
+		}
 
 		for (int i = 0; i < colors.size(); ++i)
 		{
@@ -39,10 +45,11 @@ namespace BlueLightReduction
 				const int value = static_cast<int>(std::lround(a + (b - a) * blend));
 				return std::clamp(value, 0, 255);
 			};
-			colors[i] = qRgb(
+			colors[i] = qRgba(
 				lerpChannel(qRed(orig), qRed(warm)),
 				lerpChannel(qGreen(orig), qGreen(warm)),
-				lerpChannel(qBlue(orig), qBlue(warm)));
+				lerpChannel(qBlue(orig), qBlue(warm)),
+				qAlpha(orig));
 		}
 	}
 

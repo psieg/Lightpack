@@ -5,6 +5,7 @@
 
 namespace BlueLightReduction
 {
+	inline constexpr std::uint16_t kMinColorTemperature = 1000;
 	inline constexpr std::uint16_t kNeutralColorTemperature = 6500;
 	inline constexpr double kGammaBlendBandKelvin = 500.0;
 

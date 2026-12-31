@@ -557,14 +557,52 @@ void WinNightLightParserTest::testBlendedColorTemperatureContinuity()
 		QCOMPARE(blended, direct);
 	}
 
-	// Invalid gamma (<= 0, NaN, +inf) safely matches gamma = 1.0
-	QList<QRgb> refGamma1 = baseColors;
-	BlueLightReduction::applyColorTemperature(refGamma1, 4500, 1.0);
-	for (double badGamma : { 0.0, -1.5, std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity() })
+	// Lower-bound clamp: temperatures below 1000 K must match 1000 K bit-for-bit without UB
+	QList<QRgb> ref1000 = baseColors;
+	BlueLightReduction::applyColorTemperature(ref1000, 1000, 1.2);
+	for (std::uint16_t lowTemp : { std::uint16_t{ 0 }, std::uint16_t{ 100 }, std::uint16_t{ 250 }, std::uint16_t{ 500 }, std::uint16_t{ 999 } })
 	{
 		QList<QRgb> out = baseColors;
-		BlueLightReduction::applyColorTemperature(out, 4500, badGamma);
-		QCOMPARE(out, refGamma1);
+		BlueLightReduction::applyColorTemperature(out, lowTemp, 1.2);
+		QCOMPARE(out, ref1000);
+	}
+
+	// Non-default gamma values (0.5 and 2.2): continuous at 6500 K -> 6499 K, exact match <= 6000 K
+	for (double gamma : { 0.5, 2.2 })
+	{
+		QList<QRgb> step6499 = baseColors;
+		BlueLightReduction::applyColorTemperature(step6499, 6499, gamma);
+		QVERIFY2(maxChannelDelta(baseColors, step6499) <= 1,
+			qPrintable(QStringLiteral("Discontinuity at 6499 K for gamma %1: max delta %2").arg(gamma).arg(maxChannelDelta(baseColors, step6499))));
+		for (std::uint16_t temp : { std::uint16_t{ 6000 }, std::uint16_t{ 4500 } })
+		{
+			QList<QRgb> blended = baseColors;
+			QList<QRgb> direct = baseColors;
+			BlueLightReduction::applyColorTemperature(blended, temp, gamma);
+			PrismatikMath::applyColorTemperature(direct, temp, gamma);
+			QCOMPARE(blended, direct);
+		}
+	}
+
+	// Invalid gamma (<= 0, NaN, +inf) safely matches gamma = 1.0 both in blend band (6250 K) and below (4500 K)
+	for (std::uint16_t temp : { std::uint16_t{ 6250 }, std::uint16_t{ 4500 } })
+	{
+		QList<QRgb> refGamma1 = baseColors;
+		BlueLightReduction::applyColorTemperature(refGamma1, temp, 1.0);
+		for (double badGamma : { 0.0, -1.5, std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity() })
+		{
+			QList<QRgb> out = baseColors;
+			BlueLightReduction::applyColorTemperature(out, temp, badGamma);
+			QCOMPARE(out, refGamma1);
+		}
+	}
+
+	// Alpha channel must be preserved uniformly across 6500 K, blend band (6250 K), and <= 6000 K (4500 K)
+	for (std::uint16_t temp : { std::uint16_t{ 6500 }, std::uint16_t{ 6250 }, std::uint16_t{ 4500 } })
+	{
+		QList<QRgb> withAlpha = { qRgba(64, 128, 200, 0x5A) };
+		BlueLightReduction::applyColorTemperature(withAlpha, temp, 1.2);
+		QCOMPARE(qAlpha(withAlpha.at(0)), 0x5A);
 	}
 
 	// Layering a simulated non-identity VCGT ramp before applyColorTemperature stays continuous across 6500 K -> 6499 K

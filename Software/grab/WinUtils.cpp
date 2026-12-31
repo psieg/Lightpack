@@ -706,15 +706,16 @@ namespace
 				int handleToEntry[3] = { -1, -1, -1 };
 				DWORD handleCount = 1;
 				bool allArmed = true;
-				bool newlyArmed[2] = { false, false };
+				bool shouldRefresh[2] = { false, false };
 				std::int64_t minRetryDelayMs = static_cast<std::int64_t>(kNightLightReopenDelayMs);
 
 				for (int i = 0; i < 2; ++i)
 				{
 					if (!entries[i].armed)
 					{
+						const bool retryDue = (loopMs >= entries[i].nextRetryMs);
 						armEntry(entries[i], loopMs);
-						newlyArmed[i] = entries[i].armed;
+						shouldRefresh[i] = retryDue || entries[i].armed;
 					}
 					if (entries[i].armed)
 					{
@@ -732,8 +733,8 @@ namespace
 					}
 				}
 
-				if (newlyArmed[0] || newlyArmed[1])
-					refreshSnapshot(newlyArmed[0], newlyArmed[1]);
+				if (shouldRefresh[0] || shouldRefresh[1])
+					refreshSnapshot(shouldRefresh[0], shouldRefresh[1]);
 
 				const DWORD timeoutMs = allArmed ? INFINITE : static_cast<DWORD>(minRetryDelayMs);
 				const DWORD waitResult = WaitForMultipleObjects(handleCount, waitHandles, FALSE, timeoutMs);
