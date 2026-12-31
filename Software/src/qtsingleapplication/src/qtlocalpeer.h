@@ -70,6 +70,7 @@ protected Q_SLOTS:
 	void receiveConnection();
 
 protected:
+	void handleConnection(QLocalSocket *socket);
 	QString id;
 	QString socketName;
 	QString socketPath;

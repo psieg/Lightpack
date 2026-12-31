@@ -333,6 +333,14 @@ void QtLocalPeer::receiveConnection()
 	QLocalSocket* socket = server->nextPendingConnection();
 	if (!socket)
 		return;
+	handleConnection(socket);
+}
+
+
+void QtLocalPeer::handleConnection(QLocalSocket* socket)
+{
+	if (!socket)
+		return;
 
 	static constexpr qint64 kTotalTimeoutMs = 2000;
 	QElapsedTimer totalTimer;

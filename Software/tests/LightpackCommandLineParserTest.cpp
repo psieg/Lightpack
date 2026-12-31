@@ -400,8 +400,8 @@ void LightpackCommandLineParserTest::testCase_qtLocalPeerTeardownAndHandoff()
 	// Subtest A: real cross-process client sends "quitForWizard", polls during peer1
 	// teardown (~QtLocalPeer closes QLocalServer before unlocking lockFile), takes over
 	// ownership, and accepts "ping" from peer3 on its live socket.
-	QtLocalPeer peer3(nullptr, appId);
 	{
+		QtLocalPeer peer3(nullptr, appId);
 		QSignalSpy spy1(peer1.get(), &QtLocalPeer::messageReceived);
 
 		QProcess child;
@@ -526,8 +526,22 @@ void LightpackCommandLineParserTest::testCase_qtLocalPeerTeardownAndHandoff()
 		}
 	} warningCapture;
 
-	QVERIFY(!peer3.isClient());
-	QSignalSpy spy(&peer3, &QtLocalPeer::messageReceived);
+	class TestableLocalPeer : public QtLocalPeer
+	{
+	public:
+		using QtLocalPeer::QtLocalPeer;
+		void disconnectAutoReceive()
+		{
+			QObject::disconnect(server, &QLocalServer::newConnection, this, &TestableLocalPeer::receiveConnection);
+		}
+		QLocalServer *localServer() const { return server; }
+		void invokeHandleConnection(QLocalSocket *socket) { handleConnection(socket); }
+	};
+
+	TestableLocalPeer serverPeer(nullptr, appId);
+	QVERIFY(!serverPeer.isClient());
+	serverPeer.disconnectAutoReceive();
+	QSignalSpy spy(&serverPeer, &QtLocalPeer::messageReceived);
 
 	qint64 written = 0;
 	bool writeErrored = false;
@@ -538,8 +552,13 @@ void LightpackCommandLineParserTest::testCase_qtLocalPeerTeardownAndHandoff()
 	QObject::connect(&client, &QLocalSocket::errorOccurred, &client, [&writeErrored](QLocalSocket::LocalSocketError) {
 		writeErrored = true;
 	});
-	client.connectToServer(peer3.serverAddress());
+	client.connectToServer(serverPeer.serverAddress());
 	QVERIFY(client.waitForConnected(2000));
+
+	if (!serverPeer.localServer()->hasPendingConnections())
+		QVERIFY(serverPeer.localServer()->waitForNewConnection(2000));
+	std::unique_ptr<QLocalSocket> serverSocket(serverPeer.localServer()->nextPendingConnection());
+	QVERIFY(serverSocket != nullptr);
 
 	const QByteArray payload = QByteArrayLiteral("staleQuit");
 	QByteArray frame;
@@ -554,13 +573,15 @@ void LightpackCommandLineParserTest::testCase_qtLocalPeerTeardownAndHandoff()
 	QVERIFY(!writeErrored);
 	QCOMPARE(written, frame.size());
 
+	QTRY_VERIFY_WITH_TIMEOUT(serverSocket->bytesAvailable() >= frame.size(), 2000);
+
 	client.disconnectFromServer();
 	if (client.state() != QLocalSocket::UnconnectedState)
 		client.waitForDisconnected(1000);
 	client.close();
 
-	QTRY_VERIFY_WITH_TIMEOUT(
-		warningCapture.contains(QStringLiteral("QtLocalPeer: Peer disconnected before ACK; dropping message")),
-		2000);
+	serverPeer.invokeHandleConnection(serverSocket.release());
+
+	QVERIFY(warningCapture.contains(QStringLiteral("QtLocalPeer: Peer disconnected before ACK; dropping message")));
 	QCOMPARE(spy.count(), 0);
 }
