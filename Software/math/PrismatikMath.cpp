@@ -70,14 +70,23 @@ namespace PrismatikMath
 	}
 
 	void applyColorTemperature(QList<QRgb>& colors, const quint16 colorTemperature, double gamma) {
-		StructRgb wp = whitePoint(colorTemperature);
-		gamma = 1.0 / gamma; // encoding
+		if (colors.isEmpty())
+			return;
+		const StructRgb wp = whitePoint(colorTemperature);
+		const double safeGamma = (std::isfinite(gamma) && gamma > 0.0) ? gamma : 1.0;
+		const double invGamma = 1.0 / safeGamma; // encoding
 		for (QRgb& color : colors)
 		{
-			quint8 r = ::pow((qRed(color)   * wp.r) / (double)USHRT_MAX, gamma) * UCHAR_MAX;
-			quint8 g = ::pow((qGreen(color) * wp.g) / (double)USHRT_MAX, gamma) * UCHAR_MAX;
-			quint8 b = ::pow((qBlue(color)  * wp.b) / (double)USHRT_MAX, gamma) * UCHAR_MAX;
-			color = qRgb(r, g, b);
+			const auto applyChannel = [invGamma](int channel, unsigned int wpChannel) -> quint8 {
+				const double scaled = (channel * wpChannel) / static_cast<double>(USHRT_MAX);
+				const double encoded = std::pow(scaled, invGamma) * static_cast<double>(UCHAR_MAX);
+				return static_cast<quint8>(std::clamp(encoded, 0.0, 255.0));
+			};
+			color = qRgba(
+				applyChannel(qRed(color), wp.r),
+				applyChannel(qGreen(color), wp.g),
+				applyChannel(qBlue(color), wp.b),
+				qAlpha(color));
 		}
 	}
 
@@ -144,34 +153,35 @@ namespace PrismatikMath
 		// math from http://www.zombieprototypes.com/?p=210
 		// also http://www.tannerhelland.com/4435/convert-temperature-rgb-algorithm-code/
 		// and OG data for reference http://www.vendian.org/mncharity/dir3/blackbody/UnstableURLs/bbr_color.html
+		const quint16 clampedTemp = std::clamp<quint16>(colorTemperature, 1000, 30000);
 		StructRgb result;
 		quint8 ct;
 
-		if (colorTemperature >= 6600) {
-			ct = colorTemperature / 100 - 55;
+		if (clampedTemp >= 6600) {
+			ct = clampedTemp / 100 - 55;
 			result.r = (351.97690566805693 + ct * 0.114206453784165 + -40.25366309332127 * std::log(ct));
 		}
 		else
 			result.r = 255;
 
-		if (colorTemperature < 6600) {
-			ct = colorTemperature / 100 - 2;
+		if (clampedTemp < 6600) {
+			ct = clampedTemp / 100 - 2;
 			result.g = (-155.25485562709179 + ct * -0.44596950469579133 + 104.49216199393888 * std::log(ct));
 		}
-		else if (colorTemperature >= 6600) {
-			ct = colorTemperature / 100 - 50;
+		else if (clampedTemp >= 6600) {
+			ct = clampedTemp / 100 - 50;
 			result.g = (325.4494125711974 + ct * 0.07943456536662342 + -28.0852963507957 * std::log(ct));
 		}
 		else
 			result.g = 255;
 
 
-		if (colorTemperature < 2000)
+		if (clampedTemp < 2000)
 			result.b = 0;
-		else if (colorTemperature > 6600)
+		else if (clampedTemp > 6600)
 			result.b = 255;
 		else {
-			ct = colorTemperature / 100 - 10;
+			ct = clampedTemp / 100 - 10;
 			result.b = (-254.76935184120902 + ct * 0.8274096064007395 + 115.67994401066147 * std::log(ct));
 		}
 

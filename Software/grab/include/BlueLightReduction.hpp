@@ -5,11 +5,10 @@
 
 namespace BlueLightReduction
 {
-	inline constexpr std::uint16_t kMinColorTemperature = 1000;
 	inline constexpr std::uint16_t kNeutralColorTemperature = 6500;
 	inline constexpr double kGammaBlendBandKelvin = 500.0;
 
-	void applyColorTemperature(QList<QRgb>& colors, std::uint16_t colorTemperature, double gamma);
+	void applyBlueLightReduction(QList<QRgb>& colors, std::uint16_t colorTemperature, double gamma);
 
 	class Client
 	{

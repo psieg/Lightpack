@@ -808,7 +808,7 @@ namespace
 		_gammaRamp.apply(colors, gamma);
 		std::uint16_t colorTemp = Grab::WinNightLight::kMaxColorTemperature;
 		if (_client && _client->sample(colorTemp))
-			BlueLightReduction::applyColorTemperature(colors, colorTemp, gamma);
+			BlueLightReduction::applyBlueLightReduction(colors, colorTemp, gamma);
 	}
 #endif // NIGHTLIGHT_SUPPORT
 

@@ -10,32 +10,26 @@
 
 namespace BlueLightReduction
 {
-	void applyColorTemperature(QList<QRgb>& colors, std::uint16_t colorTemperature, double gamma)
+	void applyBlueLightReduction(QList<QRgb>& colors, std::uint16_t colorTemperature, double gamma)
 	{
 		if (colors.isEmpty() || colorTemperature >= kNeutralColorTemperature)
 			return;
 
-		colorTemperature = std::max(colorTemperature, kMinColorTemperature);
-
-		const double clampedGamma = (std::isfinite(gamma) && gamma > 0.0) ? gamma : 1.0;
 		const double blend = std::clamp(
 			static_cast<double>(kNeutralColorTemperature - colorTemperature) / kGammaBlendBandKelvin,
 			0.0,
 			1.0);
-		const double effectiveGamma = 1.0 + (clampedGamma - 1.0) * blend;
+		if (blend >= 1.0)
+		{
+			PrismatikMath::applyColorTemperature(colors, colorTemperature, gamma);
+			return;
+		}
+
+		const double safeGamma = (std::isfinite(gamma) && gamma > 0.0) ? gamma : 1.0;
+		const double effectiveGamma = 1.0 + (safeGamma - 1.0) * blend;
 
 		QList<QRgb> warmColors = colors;
 		PrismatikMath::applyColorTemperature(warmColors, colorTemperature, effectiveGamma);
-
-		if (blend >= 1.0)
-		{
-			for (int i = 0; i < colors.size(); ++i)
-			{
-				const QRgb warm = warmColors.at(i);
-				colors[i] = qRgba(qRed(warm), qGreen(warm), qBlue(warm), qAlpha(colors.at(i)));
-			}
-			return;
-		}
 
 		for (int i = 0; i < colors.size(); ++i)
 		{
