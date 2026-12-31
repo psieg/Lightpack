@@ -29,6 +29,7 @@
 #include "SettingsWindow.hpp"
 #include "LedDeviceManager.hpp"
 #include "SessionStateTracker.hpp"
+#include "WindowsPowerThrottling.hpp"
 #include "qtsingleapplication.h"
 
 #ifndef QT_NO_SESSIONMANAGER
@@ -36,6 +37,7 @@
 #endif
 
 #include <memory>
+#include <optional>
 
 #define getLightpackApp() static_cast<LightpackApplication *>(QCoreApplication::instance())
 
@@ -51,6 +53,8 @@ public:
 	~LightpackApplication();
 
 	const QString& configDir();
+	bool hasCustomConfigDir() const { return m_hasCustomConfigDir; }
+	std::optional<int> earlyExitCode() const { return m_earlyExitCode; }
 #ifdef Q_OS_WIN
 	bool winEventFilter ( MSG * msg, long * result );
 	HWND getMainWindowHandle();
@@ -104,7 +108,9 @@ private slots:
 
 private:
 	void processCommandLineArguments();
+	bool canShowGuiDialogs() const;
 	void outputMessage(const QString& message) const;
+	void updatePowerThrottling();
 	void printVersionsSoftwareQtOS() const;
 	bool checkSystemTrayAvailability() const;
 	void startApiServer();
@@ -150,6 +156,11 @@ private:
 	EventFilters m_EventFilters;
 
 	SessionStateTracker m_sessionState;
+	bool m_hasCustomConfigDir = false;
+	std::optional<int> m_earlyExitCode;
+#ifdef Q_OS_WIN
+	WindowsPowerThrottling::PowerThrottlingController m_powerThrottlingController;
+#endif
 	bool m_isPreparingForShutdown = false;
 	bool m_needsBacklightRestartAfterResume = false;
 	bool m_isFinalQuit = false;

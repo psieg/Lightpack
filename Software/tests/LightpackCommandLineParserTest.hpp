@@ -43,6 +43,7 @@ private slots:
 	void testCase_parseVersion();
 	void testCase_parseHelp();
 	void testCase_parseWizard();
+	void testCase_parseWizardWithConfigDir();
 	void testCase_parseBacklightOff();
 	void testCase_parseBacklightOn();
 	void testCase_parseBacklightOnAndOff();
@@ -50,6 +51,9 @@ private slots:
 	void testCase_wizardWaitImmediateExit();
 	void testCase_wizardWaitExitAfterPolls();
 	void testCase_wizardWaitTimeout();
+	void testCase_wizardWaitEdgeCases();
+	void testCase_wizardWaitRealClockAndSleep();
+	void testCase_qtLocalPeerTeardownAndHandoff();
 };
 
 #endif // LIGHTPACKCOMMANDLINEPARSERTEST_H

@@ -22,6 +22,8 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
+#include <utility>
 
 #include <QtDebug>
 #include <QtGlobal>
@@ -55,19 +57,63 @@ struct PowerThrottlingState
 
 struct PowerThrottlingResult
 {
+	enum class Operation
+	{
+		Disable,
+		Restore
+	};
+
 	enum class Status
 	{
 		DisabledAll,
 		DisabledExecutionSpeedOnly,
+		Restored,
 		Unavailable,
 		Unsupported,
 		Failed
 	};
 
+	Operation operation = Operation::Disable;
 	Status status = Status::Unavailable;
 	std::uint32_t error = kErrorSuccess;
 	std::uint32_t fallbackError = kErrorSuccess;
 };
+
+struct ActiveState
+{
+	bool isBacklightEnabled = false;
+	bool isFinalQuit = false;
+	bool isPreparingForShutdown = false;
+	bool isAmbilightMode = false;
+	bool isApiOrPluginLocked = false;
+	bool isApiPersistLocked = false;
+	bool isSessionEnding = false;
+	bool isSessionSuspending = false;
+	bool shouldPauseGrabbing = false;
+	bool shouldHoldLightsOff = false;
+};
+
+/*!
+ * Determines whether Windows background power/timer-resolution throttling
+ * should currently be disabled for active backlight processing.
+ */
+inline bool shouldDisablePowerThrottling(const ActiveState& state)
+{
+	if (!state.isBacklightEnabled
+		|| state.isFinalQuit
+		|| state.isPreparingForShutdown
+		|| state.isSessionEnding
+		|| state.isSessionSuspending
+		|| state.shouldHoldLightsOff
+		|| state.isApiPersistLocked) {
+		return false;
+	}
+	if (state.isApiOrPluginLocked)
+		return true;
+	if (state.isAmbilightMode)
+		return !state.shouldPauseGrabbing;
+	return true;
+}
 
 // Platform-independent callback mirroring Win32 SetProcessInformation for the current process.
 // Returns true on success; on failure returns false and writes the Win32 error code to outError.
@@ -135,10 +181,51 @@ inline PowerThrottlingResult disablePowerThrottling(
 }
 
 /*!
- * Logs the outcome of disablePowerThrottling / disableWindowsPowerThrottling.
+ * Restores default Windows power and timer-resolution throttling by clearing
+ * ControlMask and StateMask.
+ */
+inline PowerThrottlingResult restorePowerThrottling(
+	const SetProcessInformationFn& setProcessInformation,
+	std::uint32_t unavailableError = kErrorSuccess)
+{
+	PowerThrottlingResult result;
+	result.operation = PowerThrottlingResult::Operation::Restore;
+
+	if (!setProcessInformation) {
+		result.status = PowerThrottlingResult::Status::Unavailable;
+		result.error = unavailableError;
+		return result;
+	}
+
+	PowerThrottlingState powerThrottling{};
+	powerThrottling.version = kPowerThrottlingVersion;
+	powerThrottling.controlMask = 0;
+	powerThrottling.stateMask = 0;
+
+	std::uint32_t callError = kErrorSuccess;
+	if (setProcessInformation(kPowerThrottlingInfoClassId, powerThrottling,
+			static_cast<std::uint32_t>(sizeof(powerThrottling)), callError)) {
+		result.status = PowerThrottlingResult::Status::Restored;
+		return result;
+	}
+
+	result.error = callError;
+	if (result.error == kErrorInvalidParameter) {
+		result.status = PowerThrottlingResult::Status::Unsupported;
+		return result;
+	}
+
+	result.status = PowerThrottlingResult::Status::Failed;
+	return result;
+}
+
+/*!
+ * Logs the outcome of disablePowerThrottling / restorePowerThrottling and their
+ * native Windows adapters.
  */
 inline void logPowerThrottlingResult(const PowerThrottlingResult& result)
 {
+	const bool isRestore = (result.operation == PowerThrottlingResult::Operation::Restore);
 	switch (result.status) {
 	case PowerThrottlingResult::Status::DisabledAll:
 		qDebug() << "Disabled Windows power and timer-resolution throttling";
@@ -147,21 +234,91 @@ inline void logPowerThrottlingResult(const PowerThrottlingResult& result)
 		qDebug() << "Disabled Windows execution-speed power throttling; timer-resolution flag unsupported, error:"
 			<< result.error;
 		break;
+	case PowerThrottlingResult::Status::Restored:
+		qDebug() << "Restored default Windows power and timer-resolution throttling";
+		break;
 	case PowerThrottlingResult::Status::Unavailable:
-		qDebug() << "SetProcessInformation unavailable, error:" << result.error
-			<< "- skipping Windows power throttling opt-out";
+		if (isRestore) {
+			qDebug() << "SetProcessInformation unavailable, error:" << result.error
+				<< "- skipping Windows power throttling restore";
+		} else {
+			qDebug() << "SetProcessInformation unavailable, error:" << result.error
+				<< "- skipping Windows power throttling opt-out";
+		}
 		break;
 	case PowerThrottlingResult::Status::Unsupported:
-		qDebug() << "ProcessPowerThrottling unsupported on this Windows version, initial error:"
-			<< result.error << "fallback error:" << result.fallbackError
-			<< "- skipping Windows power throttling opt-out";
+		if (isRestore) {
+			qDebug() << "ProcessPowerThrottling unsupported on this Windows version, error:"
+				<< result.error << "- skipping Windows power throttling restore";
+		} else {
+			qDebug() << "ProcessPowerThrottling unsupported on this Windows version, initial error:"
+				<< result.error << "fallback error:" << result.fallbackError
+				<< "- skipping Windows power throttling opt-out";
+		}
 		break;
 	case PowerThrottlingResult::Status::Failed:
-		qWarning() << "Failed to disable Windows power throttling, initial error:" << result.error
-			<< "fallback error:" << result.fallbackError;
+		if (isRestore) {
+			qWarning() << "Failed to restore default Windows power throttling, error:" << result.error;
+		} else {
+			qWarning() << "Failed to disable Windows power throttling, initial error:" << result.error
+				<< "fallback error:" << result.fallbackError;
+		}
 		break;
 	}
 }
+
+/*!
+ * Tracks whether power throttling is currently disabled and avoids redundant
+ * OS calls or repeated attempts on unsupported Windows versions.
+ */
+class PowerThrottlingController
+{
+public:
+	using ApplyFn = std::function<PowerThrottlingResult(bool disable)>;
+
+	explicit PowerThrottlingController(ApplyFn applyFn = {})
+		: m_applyFn(std::move(applyFn))
+	{
+	}
+
+	void setApplyFn(ApplyFn applyFn) { m_applyFn = std::move(applyFn); }
+
+	bool isDisabled() const { return m_isDisabled; }
+	bool isPermanentlyUnsupported() const { return m_permanentlyUnsupported; }
+
+	std::optional<PowerThrottlingResult> setActive(bool active)
+	{
+		if (m_permanentlyUnsupported || !m_applyFn)
+			return std::nullopt;
+		if (active == m_isDisabled)
+			return std::nullopt;
+
+		const PowerThrottlingResult result = m_applyFn(active);
+		logPowerThrottlingResult(result);
+
+		switch (result.status) {
+		case PowerThrottlingResult::Status::DisabledAll:
+		case PowerThrottlingResult::Status::DisabledExecutionSpeedOnly:
+			m_isDisabled = true;
+			break;
+		case PowerThrottlingResult::Status::Restored:
+			m_isDisabled = false;
+			break;
+		case PowerThrottlingResult::Status::Unavailable:
+		case PowerThrottlingResult::Status::Unsupported:
+			m_permanentlyUnsupported = true;
+			break;
+		case PowerThrottlingResult::Status::Failed:
+			break;
+		}
+		return result;
+	}
+
+private:
+	ApplyFn m_applyFn;
+	bool m_isDisabled = false;
+	bool m_permanentlyUnsupported = false;
+};
 
 #ifdef Q_OS_WIN
 
@@ -206,11 +363,8 @@ static_assert(static_cast<std::uint32_t>(ERROR_INVALID_PARAMETER) == kErrorInval
 static_assert(sizeof(NativePowerThrottlingState) == sizeof(PowerThrottlingState),
 	"NativePowerThrottlingState size mismatch");
 
-/*!
- * Resolves kernel32!SetProcessInformation at runtime and disables Windows
- * background EcoQoS and timer-resolution throttling for the current process.
- */
-inline PowerThrottlingResult disableWindowsPowerThrottling()
+template <typename PolicyFn>
+inline PowerThrottlingResult invokeNativePowerThrottling(PolicyFn&& policyFn)
 {
 	const HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
 	if (hKernel32 == nullptr) {
@@ -243,10 +397,10 @@ inline PowerThrottlingResult disableWindowsPowerThrottling()
 #pragma GCC diagnostic pop
 #endif
 	if (setProcessInformation == nullptr) {
-		return disablePowerThrottling(nullptr, static_cast<std::uint32_t>(GetLastError()));
+		return policyFn(nullptr, static_cast<std::uint32_t>(GetLastError()));
 	}
 
-	return disablePowerThrottling(
+	return policyFn(
 		[setProcessInformation](std::uint32_t infoClass,
 			const PowerThrottlingState& state,
 			std::uint32_t stateSize,
@@ -271,7 +425,40 @@ inline PowerThrottlingResult disableWindowsPowerThrottling()
 			}
 			outError = kErrorSuccess;
 			return true;
+		},
+		kErrorSuccess);
+}
+
+/*!
+ * Resolves kernel32!SetProcessInformation at runtime and disables Windows
+ * background EcoQoS and timer-resolution throttling for the current process.
+ */
+inline PowerThrottlingResult disableWindowsPowerThrottling()
+{
+	return invokeNativePowerThrottling(
+		[](const SetProcessInformationFn& fn, std::uint32_t unavailableError) {
+			return disablePowerThrottling(fn, unavailableError);
 		});
+}
+
+/*!
+ * Resolves kernel32!SetProcessInformation at runtime and restores default Windows
+ * EcoQoS and timer-resolution throttling for the current process.
+ */
+inline PowerThrottlingResult restoreWindowsPowerThrottling()
+{
+	return invokeNativePowerThrottling(
+		[](const SetProcessInformationFn& fn, std::uint32_t unavailableError) {
+			return restorePowerThrottling(fn, unavailableError);
+		});
+}
+
+/*!
+ * Disables or restores Windows power throttling based on \a disabled.
+ */
+inline PowerThrottlingResult setWindowsPowerThrottlingDisabled(bool disabled)
+{
+	return disabled ? disableWindowsPowerThrottling() : restoreWindowsPowerThrottling();
 }
 
 #endif // Q_OS_WIN

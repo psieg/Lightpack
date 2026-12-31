@@ -28,8 +28,10 @@
 #include "LedDeviceLightpack.hpp"
 #include "version.h"
 #include <QElapsedTimer>
+#include <QGuiApplication>
 #include <QMessageBox>
 #include <QHBoxLayout>
+#include <QScreen>
 #include <QThread>
 #include "ApiServer.hpp"
 #include "LightpackPluginInterface.hpp"
@@ -54,6 +56,9 @@ using namespace SettingsScope;
 
 LightpackApplication::LightpackApplication(int &argc, char **argv)
 	: QtSingleApplication(argc, argv)
+#ifdef Q_OS_WIN
+	, m_powerThrottlingController(&WindowsPowerThrottling::setWindowsPowerThrottlingDisabled)
+#endif
 {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO;
 	initializeAll();
@@ -63,6 +68,7 @@ LightpackApplication::~LightpackApplication()
 {
 	m_isFinalQuit = true;
 	m_needsBacklightRestartAfterResume = false;
+	updatePowerThrottling();
 
 	for (const auto &filter : m_EventFilters) {
 		if (filter)
@@ -83,10 +89,14 @@ LightpackApplication::~LightpackApplication()
 
 	QApplication::processEvents(QEventLoop::AllEvents, 1000);
 
-	m_ledDeviceManagerThread->quit();
-	m_apiServerThread->quit();
-	m_ledDeviceManagerThread->wait();
-	m_apiServerThread->wait();
+	if (m_ledDeviceManagerThread) {
+		m_ledDeviceManagerThread->quit();
+		m_ledDeviceManagerThread->wait();
+	}
+	if (m_apiServerThread) {
+		m_apiServerThread->quit();
+		m_apiServerThread->wait();
+	}
 
 	delete m_settingsWindow;
 	m_settingsWindow = NULL;
@@ -177,12 +187,16 @@ void LightpackApplication::initializeAll()
 	m_noGui = false;
 
 	processCommandLineArguments();
+	if (m_earlyExitCode.has_value())
+		return;
 
 	printVersionsSoftwareQtOS();
 
 	if (!Settings::Initialize(m_configDirPath, m_isDebugLevelObtainedFromCmdArgs)
 			&& !m_noGui) {
 		runWizardLoop(false);
+		if (m_earlyExitCode.has_value())
+			return;
 	}
 
 	m_isSettingsWindowActive = false;
@@ -272,9 +286,23 @@ void LightpackApplication::runWizardLoop(bool isInitFromSettings)
 {
 	Wizard *w = new Wizard(isInitFromSettings);
 	connect(w, &Wizard::finished, this, &LightpackApplication::quitFromWizard);
+	QMetaObject::Connection msgConn = connect(
+		this, &LightpackApplication::messageReceived, w,
+		[this, w](const QString &message) {
+			if (message == QStringLiteral("quitForWizard")) {
+				qWarning() << "Another wizard launch requested while wizard is open; quitting current wizard instance.";
+				m_earlyExitCode = OK_ErrorCode;
+				w->reject();
+			} else {
+				w->setWindowState(w->windowState() & ~Qt::WindowMinimized);
+				w->raise();
+				w->activateWindow();
+			}
+		});
 	w->setWindowFlags(Qt::WindowStaysOnTopHint);
 	w->show();
 	this->exec();
+	disconnect(msgConn);
 	delete w;
 }
 
@@ -414,6 +442,8 @@ void LightpackApplication::startBacklight()
 		qWarning() << Q_FUNC_INFO << "status contains crap =" << m_backlightStatus;
 		break;
 	}
+
+	updatePowerThrottling();
 }
 void LightpackApplication::onFocusChanged(QWidget *old, QWidget *now)
 {
@@ -433,6 +463,12 @@ void LightpackApplication::onFocusChanged(QWidget *old, QWidget *now)
 
 void LightpackApplication::processMessageWithNoGui(const QString& message)
 {
+	if (message == QStringLiteral("quitForWizard")) {
+		qWarning() << "Wizard was started, quitting!";
+		prepareForShutdown(true);
+		quit();
+		return;
+	}
 	qWarning() << Q_FUNC_INFO << "Cannot process " << message << " with --nogui. Use the network API as an alternative.";
 }
 
@@ -471,6 +507,7 @@ void LightpackApplication::onInteractiveBacklightAction()
 		m_grabManager->setSessionPaused(false);
 	if (needsDeviceWake && m_backlightStatus != Backlight::StatusOff && m_ledDeviceManager)
 		QMetaObject::invokeMethod(m_ledDeviceManager, "switchOnLeds", Qt::QueuedConnection);
+	updatePowerThrottling();
 }
 
 void LightpackApplication::onSessionChange(SystemSession::Status change)
@@ -562,6 +599,7 @@ void LightpackApplication::onSessionChange(SystemSession::Status change)
 					<< "isDisplayOff:" << m_sessionState.isDisplayOff()
 					<< "shouldPauseGrabbing:" << result.shouldPauseGrabbing
 					<< "isLightsTurnedOffBySessionChange:" << m_sessionState.isLightsTurnedOffBySessionChange();
+	updatePowerThrottling();
 }
 
 void LightpackApplication::processCommandLineArguments()
@@ -594,6 +632,7 @@ void LightpackApplication::processCommandLineArguments()
 
 	bool ignore_already_running = false;
 	if (parser.isSetConfigDir()) {
+		m_hasCustomConfigDir = true;
 		determineConfigDir(parser.configDir());
 		//ignore_already_running = true;
 	} else {
@@ -607,25 +646,53 @@ void LightpackApplication::processCommandLineArguments()
 	} else if (parser.isSetWizard()) {
 		if (isRunning()) {
 			DEBUG_LOW_LEVEL << "Application still running, telling it to quit";
-			sendMessage(QStringLiteral("quitForWizard"));
-			QElapsedTimer waitTimer;
-			waitTimer.start();
-			const bool quitCompleted = WizardWaitHelper::waitForInstanceQuit(
-				[this]() { return isRunning(); },
-				[&waitTimer]() { return waitTimer.elapsed(); },
-				[](std::int64_t ms) {
-					QThread::msleep(ms > 0 ? static_cast<unsigned long>(ms) : 0UL);
-				});
-			if (!quitCompleted) {
-				static constexpr char kTimeoutMessage[] =
-					"Timed out waiting for running instance to quit before launching wizard.";
+			static constexpr char kTimeoutMessage[] =
+				"Timed out waiting for running instance to quit before launching wizard.";
+			bool everAcked = false;
+			while (true) {
+				QElapsedTimer waitTimer;
+				waitTimer.start();
+				if (!everAcked) {
+					everAcked = sendMessage(
+						QStringLiteral("quitForWizard"),
+						static_cast<int>(WizardWaitHelper::kWizardSendMessageTimeoutMs));
+				}
+				const std::int64_t totalTimeoutMs = everAcked
+					? WizardWaitHelper::kAckedQuitTimeoutMs
+					: WizardWaitHelper::kDefaultQuitTimeoutMs;
+				const bool quitCompleted = WizardWaitHelper::waitForInstanceQuit(
+					[this]() { return isRunning(); },
+					[&waitTimer]() { return waitTimer.elapsed(); },
+					[](std::int64_t ms) {
+						QThread::msleep(WizardWaitHelper::clampSleepMs(ms));
+					},
+					totalTimeoutMs);
+				if (quitCompleted)
+					break;
+
 				qWarning() << kTimeoutMessage;
-				outputMessage(QString::fromLatin1(kTimeoutMessage));
-				::exit(WizardQuitTimeout_ErrorCode);
+				if (!canShowGuiDialogs()) {
+					m_earlyExitCode = WizardQuitTimeout_ErrorCode;
+					return;
+				}
+				const QMessageBox::StandardButton choice = QMessageBox::warning(
+					nullptr,
+					QStringLiteral("Prismatik"),
+					tr("Timed out waiting for the running Prismatik instance to quit before launching the wizard.\n\nWould you like to wait longer?"),
+					QMessageBox::Retry | QMessageBox::Cancel,
+					QMessageBox::Retry);
+				if (choice != QMessageBox::Retry) {
+					m_earlyExitCode = WizardQuitTimeout_ErrorCode;
+					return;
+				}
+				if (!isRunning())
+					break;
 			}
 		}
 		bool isInitFromSettings = Settings::Initialize(m_configDirPath, false);
 		runWizardLoop(isInitFromSettings);
+		if (m_earlyExitCode.has_value())
+			return;
 	}
 
 	// 'on' and 'off' are mutually exclusive also
@@ -668,12 +735,70 @@ void LightpackApplication::processCommandLineArguments()
 		qDebug() << "Debug level" << g_debugLevel;
 }
 
+bool LightpackApplication::canShowGuiDialogs() const
+{
+	if (m_noGui)
+		return false;
+	const QString platform = QGuiApplication::platformName();
+	if (platform.isEmpty()
+		|| platform.compare(QStringLiteral("offscreen"), Qt::CaseInsensitive) == 0
+		|| platform.compare(QStringLiteral("minimal"), Qt::CaseInsensitive) == 0
+		|| platform.compare(QStringLiteral("minimalegl"), Qt::CaseInsensitive) == 0
+		|| platform.compare(QStringLiteral("vnc"), Qt::CaseInsensitive) == 0) {
+		return false;
+	}
+	if (QGuiApplication::screens().isEmpty())
+		return false;
+#ifdef Q_OS_WIN
+#ifndef WSF_VISIBLE
+#define WSF_VISIBLE 0x0001
+#endif
+	HWINSTA windowStation = GetProcessWindowStation();
+	if (windowStation == nullptr)
+		return false;
+	USEROBJECTFLAGS flags{};
+	DWORD needed = 0;
+	if (!GetUserObjectInformationW(windowStation, UOI_FLAGS, &flags, sizeof(flags), &needed))
+		return false;
+	if ((flags.dwFlags & WSF_VISIBLE) == 0)
+		return false;
+#endif
+	return true;
+}
+
 void LightpackApplication::outputMessage(const QString& message) const
 {
 #ifdef Q_OS_WIN
-	QMessageBox::information(NULL, QStringLiteral("Prismatik"), message, QMessageBox::Ok);
-#else
+	if (canShowGuiDialogs()) {
+		QMessageBox::information(NULL, QStringLiteral("Prismatik"), message, QMessageBox::Ok);
+		return;
+	}
+#endif
 	fprintf(stderr, "%s\n", message.toStdString().c_str());
+}
+
+void LightpackApplication::updatePowerThrottling()
+{
+#ifdef Q_OS_WIN
+	if (m_isFinalQuit || m_isPreparingForShutdown) {
+		m_powerThrottlingController.setActive(false);
+		return;
+	}
+	const SessionStateTracker::Policy sessionPolicy = currentSessionPolicy();
+	WindowsPowerThrottling::ActiveState state;
+	state.isBacklightEnabled = (m_backlightStatus == Backlight::StatusOn
+		|| m_backlightStatus == Backlight::StatusDeviceError);
+	state.isFinalQuit = m_isFinalQuit;
+	state.isPreparingForShutdown = m_isPreparingForShutdown;
+	state.isAmbilightMode = (Settings::getLightpackMode() == Lightpack::AmbilightMode);
+	state.isApiOrPluginLocked = (m_deviceLockStatus == DeviceLocked::Api
+		|| m_deviceLockStatus == DeviceLocked::Plugin);
+	state.isApiPersistLocked = (m_deviceLockStatus == DeviceLocked::ApiPersist);
+	state.isSessionEnding = m_sessionState.isEnding();
+	state.isSessionSuspending = m_sessionState.isSuspending();
+	state.shouldPauseGrabbing = m_sessionState.shouldPauseGrabbing(sessionPolicy);
+	state.shouldHoldLightsOff = m_sessionState.shouldHoldLightsOff(sessionPolicy);
+	m_powerThrottlingController.setActive(WindowsPowerThrottling::shouldDisablePowerThrottling(state));
 #endif
 }
 
@@ -1021,26 +1146,29 @@ void LightpackApplication::prepareForShutdown(bool isFinalQuit)
 		return;
 
 	if (m_isPreparingForShutdown) {
-		if (isFinalQuit && !wasFinalQuit
-			&& m_ledDeviceManager
-			&& m_ledDeviceManagerThread
-			&& m_ledDeviceManagerThread->isRunning())
-		{
-			if (QThread::currentThread() == m_ledDeviceManagerThread) {
-				m_ledDeviceManager->prepareForShutdownSync(!keepLightsOn, 1000, true);
-			} else {
-				QMetaObject::invokeMethod(
-					m_ledDeviceManager,
-					"prepareForShutdownSync",
-					Qt::BlockingQueuedConnection,
-					Q_ARG(bool, !keepLightsOn),
-					Q_ARG(int, 1000),
-					Q_ARG(bool, true));
+		if (isFinalQuit && !wasFinalQuit) {
+			updatePowerThrottling();
+			if (m_ledDeviceManager
+				&& m_ledDeviceManagerThread
+				&& m_ledDeviceManagerThread->isRunning())
+			{
+				if (QThread::currentThread() == m_ledDeviceManagerThread) {
+					m_ledDeviceManager->prepareForShutdownSync(!keepLightsOn, 1000, true);
+				} else {
+					QMetaObject::invokeMethod(
+						m_ledDeviceManager,
+						"prepareForShutdownSync",
+						Qt::BlockingQueuedConnection,
+						Q_ARG(bool, !keepLightsOn),
+						Q_ARG(int, 1000),
+						Q_ARG(bool, true));
+				}
 			}
 		}
 		return;
 	}
 	m_isPreparingForShutdown = true;
+	updatePowerThrottling();
 
 	if (!isFinalQuit) {
 		m_needsBacklightRestartAfterResume = true;
@@ -1184,6 +1312,7 @@ void LightpackApplication::settingsChanged()
 		m_soundManager->reset();
 #endif
 
+	updatePowerThrottling();
 }
 
 void LightpackApplication::showLedWidgets(bool visible)

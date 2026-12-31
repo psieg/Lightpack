@@ -43,7 +43,6 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#include "WindowsPowerThrottling.hpp"
 #endif
 
 #ifdef Q_OS_MACOS
@@ -137,10 +136,6 @@ int main(int argc, char **argv)
 	SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_APPLICATION_DIR);
 	SetSearchPathMode(BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE | BASE_SEARCH_PATH_PERMANENT);
 
-	// Opt out of Windows background EcoQoS and timer-resolution throttling when minimized to tray.
-	const WindowsPowerThrottling::PowerThrottlingResult powerThrottlingResult =
-		WindowsPowerThrottling::disableWindowsPowerThrottling();
-
 	// Mutex used by InnoSetup to detect that app is runnning.
 	// http://www.jrsoftware.org/ishelp/index.php?topic=setup_appmutex
 	HANDLE appMutex = CreateMutexW(NULL, FALSE, L"LightpackAppMutex");
@@ -153,15 +148,21 @@ int main(int argc, char **argv)
 
 	LightpackApplication lightpackApp(argc, argv);
 
+	if (const std::optional<int> earlyExit = lightpackApp.earlyExitCode()) {
+#if defined Q_OS_MACOS && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_10_9
+		if (endActivityRequired)
+			[[NSProcessInfo processInfo] endActivity: activity];
+#elif defined Q_OS_WIN
+		CloseHandle(appMutex);
+#endif
+		return *earlyExit;
+	}
+
 	// init the logger after initializeAll to know the configured debugLevel
 
 	const int logInitResult = g_debugLevel > 0 ? logWriter.initEnabled(lightpackApp.configDir() + "/Logs") : logWriter.initDisabled(lightpackApp.configDir() + "/Logs");
 	if (logInitResult != LightpackApplication::OK_ErrorCode)
 		exit(logInitResult);
-
-#ifdef Q_OS_WIN
-	WindowsPowerThrottling::logPowerThrottlingResult(powerThrottlingResult);
-#endif
 
 	Q_INIT_RESOURCE(LightpackResources);
 

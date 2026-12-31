@@ -55,6 +55,10 @@
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
+#if !defined(Q_OS_MACOS)
+#include <QStandardPaths>
+#include <sys/stat.h>
+#endif
 #endif
 
 namespace QtLP_Private {
@@ -65,6 +69,45 @@ namespace QtLP_Private {
 #include "qtlockedfile_unix.cpp"
 #endif
 }
+
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS)
+namespace {
+
+bool isPrivateUserDir(const QString &path)
+{
+	struct stat st;
+	if (::lstat(QFile::encodeName(path).constData(), &st) != 0)
+		return false;
+	if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode))
+		return false;
+	if (st.st_uid != ::getuid())
+		return false;
+	return (st.st_mode & 0022) == 0;
+}
+
+QString resolvePeerRuntimeDir()
+{
+	const QString runtimeDir = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+	if (!runtimeDir.isEmpty()) {
+		QDir().mkpath(runtimeDir);
+		if (isPrivateUserDir(runtimeDir))
+			return QDir(runtimeDir).absolutePath();
+	}
+
+	const QString cacheDir = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation);
+	if (!cacheDir.isEmpty()) {
+		const QString subDir = cacheDir + QLatin1String("/qtsingleapp");
+		QDir().mkpath(subDir);
+		::chmod(QFile::encodeName(subDir).constData(), 0700);
+		if (isPrivateUserDir(subDir))
+			return QDir(subDir).absolutePath();
+	}
+
+	return QDir(QDir::tempPath()).absolutePath();
+}
+
+} // namespace
+#endif
 
 const char* QtLocalPeer::ack = "ack";
 
@@ -105,11 +148,34 @@ QtLocalPeer::QtLocalPeer(QObject* parent, const QString &appId)
 #endif
 
 	server = new QLocalServer(this);
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS)
+	const QString peerDir = resolvePeerRuntimeDir();
+	const QString lockName = peerDir + QLatin1Char('/') + socketName + QLatin1String("-lockfile");
+	lockFile.setFileName(lockName);
+	if (lockFile.open(QIODevice::ReadWrite))
+		lockFile.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+	const QString candidateSocketPath = peerDir + QLatin1Char('/') + socketName;
+	socketPath = (candidateSocketPath.toUtf8().size() < 104) ? candidateSocketPath : socketName;
+#else
 	QString lockName = QDir(QDir::tempPath()).absolutePath()
 						+ QLatin1Char('/') + socketName
 						+ QLatin1String("-lockfile");
+	socketPath = socketName;
 	lockFile.setFileName(lockName);
 	lockFile.open(QIODevice::ReadWrite);
+#endif
+}
+
+
+QtLocalPeer::~QtLocalPeer()
+{
+	if (server) {
+		server->close();
+		delete server;
+		server = nullptr;
+	}
+	if (lockFile.isOpen())
+		lockFile.unlock();
 }
 
 
@@ -123,12 +189,15 @@ bool QtLocalPeer::isClient()
 		return true;
 
 	server->setSocketOptions(QLocalServer::UserAccessOption);
-	bool res = server->listen(socketName);
+	bool res = server->listen(socketPath);
 #if defined(Q_OS_UNIX) && (QT_VERSION >= QT_VERSION_CHECK(4,5,0))
 	// ### Workaround
 	if (!res && server->serverError() == QAbstractSocket::AddressInUseError) {
-		QFile::remove(QDir::cleanPath(QDir::tempPath())+QLatin1Char('/')+socketName);
-		res = server->listen(socketName);
+		const QString staleSocketPath = socketPath.startsWith(QLatin1Char('/'))
+			? socketPath
+			: (QDir::cleanPath(QDir::tempPath()) + QLatin1Char('/') + socketPath);
+		QFile::remove(staleSocketPath);
+		res = server->listen(socketPath);
 	}
 #endif
 	if (!res)
@@ -143,15 +212,33 @@ bool QtLocalPeer::sendMessage(const QString &message, int timeout)
 	if (!isClient())
 		return false;
 
+	const qint64 totalTimeoutMs = (timeout > 0) ? static_cast<qint64>(timeout) : 0;
+	if (totalTimeoutMs <= 0)
+		return false;
+
+	QElapsedTimer sendTimer;
+	sendTimer.start();
+	auto remainingMs = [&sendTimer, totalTimeoutMs]() -> int {
+		const qint64 rem = totalTimeoutMs - sendTimer.elapsed();
+		return rem > 0 ? static_cast<int>(rem) : 0;
+	};
+
 	QLocalSocket socket;
 	bool connOk = false;
 	for(int i = 0; i < 2; i++) {
+		const int rem = remainingMs();
+		if (rem <= 0)
+			return false;
 		// Try twice, in case the other instance is just starting up
-		socket.connectToServer(socketName);
-		connOk = socket.waitForConnected(timeout/2);
+		socket.connectToServer(socketPath);
+		const int connectWait = (i == 0) ? qMax(1, rem / 2) : rem;
+		connOk = socket.waitForConnected(connectWait);
 		if (connOk || i)
 			break;
-		int ms = 250;
+		const int sleepRem = remainingMs();
+		if (sleepRem <= 0)
+			return false;
+		const int ms = qMin(250, sleepRem);
 #if defined(Q_OS_WIN)
 		Sleep(DWORD(ms));
 #else
@@ -165,13 +252,25 @@ bool QtLocalPeer::sendMessage(const QString &message, int timeout)
 	QByteArray uMsg(message.toUtf8());
 	QDataStream ds(&socket);
 	ds.writeBytes(uMsg.constData(), uMsg.size());
-	bool res = socket.waitForBytesWritten(timeout);
-	if (res) {
-		res &= socket.waitForReadyRead(timeout);	// wait for ack
-		if (res)
-			res &= (socket.read(qstrlen(ack)) == ack);
+	int rem = remainingMs();
+	if (rem <= 0 || !socket.waitForBytesWritten(rem))
+		return false;
+
+	const int ackLen = static_cast<int>(qstrlen(ack));
+	QByteArray ackBuf;
+	ackBuf.reserve(ackLen);
+	while (ackBuf.size() < ackLen) {
+		if (socket.bytesAvailable() == 0) {
+			rem = remainingMs();
+			if (rem <= 0 || !socket.waitForReadyRead(rem))
+				return false;
+		}
+		const QByteArray chunk = socket.read(ackLen - ackBuf.size());
+		if (chunk.isEmpty())
+			return false;
+		ackBuf.append(chunk);
 	}
-	return res;
+	return ackBuf == QByteArray(ack, ackLen);
 }
 
 
@@ -221,8 +320,17 @@ void QtLocalPeer::receiveConnection()
 		uMsgBuf += got;
 	}
 	QString message(QString::fromUtf8(uMsg));
-	socket->write(ack, qstrlen(ack));
-	socket->waitForBytesWritten(500);
+	const qint64 ackLen = static_cast<qint64>(qstrlen(ack));
+	bool ackSent = (socket->state() == QLocalSocket::ConnectedState)
+		&& (socket->write(ack, ackLen) == ackLen);
+	if (ackSent && socket->bytesToWrite() > 0) {
+		ackSent = socket->waitForBytesWritten(500) && (socket->bytesToWrite() == 0);
+	}
+	if (!ackSent) {
+		qWarning("QtLocalPeer: Peer disconnected before ACK; dropping message");
+		delete socket;
+		return;
+	}
 	socket->waitForDisconnected(500); // make sure client reads ack
 	delete socket;
 	emit messageReceived(message); //### (might take a long time to return)
