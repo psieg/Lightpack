@@ -521,7 +521,7 @@ void LightpackCommandLineParserTest::testCase_qtLocalPeerTeardownAndHandoff()
 			}
 			if (forward)
 				forward(type, ctx, msg);
-			else if (type >= QtCriticalMsg)
+			else if (type == QtCriticalMsg || type == QtFatalMsg)
 				std::fprintf(stderr, "%s\n", qPrintable(msg));
 		}
 	} warningCapture;

@@ -129,7 +129,7 @@ private:
 		}
 		if (forward != nullptr) {
 			forward(type, context, msg);
-		} else if (type >= QtCriticalMsg) {
+		} else if (type == QtCriticalMsg || type == QtFatalMsg) {
 			std::fprintf(stderr, "%s\n", qPrintable(msg));
 		}
 	}
