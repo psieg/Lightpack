@@ -259,6 +259,8 @@ bool QtLocalPeer::sendMessage(const QString &message, int timeout)
 		return rem > 0 ? static_cast<int>(rem) : 0;
 	};
 
+	qint64 sentBytes = 0;
+	bool sendErrored = false;
 	QLocalSocket socket;
 	bool connOk = false;
 	for(int i = 0; i < 2; i++) {
@@ -287,13 +289,26 @@ bool QtLocalPeer::sendMessage(const QString &message, int timeout)
 		return false;
 
 	QByteArray uMsg(message.toUtf8());
-	QDataStream ds(&socket);
-	ds.writeBytes(uMsg.constData(), uMsg.size());
-	while (socket.bytesToWrite() > 0) {
+	QByteArray frame;
+	{
+		QDataStream ds(&frame, QIODevice::WriteOnly);
+		ds.writeBytes(uMsg.constData(), static_cast<uint>(uMsg.size()));
+	}
+	QObject::connect(&socket, &QIODevice::bytesWritten, &socket, [&sentBytes](qint64 bytes) {
+		sentBytes += bytes;
+	});
+	QObject::connect(&socket, &QLocalSocket::errorOccurred, &socket, [&sendErrored](QLocalSocket::LocalSocketError) {
+		sendErrored = true;
+	});
+	if (socket.write(frame) != frame.size())
+		return false;
+	while (!sendErrored && (socket.bytesToWrite() > 0 || sentBytes < frame.size())) {
 		const int rem = remainingMs();
 		if (rem <= 0 || !socket.waitForBytesWritten(rem))
 			return false;
 	}
+	if (sendErrored || sentBytes != frame.size() || socket.bytesToWrite() != 0)
+		return false;
 
 	const int ackLen = static_cast<int>(qstrlen(ack));
 	QByteArray ackBuf;
@@ -360,18 +375,28 @@ void QtLocalPeer::receiveConnection()
 	}
 	QString message(QString::fromUtf8(uMsg));
 	const qint64 ackLen = static_cast<qint64>(qstrlen(ack));
+	qint64 ackBytesWritten = 0;
+	bool ackErrored = false;
+	QObject::connect(socket, &QIODevice::bytesWritten, socket, [&ackBytesWritten](qint64 bytes) {
+		ackBytesWritten += bytes;
+	});
+	QObject::connect(socket, &QLocalSocket::errorOccurred, socket, [&ackErrored](QLocalSocket::LocalSocketError) {
+		ackErrored = true;
+	});
 	bool ackSent = (socket->state() == QLocalSocket::ConnectedState)
 		&& (socket->write(ack, ackLen) == ackLen);
-	if (ackSent && socket->bytesToWrite() > 0) {
+	if (ackSent) {
 		QElapsedTimer ackTimer;
 		ackTimer.start();
-		while (socket->bytesToWrite() > 0) {
+		while (!ackErrored && (socket->bytesToWrite() > 0 || ackBytesWritten < ackLen)) {
 			const qint64 remMs = 500 - ackTimer.elapsed();
 			if (remMs <= 0 || !socket->waitForBytesWritten(static_cast<int>(remMs))) {
 				ackSent = false;
 				break;
 			}
 		}
+		if (ackErrored || ackBytesWritten != ackLen || socket->bytesToWrite() != 0)
+			ackSent = false;
 	}
 	if (!ackSent) {
 		qWarning("QtLocalPeer: Peer disconnected before ACK; dropping message");

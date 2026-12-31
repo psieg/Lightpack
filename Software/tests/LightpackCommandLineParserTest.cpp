@@ -529,14 +529,30 @@ void LightpackCommandLineParserTest::testCase_qtLocalPeerTeardownAndHandoff()
 	QVERIFY(!peer3.isClient());
 	QSignalSpy spy(&peer3, &QtLocalPeer::messageReceived);
 
+	qint64 written = 0;
+	bool writeErrored = false;
 	QLocalSocket client;
+	QObject::connect(&client, &QIODevice::bytesWritten, &client, [&written](qint64 bytes) {
+		written += bytes;
+	});
+	QObject::connect(&client, &QLocalSocket::errorOccurred, &client, [&writeErrored](QLocalSocket::LocalSocketError) {
+		writeErrored = true;
+	});
 	client.connectToServer(peer3.serverAddress());
 	QVERIFY(client.waitForConnected(2000));
 
-	QByteArray payload = QByteArrayLiteral("staleQuit");
-	QDataStream ds(&client);
-	ds.writeBytes(payload.constData(), static_cast<uint>(payload.size()));
-	QVERIFY(client.waitForBytesWritten(2000));
+	const QByteArray payload = QByteArrayLiteral("staleQuit");
+	QByteArray frame;
+	{
+		QDataStream ds(&frame, QIODevice::WriteOnly);
+		ds.writeBytes(payload.constData(), static_cast<uint>(payload.size()));
+	}
+	QCOMPARE(client.write(frame), frame.size());
+	while (!writeErrored && (client.bytesToWrite() > 0 || written < frame.size())) {
+		QVERIFY(client.waitForBytesWritten(2000));
+	}
+	QVERIFY(!writeErrored);
+	QCOMPARE(written, frame.size());
 
 	client.disconnectFromServer();
 	if (client.state() != QLocalSocket::UnconnectedState)

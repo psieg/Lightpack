@@ -237,6 +237,8 @@ jobs:
           set PATH=%QT_ROOT_DIR%\bin;%PATH%
           set QT_QPA_PLATFORM=offscreen
           set QT_PLUGIN_PATH=%QT_ROOT_DIR%\plugins
+          set QT_ASSUME_STDERR_HAS_CONSOLE=1
+          set QT_FORCE_STDERR_LOGGING=1
           set TEST_EXE=%CD%\tests\bin\LightpackTests.exe
           if not exist "%TEST_EXE%" (
             echo LightpackTests.exe not found at %TEST_EXE%
@@ -256,7 +258,7 @@ jobs:
           )
           mkdir "%TEST_WORKDIR%" || exit /b 1
           pushd "%TEST_WORKDIR%" || exit /b 1
-          "%TEST_EXE%"
+          "%TEST_EXE%" -o -,txt
           set TEST_RC=%ERRORLEVEL%
           popd
           rmdir /s /q "%TEST_WORKDIR%"
