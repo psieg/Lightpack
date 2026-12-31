@@ -100,7 +100,7 @@ QString resolvePeerRuntimeDir()
 	const QString runtimeDir = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
 	if (!runtimeDir.isEmpty()) {
 		QDir().mkpath(runtimeDir);
-		if (ensurePrivateUserDir(runtimeDir, true))
+		if (ensurePrivateUserDir(runtimeDir, false))
 			return QDir(runtimeDir).absolutePath();
 	}
 
@@ -178,7 +178,13 @@ QtLocalPeer::QtLocalPeer(QObject* parent, const QString &appId)
 			qWarning("QtLocalPeer: Socket path '%s' exceeds Unix domain limit; falling back lockfile and socket to '%s'",
 				qPrintable(candidateSocketPath), qPrintable(tempDir));
 			peerDir = tempDir;
-			candidateSocketPath = peerDir + QLatin1Char('/') + resolvedSocketBasename;
+			const QString tempFullCandidate = peerDir + QLatin1Char('/') + resolvedSocketBasename;
+			if (tempFullCandidate.toUtf8().size() < 104) {
+				candidateSocketPath = tempFullCandidate;
+			} else {
+				resolvedSocketBasename = shortBasename;
+				candidateSocketPath = peerDir + QLatin1Char('/') + resolvedSocketBasename;
+			}
 		}
 	}
 	const QString lockName = peerDir + QLatin1Char('/') + resolvedSocketBasename + QLatin1String("-lockfile");

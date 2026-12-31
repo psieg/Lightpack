@@ -87,7 +87,8 @@ LightpackApplication::~LightpackApplication()
 	if (m_pluginManager)
 		m_pluginManager->StopPlugins();
 
-	QApplication::processEvents(QEventLoop::AllEvents, 1000);
+	if (!m_earlyExitCode.has_value())
+		QApplication::processEvents(QEventLoop::AllEvents, 1000);
 
 	if (m_ledDeviceManagerThread) {
 		m_ledDeviceManagerThread->quit();
@@ -165,7 +166,8 @@ void LightpackApplication::determineConfigDir(QString overrideDir)
 			if (dir.mkdir(appDirPath) == false)
 			{
 				cerr << "Failed mkdir '" << appDirPath.toStdString() << "' for application generated stuff. Exit." << endl;
-				exit(LightpackApplication::AppDirectoryCreationFail_ErrorCode);
+				m_earlyExitCode = LightpackApplication::AppDirectoryCreationFail_ErrorCode;
+				return;
 			}
 		}
 	}
@@ -232,7 +234,7 @@ void LightpackApplication::initializeAll()
 		else
 			m_settingsWindow->setVisible(true);
 		m_settingsWindow->connectSignalsSlots();
-		connect(this, &LightpackApplication::postInitialization, m_settingsWindow, &SettingsWindow::onPostInit);
+		connect(this, &LightpackApplication::postInitialization, m_settingsWindow, &SettingsWindow::onPostInit, Qt::QueuedConnection);
 //		m_settingsWindow->profileSwitch(Settings::getCurrentProfileName());
 		// Process messages from another instances in SettingsWindow
 		disconnect(earlyMsgConn);
@@ -663,6 +665,8 @@ void LightpackApplication::processCommandLineArguments()
 	} else {
 		determineConfigDir();
 	}
+	if (m_earlyExitCode.has_value())
+		return;
 
 	// these two options are mutually exclusive
 	if (parser.isSetNoGUI()) {

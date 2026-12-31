@@ -9,6 +9,7 @@
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
+#include <QList>
 #include <QLocalSocket>
 #include <QMutex>
 #include <QMutexLocker>
@@ -16,12 +17,15 @@
 #include <QProcessEnvironment>
 #include <QSignalSpy>
 #include <QStandardPaths>
+#include <QStringList>
 #include <QThread>
 #include <QTimer>
 #include <QUuid>
+#include <QtGlobal>
 #include <QtTest>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <memory>
 #include <vector>
@@ -387,6 +391,9 @@ void LightpackCommandLineParserTest::testCase_qtLocalPeerTeardownAndHandoff()
 
 		QVERIFY(peer1->serverAddress().startsWith(QLatin1Char('/')));
 		QCOMPARE(QFileInfo(peer1->serverAddress()).absolutePath(), lockDir);
+		QVERIFY2(lockDir != QDir(QDir::tempPath()).absolutePath()
+				|| (!runtimeDir.isEmpty() && QDir(runtimeDir).absolutePath() == lockDir),
+			qPrintable(QStringLiteral("Expected private non-temp lock dir, got %1").arg(lockDir)));
 	}
 #endif
 
@@ -483,7 +490,6 @@ void LightpackCommandLineParserTest::testCase_qtLocalPeerTeardownAndHandoff()
 			stack().removeOne(this);
 			if (stack().isEmpty()) {
 				qInstallMessageHandler(baseHandler());
-				baseHandler() = nullptr;
 			}
 		}
 		bool contains(const QString &needle) const
@@ -515,6 +521,8 @@ void LightpackCommandLineParserTest::testCase_qtLocalPeerTeardownAndHandoff()
 			}
 			if (forward)
 				forward(type, ctx, msg);
+			else if (type >= QtCriticalMsg)
+				std::fprintf(stderr, "%s\n", qPrintable(msg));
 		}
 	} warningCapture;
 
