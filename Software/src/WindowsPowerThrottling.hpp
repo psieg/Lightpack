@@ -294,21 +294,34 @@ public:
 			return std::nullopt;
 
 		const PowerThrottlingResult result = m_applyFn(active);
-		logPowerThrottlingResult(result);
 
 		switch (result.status) {
 		case PowerThrottlingResult::Status::DisabledAll:
 		case PowerThrottlingResult::Status::DisabledExecutionSpeedOnly:
+			m_lastLoggedFailure.reset();
+			logPowerThrottlingResult(result);
 			m_isDisabled = true;
 			break;
 		case PowerThrottlingResult::Status::Restored:
+			m_lastLoggedFailure.reset();
+			logPowerThrottlingResult(result);
 			m_isDisabled = false;
 			break;
 		case PowerThrottlingResult::Status::Unavailable:
 		case PowerThrottlingResult::Status::Unsupported:
+			m_lastLoggedFailure.reset();
+			logPowerThrottlingResult(result);
 			m_permanentlyUnsupported = true;
 			break;
 		case PowerThrottlingResult::Status::Failed:
+			if (!m_lastLoggedFailure.has_value()
+				|| m_lastLoggedFailure->operation != result.operation
+				|| m_lastLoggedFailure->status != result.status
+				|| m_lastLoggedFailure->error != result.error
+				|| m_lastLoggedFailure->fallbackError != result.fallbackError) {
+				logPowerThrottlingResult(result);
+				m_lastLoggedFailure = result;
+			}
 			break;
 		}
 		return result;
@@ -318,6 +331,7 @@ private:
 	ApplyFn m_applyFn;
 	bool m_isDisabled = false;
 	bool m_permanentlyUnsupported = false;
+	std::optional<PowerThrottlingResult> m_lastLoggedFailure;
 };
 
 #ifdef Q_OS_WIN
@@ -364,11 +378,14 @@ static_assert(sizeof(NativePowerThrottlingState) == sizeof(PowerThrottlingState)
 	"NativePowerThrottlingState size mismatch");
 
 template <typename PolicyFn>
-inline PowerThrottlingResult invokeNativePowerThrottling(PolicyFn&& policyFn)
+inline PowerThrottlingResult invokeNativePowerThrottling(
+	PowerThrottlingResult::Operation operation,
+	PolicyFn&& policyFn)
 {
 	const HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
 	if (hKernel32 == nullptr) {
 		PowerThrottlingResult result;
+		result.operation = operation;
 		result.status = PowerThrottlingResult::Status::Failed;
 		result.error = static_cast<std::uint32_t>(GetLastError());
 		return result;
@@ -436,6 +453,7 @@ inline PowerThrottlingResult invokeNativePowerThrottling(PolicyFn&& policyFn)
 inline PowerThrottlingResult disableWindowsPowerThrottling()
 {
 	return invokeNativePowerThrottling(
+		PowerThrottlingResult::Operation::Disable,
 		[](const SetProcessInformationFn& fn, std::uint32_t unavailableError) {
 			return disablePowerThrottling(fn, unavailableError);
 		});
@@ -448,6 +466,7 @@ inline PowerThrottlingResult disableWindowsPowerThrottling()
 inline PowerThrottlingResult restoreWindowsPowerThrottling()
 {
 	return invokeNativePowerThrottling(
+		PowerThrottlingResult::Operation::Restore,
 		[](const SetProcessInformationFn& fn, std::uint32_t unavailableError) {
 			return restorePowerThrottling(fn, unavailableError);
 		});

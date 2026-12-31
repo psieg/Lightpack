@@ -57,6 +57,7 @@
 #include <unistd.h>
 #if !defined(Q_OS_MACOS)
 #include <QStandardPaths>
+#include <fcntl.h>
 #include <sys/stat.h>
 #endif
 #endif
@@ -73,16 +74,25 @@ namespace QtLP_Private {
 #if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS)
 namespace {
 
-bool isPrivateUserDir(const QString &path)
+bool ensurePrivateUserDir(const QString &path, bool tightenPerms)
 {
+	const QByteArray encoded = QFile::encodeName(path);
+	const int fd = ::open(encoded.constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+
+	bool ok = false;
 	struct stat st;
-	if (::lstat(QFile::encodeName(path).constData(), &st) != 0)
-		return false;
-	if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode))
-		return false;
-	if (st.st_uid != ::getuid())
-		return false;
-	return (st.st_mode & 0022) == 0;
+	if (::fstat(fd, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == ::getuid()) {
+		if ((st.st_mode & 0077) == 0) {
+			ok = true;
+		} else if (tightenPerms && ::fchmod(fd, 0700) == 0
+			&& ::fstat(fd, &st) == 0 && (st.st_mode & 0077) == 0) {
+			ok = true;
+		}
+	}
+	::close(fd);
+	return ok;
 }
 
 QString resolvePeerRuntimeDir()
@@ -90,7 +100,7 @@ QString resolvePeerRuntimeDir()
 	const QString runtimeDir = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
 	if (!runtimeDir.isEmpty()) {
 		QDir().mkpath(runtimeDir);
-		if (isPrivateUserDir(runtimeDir))
+		if (ensurePrivateUserDir(runtimeDir, true))
 			return QDir(runtimeDir).absolutePath();
 	}
 
@@ -98,12 +108,14 @@ QString resolvePeerRuntimeDir()
 	if (!cacheDir.isEmpty()) {
 		const QString subDir = cacheDir + QLatin1String("/qtsingleapp");
 		QDir().mkpath(subDir);
-		::chmod(QFile::encodeName(subDir).constData(), 0700);
-		if (isPrivateUserDir(subDir))
+		if (ensurePrivateUserDir(subDir, true))
 			return QDir(subDir).absolutePath();
 	}
 
-	return QDir(QDir::tempPath()).absolutePath();
+	const QString tempDir = QDir(QDir::tempPath()).absolutePath();
+	qWarning("QtLocalPeer: No private runtime/cache directory available; falling back to tempPath '%s'",
+		qPrintable(tempDir));
+	return tempDir;
 }
 
 } // namespace
@@ -149,13 +161,31 @@ QtLocalPeer::QtLocalPeer(QObject* parent, const QString &appId)
 
 	server = new QLocalServer(this);
 #if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS)
-	const QString peerDir = resolvePeerRuntimeDir();
-	const QString lockName = peerDir + QLatin1Char('/') + socketName + QLatin1String("-lockfile");
+	QString peerDir = resolvePeerRuntimeDir();
+	QString resolvedSocketBasename = socketName;
+	QString candidateSocketPath = peerDir + QLatin1Char('/') + resolvedSocketBasename;
+	if (candidateSocketPath.toUtf8().size() >= 104) {
+		const QString shortBasename = QLatin1String("lp-")
+			+ QString::number(idNum, 16)
+			+ QLatin1Char('-')
+			+ QString::number(::getuid(), 16);
+		const QString shortCandidate = peerDir + QLatin1Char('/') + shortBasename;
+		if (shortCandidate.toUtf8().size() < 104) {
+			resolvedSocketBasename = shortBasename;
+			candidateSocketPath = shortCandidate;
+		} else {
+			const QString tempDir = QDir(QDir::tempPath()).absolutePath();
+			qWarning("QtLocalPeer: Socket path '%s' exceeds Unix domain limit; falling back lockfile and socket to '%s'",
+				qPrintable(candidateSocketPath), qPrintable(tempDir));
+			peerDir = tempDir;
+			candidateSocketPath = peerDir + QLatin1Char('/') + resolvedSocketBasename;
+		}
+	}
+	const QString lockName = peerDir + QLatin1Char('/') + resolvedSocketBasename + QLatin1String("-lockfile");
 	lockFile.setFileName(lockName);
 	if (lockFile.open(QIODevice::ReadWrite))
 		lockFile.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
-	const QString candidateSocketPath = peerDir + QLatin1Char('/') + socketName;
-	socketPath = (candidateSocketPath.toUtf8().size() < 104) ? candidateSocketPath : socketName;
+	socketPath = candidateSocketPath;
 #else
 	QString lockName = QDir(QDir::tempPath()).absolutePath()
 						+ QLatin1Char('/') + socketName
@@ -235,6 +265,7 @@ bool QtLocalPeer::sendMessage(const QString &message, int timeout)
 		connOk = socket.waitForConnected(connectWait);
 		if (connOk || i)
 			break;
+		socket.abort();
 		const int sleepRem = remainingMs();
 		if (sleepRem <= 0)
 			return false;
@@ -252,16 +283,18 @@ bool QtLocalPeer::sendMessage(const QString &message, int timeout)
 	QByteArray uMsg(message.toUtf8());
 	QDataStream ds(&socket);
 	ds.writeBytes(uMsg.constData(), uMsg.size());
-	int rem = remainingMs();
-	if (rem <= 0 || !socket.waitForBytesWritten(rem))
-		return false;
+	while (socket.bytesToWrite() > 0) {
+		const int rem = remainingMs();
+		if (rem <= 0 || !socket.waitForBytesWritten(rem))
+			return false;
+	}
 
 	const int ackLen = static_cast<int>(qstrlen(ack));
 	QByteArray ackBuf;
 	ackBuf.reserve(ackLen);
 	while (ackBuf.size() < ackLen) {
 		if (socket.bytesAvailable() == 0) {
-			rem = remainingMs();
+			const int rem = remainingMs();
 			if (rem <= 0 || !socket.waitForReadyRead(rem))
 				return false;
 		}
@@ -324,7 +357,15 @@ void QtLocalPeer::receiveConnection()
 	bool ackSent = (socket->state() == QLocalSocket::ConnectedState)
 		&& (socket->write(ack, ackLen) == ackLen);
 	if (ackSent && socket->bytesToWrite() > 0) {
-		ackSent = socket->waitForBytesWritten(500) && (socket->bytesToWrite() == 0);
+		QElapsedTimer ackTimer;
+		ackTimer.start();
+		while (socket->bytesToWrite() > 0) {
+			const qint64 remMs = 500 - ackTimer.elapsed();
+			if (remMs <= 0 || !socket->waitForBytesWritten(static_cast<int>(remMs))) {
+				ackSent = false;
+				break;
+			}
+		}
 	}
 	if (!ackSent) {
 		qWarning("QtLocalPeer: Peer disconnected before ACK; dropping message");

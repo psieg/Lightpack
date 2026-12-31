@@ -92,7 +92,7 @@ win32 {
     }
 
     # Windows version using WinAPI for HID
-    LIBS    += -lsetupapi
+    LIBS    += -lsetupapi -luser32
     # For QSerialDevice
     LIBS    += -luuid -ladvapi32
 

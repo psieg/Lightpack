@@ -10,6 +10,8 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QLocalSocket>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QSignalSpy>
@@ -283,6 +285,24 @@ void LightpackCommandLineParserTest::testCase_wizardWaitEdgeCases()
 	constexpr std::uint64_t kMaxULong = static_cast<std::uint64_t>((std::numeric_limits<unsigned long>::max)());
 	const unsigned long expectedMax = static_cast<unsigned long>((kMaxInt64 < kMaxULong) ? kMaxInt64 : kMaxULong);
 	QCOMPARE(WizardWaitHelper::clampSleepMs((std::numeric_limits<std::int64_t>::max)()), expectedMax);
+
+	// Negative elapsed values are clamped to 0 (prevents signed overflow in timeoutMs - elapsed)
+	{
+		std::int64_t elapsed = -100;
+		std::vector<std::int64_t> sleeps;
+		const bool exited = WizardWaitHelper::waitForInstanceQuit(
+			[]() { return true; },
+			[&elapsed]() { return elapsed; },
+			[&elapsed, &sleeps](std::int64_t ms) {
+				sleeps.push_back(ms);
+				elapsed = 100;
+			},
+			100,
+			200);
+		QVERIFY(!exited);
+		const std::vector<std::int64_t> expected{100};
+		QCOMPARE(sleeps, expected);
+	}
 }
 
 void LightpackCommandLineParserTest::testCase_wizardWaitRealClockAndSleep()
@@ -352,15 +372,21 @@ void LightpackCommandLineParserTest::testCase_qtLocalPeerTeardownAndHandoff()
 	const QString cacheDir = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation);
 	if (!runtimeDir.isEmpty() || !cacheDir.isEmpty()) {
 		const QString lockDir = QFileInfo(lockPath).absolutePath();
-		struct stat st;
-		QCOMPARE(::lstat(QFile::encodeName(lockDir).constData(), &st), 0);
-		QVERIFY(!S_ISLNK(st.st_mode));
-		QVERIFY(S_ISDIR(st.st_mode));
-		if (st.st_uid == ::getuid() && (st.st_mode & 0022) == 0) {
-			QVERIFY2(lockDir != QDir(QDir::tempPath()).absolutePath()
-					|| (!runtimeDir.isEmpty() && QDir(runtimeDir).absolutePath() == lockDir),
-				qPrintable(QStringLiteral("Expected private lock dir, got %1").arg(lockDir)));
-		}
+		struct stat dirSt;
+		QCOMPARE(::lstat(QFile::encodeName(lockDir).constData(), &dirSt), 0);
+		QVERIFY(!S_ISLNK(dirSt.st_mode));
+		QVERIFY(S_ISDIR(dirSt.st_mode));
+		QCOMPARE(dirSt.st_uid, ::getuid());
+		QCOMPARE(static_cast<unsigned int>(dirSt.st_mode & 0077), 0U);
+
+		struct stat fileSt;
+		QCOMPARE(::lstat(QFile::encodeName(lockPath).constData(), &fileSt), 0);
+		QVERIFY(!S_ISLNK(fileSt.st_mode));
+		QCOMPARE(fileSt.st_uid, ::getuid());
+		QCOMPARE(static_cast<unsigned int>(fileSt.st_mode & 0077), 0U);
+
+		QVERIFY(peer1->serverAddress().startsWith(QLatin1Char('/')));
+		QCOMPARE(QFileInfo(peer1->serverAddress()).absolutePath(), lockDir);
 	}
 #endif
 
@@ -439,6 +465,59 @@ void LightpackCommandLineParserTest::testCase_qtLocalPeerTeardownAndHandoff()
 
 	// Subtest B: after child exits, parent cleanly re-acquires via peer3 and a client
 	// disconnecting before ACK causes receiveConnection() to drop the message without emitting.
+	struct ScopedWarningCapture {
+		const QThread *captureThread;
+		QStringList messages;
+
+		ScopedWarningCapture()
+			: captureThread(QThread::currentThread())
+		{
+			QMutexLocker locker(&mutex());
+			if (stack().isEmpty())
+				baseHandler() = qInstallMessageHandler(&ScopedWarningCapture::handleMessage);
+			stack().append(this);
+		}
+		~ScopedWarningCapture()
+		{
+			QMutexLocker locker(&mutex());
+			stack().removeOne(this);
+			if (stack().isEmpty()) {
+				qInstallMessageHandler(baseHandler());
+				baseHandler() = nullptr;
+			}
+		}
+		bool contains(const QString &needle) const
+		{
+			QMutexLocker locker(&mutex());
+			for (const QString &msg : messages) {
+				if (msg.contains(needle))
+					return true;
+			}
+			return false;
+		}
+	private:
+		static QMutex &mutex() { static QMutex s_mutex; return s_mutex; }
+		static QList<ScopedWarningCapture *> &stack() { static QList<ScopedWarningCapture *> s_stack; return s_stack; }
+		static QtMessageHandler &baseHandler() { static QtMessageHandler s_base = nullptr; return s_base; }
+		static void handleMessage(QtMsgType type, const QMessageLogContext &ctx, const QString &msg)
+		{
+			QtMessageHandler forward = nullptr;
+			{
+				QMutexLocker locker(&mutex());
+				const QThread *current = QThread::currentThread();
+				for (qsizetype i = stack().size() - 1; i >= 0; --i) {
+					if (stack()[i]->captureThread == current) {
+						stack()[i]->messages.append(msg);
+						return;
+					}
+				}
+				forward = baseHandler();
+			}
+			if (forward)
+				forward(type, ctx, msg);
+		}
+	} warningCapture;
+
 	QVERIFY(!peer3.isClient());
 	QSignalSpy spy(&peer3, &QtLocalPeer::messageReceived);
 
@@ -456,6 +535,8 @@ void LightpackCommandLineParserTest::testCase_qtLocalPeerTeardownAndHandoff()
 		client.waitForDisconnected(1000);
 	client.close();
 
-	QTest::qWait(50);
+	QTRY_VERIFY_WITH_TIMEOUT(
+		warningCapture.contains(QStringLiteral("QtLocalPeer: Peer disconnected before ACK; dropping message")),
+		2000);
 	QCOMPARE(spy.count(), 0);
 }

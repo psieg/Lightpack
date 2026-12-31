@@ -81,7 +81,8 @@ bool waitForInstanceQuit(
 {
 	const std::int64_t effectivePollMs = (pollIntervalMs > 0) ? pollIntervalMs : 1;
 	while (isRunning()) {
-		const std::int64_t elapsed = static_cast<std::int64_t>(elapsedMs());
+		const std::int64_t rawElapsed = static_cast<std::int64_t>(elapsedMs());
+		const std::int64_t elapsed = (rawElapsed > 0) ? rawElapsed : 0;
 		if (elapsed >= timeoutMs)
 			return false;
 		const std::int64_t remaining = timeoutMs - elapsed;

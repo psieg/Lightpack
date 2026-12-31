@@ -28,6 +28,7 @@
 #include <QList>
 #include <QMutex>
 #include <QMutexLocker>
+#include <QScopeGuard>
 #include <QThread>
 #include <QtTest>
 
@@ -462,15 +463,23 @@ void WindowsPowerThrottlingTest::testPowerThrottlingPolicyAndController()
 		QCOMPARE(applied, (QList<bool>{true, false}));
 	}
 
-	// Failure does not flip tracked state, allowing retry
+	// Failure does not flip tracked state, allowing retry; identical failures are deduplicated
 	{
 		int callCount = 0;
 		PowerThrottlingController controller([&callCount](bool disable) {
 			++callCount;
 			PowerThrottlingResult r;
 			r.operation = disable ? PowerThrottlingResult::Operation::Disable : PowerThrottlingResult::Operation::Restore;
-			r.status = (callCount == 1) ? PowerThrottlingResult::Status::Failed : PowerThrottlingResult::Status::DisabledExecutionSpeedOnly;
-			r.error = (callCount == 1) ? std::uint32_t{5} : kErrorSuccess;
+			if (callCount <= 2) {
+				r.status = PowerThrottlingResult::Status::Failed;
+				r.error = std::uint32_t{5};
+			} else if (callCount == 3) {
+				r.status = PowerThrottlingResult::Status::Failed;
+				r.error = std::uint32_t{6};
+			} else {
+				r.status = PowerThrottlingResult::Status::DisabledExecutionSpeedOnly;
+				r.error = kErrorSuccess;
+			}
 			return r;
 		});
 		ScopedMessageCapture capture;
@@ -480,12 +489,27 @@ void WindowsPowerThrottlingTest::testPowerThrottlingPolicyAndController()
 		QCOMPARE(first->status, PowerThrottlingResult::Status::Failed);
 		QVERIFY(!controller.isDisabled());
 		QVERIFY(!controller.isPermanentlyUnsupported());
+		QCOMPARE(capture.messages().size(), qsizetype{1});
 
+		// Identical failure logs no duplicate warning
 		const auto second = controller.setActive(true);
 		QVERIFY(second.has_value());
-		QCOMPARE(second->status, PowerThrottlingResult::Status::DisabledExecutionSpeedOnly);
+		QCOMPARE(second->status, PowerThrottlingResult::Status::Failed);
+		QCOMPARE(capture.messages().size(), qsizetype{1});
+
+		// Different error code logs a new warning
+		const auto third = controller.setActive(true);
+		QVERIFY(third.has_value());
+		QCOMPARE(third->status, PowerThrottlingResult::Status::Failed);
+		QCOMPARE(capture.messages().size(), qsizetype{2});
+
+		// Success updates state and logs normally
+		const auto fourth = controller.setActive(true);
+		QVERIFY(fourth.has_value());
+		QCOMPARE(fourth->status, PowerThrottlingResult::Status::DisabledExecutionSpeedOnly);
 		QVERIFY(controller.isDisabled());
-		QCOMPARE(callCount, 2);
+		QCOMPARE(capture.messages().size(), qsizetype{3});
+		QCOMPARE(callCount, 4);
 	}
 
 	// Unsupported latches permanently
@@ -515,6 +539,10 @@ void WindowsPowerThrottlingTest::testPowerThrottlingPolicyAndController()
 #ifdef Q_OS_WIN
 void WindowsPowerThrottlingTest::testNativeWindowsPowerThrottlingDisableAndRestore()
 {
+	const auto restoreGuard = qScopeGuard([]() {
+		WindowsPowerThrottling::restoreWindowsPowerThrottling();
+	});
+
 	const PowerThrottlingResult disableRes = WindowsPowerThrottling::disableWindowsPowerThrottling();
 	QVERIFY2(disableRes.status != PowerThrottlingResult::Status::Failed,
 		qPrintable(QStringLiteral("disableWindowsPowerThrottling failed: error=%1 fallback=%2")

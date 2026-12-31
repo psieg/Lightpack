@@ -190,13 +190,28 @@ void LightpackApplication::initializeAll()
 	if (m_earlyExitCode.has_value())
 		return;
 
+	auto connectEarlyMsgHandler = [this]() {
+		return connect(this, &LightpackApplication::messageReceived, this, [this](const QString &message) {
+			if (message == QStringLiteral("quitForWizard")) {
+				qWarning() << "Wizard was started during initialization, quitting!";
+				m_earlyExitCode = OK_ErrorCode;
+				if (QWidget *modal = QApplication::activeModalWidget())
+					modal->close();
+				quit();
+			}
+		});
+	};
+	QMetaObject::Connection earlyMsgConn = connectEarlyMsgHandler();
+
 	printVersionsSoftwareQtOS();
 
 	if (!Settings::Initialize(m_configDirPath, m_isDebugLevelObtainedFromCmdArgs)
 			&& !m_noGui) {
+		disconnect(earlyMsgConn);
 		runWizardLoop(false);
 		if (m_earlyExitCode.has_value())
 			return;
+		earlyMsgConn = connectEarlyMsgHandler();
 	}
 
 	m_isSettingsWindowActive = false;
@@ -204,6 +219,10 @@ void LightpackApplication::initializeAll()
 	if (!m_noGui)
 	{
 		bool trayAvailable = checkSystemTrayAvailability();
+		if (m_earlyExitCode.has_value()) {
+			disconnect(earlyMsgConn);
+			return;
+		}
 
 		m_settingsWindow = new SettingsWindow();
 		if (trayAvailable) {
@@ -216,10 +235,13 @@ void LightpackApplication::initializeAll()
 		connect(this, &LightpackApplication::postInitialization, m_settingsWindow, &SettingsWindow::onPostInit);
 //		m_settingsWindow->profileSwitch(Settings::getCurrentProfileName());
 		// Process messages from another instances in SettingsWindow
+		disconnect(earlyMsgConn);
 		connect(this, &LightpackApplication::messageReceived, m_settingsWindow, &SettingsWindow::processMessage);
 		connect(this, &LightpackApplication::focusChanged, this, &LightpackApplication::onFocusChanged);
-	} else
+	} else {
+		disconnect(earlyMsgConn);
 		connect(this, &LightpackApplication::messageReceived, this, &LightpackApplication::processMessageWithNoGui);
+	}
 
 	// Register QMetaType for Qt::QueuedConnection
 	qRegisterMetaType< QList<QRgb> >("QList<QRgb>");
@@ -293,7 +315,7 @@ void LightpackApplication::runWizardLoop(bool isInitFromSettings)
 				qWarning() << "Another wizard launch requested while wizard is open; quitting current wizard instance.";
 				m_earlyExitCode = OK_ErrorCode;
 				w->reject();
-			} else {
+			} else if (message == QStringLiteral("alreadyRunning")) {
 				w->setWindowState(w->windowState() & ~Qt::WindowMinimized);
 				w->raise();
 				w->activateWindow();
@@ -611,12 +633,14 @@ void LightpackApplication::processCommandLineArguments()
 	LightpackCommandLineParser parser;
 	if (!parser.parse(arguments())) {
 		outputMessage(parser.errorText());
-		::exit(WrongCommandLineArgument_ErrorCode);
+		m_earlyExitCode = WrongCommandLineArgument_ErrorCode;
+		return;
 	}
 
 	if (parser.isSetHelp()) {
 		outputMessage(parser.helpText());
-		::exit(0);
+		m_earlyExitCode = 0;
+		return;
 	}
 	if (parser.isSetVersion())
 	{
@@ -627,7 +651,8 @@ void LightpackApplication::processCommandLineArguments()
 #endif
 			QStringLiteral("Build with Qt version " QT_VERSION_STR "\n");
 		outputMessage(versionString);
-		::exit(0);
+		m_earlyExitCode = 0;
+		return;
 	}
 
 	bool ignore_already_running = false;
@@ -685,6 +710,7 @@ void LightpackApplication::processCommandLineArguments()
 					m_earlyExitCode = WizardQuitTimeout_ErrorCode;
 					return;
 				}
+				everAcked = false;
 				if (!isRunning())
 					break;
 			}
@@ -704,25 +730,29 @@ void LightpackApplication::processCommandLineArguments()
 		} else {
 			sendMessage(QStringLiteral("off"));
 		}
-		::exit(0);
+		m_earlyExitCode = 0;
+		return;
 	}
 	else if (parser.isSetBacklightOn())
 	{
 		if (isRunning())
 			sendMessage(QStringLiteral("on"));
-		::exit(0);
+		m_earlyExitCode = 0;
+		return;
 	}
 
 	if (parser.isSetProfile()) {
 		if (isRunning())
 			sendMessage(QStringLiteral("set-profile ") + parser.profileName());
-		::exit(0);
+		m_earlyExitCode = 0;
+		return;
 	}
 
 	if (!ignore_already_running && isRunning()) {
 		sendMessage(QStringLiteral("alreadyRunning"));
 		qWarning() << "Application already running";
-		::exit(0);
+		m_earlyExitCode = 0;
+		return;
 	}
 
 	if (parser.isSetDebuglevel())
@@ -1224,6 +1254,7 @@ void LightpackApplication::profileSwitch(const QString & configName)
 	if (m_isFinalQuit)
 		return;
 	Settings::loadOrCreateProfile(configName);
+	updatePowerThrottling();
 }
 
 void LightpackApplication::settingsChanged()
