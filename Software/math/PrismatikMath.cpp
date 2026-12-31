@@ -26,6 +26,7 @@
 #include "PrismatikMath.hpp"
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include "../src/debug.h"
 
 namespace PrismatikMath
