@@ -46,7 +46,7 @@ public slots:
 	void setRefreshDelay(int /*value*/);
 	void setColorDepth(int /*value*/);
 	void setSmoothSlowdown(int /*value*/);
-	void setColorSequence(const QString& /*value*/);
+	void setColorSequence(const QString& /*value*/, bool /*updateColors*/ = true) override;
 	void requestFirmwareVersion();
 
 private:

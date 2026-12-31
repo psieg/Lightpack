@@ -146,14 +146,8 @@ void LedDeviceLightpack::switchOffLeds()
 {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO;
 
-	if (m_colorsSaved.empty())
-	{
-		for (int i = 0; i < maxLedsCount(); ++i)
-			m_colorsSaved << 0;
-	} else {
-		for (int i = 0; i < m_colorsSaved.count(); i++)
-			m_colorsSaved[i] = 0;
-	}
+	for (int i = 0; i < m_colorsSaved.count(); i++)
+		m_colorsSaved[i] = 0;
 
 	// Stop ping device if switchOffLeds() signal comes
 	if (m_timerPingDevice->isActive())
@@ -208,7 +202,7 @@ void LedDeviceLightpack::setSmoothSlowdown(int value)
 	ack(ok);
 }
 
-void LedDeviceLightpack::setColorSequence(const QString& /*value*/)
+void LedDeviceLightpack::setColorSequence(const QString& /*value*/, bool /*updateColors*/)
 {
 	ack(true);
 }
@@ -240,12 +234,12 @@ void LedDeviceLightpack::requestFirmwareVersion()
 	ack(ok);
 }
 
-void LedDeviceLightpack::updateDeviceSettings()
+void LedDeviceLightpack::updateDeviceSettings(bool updateColors)
 {
-	DEBUG_LOW_LEVEL << Q_FUNC_INFO << sender();
+	DEBUG_LOW_LEVEL << Q_FUNC_INFO << sender() << "updateColors:" << updateColors;
 
 	AckBatch batch(this);
-	AbstractLedDevice::updateDeviceSettings();
+	AbstractLedDevice::updateDeviceSettings(updateColors);
 	setUsbPowerLedDisabled(Settings::isDeviceUsbPowerLedDisabled());
 	setRefreshDelay(Settings::getDeviceRefreshDelay());
 	setColorDepth(Settings::getDeviceColorDepth());

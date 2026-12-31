@@ -790,7 +790,10 @@ void LedDeviceManager::connectSignalSlotsLedDevice()
 	connect(this, &LedDeviceManager::ledDeviceSetMinimumLuminosityEnabled,	m_ledDevice, &AbstractLedDevice::setMinimumLuminosityThresholdEnabled,	Qt::QueuedConnection);
 	connect(this, &LedDeviceManager::ledDeviceSetDitheringEnabled,			m_ledDevice, &AbstractLedDevice::setDitheringEnabled,					Qt::QueuedConnection);
 	connect(this, &LedDeviceManager::ledDeviceRequestFirmwareVersion,			m_ledDevice, &AbstractLedDevice::requestFirmwareVersion,					Qt::QueuedConnection);
-	connect(this, &LedDeviceManager::ledDeviceUpdateWBAdjustments,				m_ledDevice, qOverload<>(&AbstractLedDevice::updateWBAdjustments),						Qt::QueuedConnection);
+	connect(this, &LedDeviceManager::ledDeviceUpdateWBAdjustments,
+			m_ledDevice, [device = m_ledDevice](bool updateColors) {
+				device->updateWBAdjustments(Settings::getLedCoefs(), updateColors);
+			}, Qt::QueuedConnection);
 	connect(this, &LedDeviceManager::ledDeviceUpdateLedEnabled,
 			m_ledDevice, [device = m_ledDevice](bool updateColors) {
 				device->updateLedEnabled(Settings::getLedEnabled(), updateColors);
@@ -910,7 +913,7 @@ void LedDeviceManager::sendCommand(LedDeviceCommands::Cmd cmd)
 		break;
 
 	case LedDeviceCommands::SetColorSequence:
-		emit ledDeviceSetColorSequence(m_savedColorSequence);
+		emit ledDeviceSetColorSequence(m_savedColorSequence, m_backlightStatus != Backlight::StatusOff);
 		break;
 
 	case LedDeviceCommands::SetLuminosityThreshold:
@@ -930,11 +933,11 @@ void LedDeviceManager::sendCommand(LedDeviceCommands::Cmd cmd)
 		break;
 
 	case LedDeviceCommands::UpdateDeviceSettings:
-		emit ledDeviceUpdateDeviceSettings();
+		emit ledDeviceUpdateDeviceSettings(m_backlightStatus != Backlight::StatusOff);
 		break;
 
 	case LedDeviceCommands::UpdateWBAdjustments:
-		emit ledDeviceUpdateWBAdjustments();
+		emit ledDeviceUpdateWBAdjustments(m_backlightStatus != Backlight::StatusOff);
 		break;
 
 	case LedDeviceCommands::UpdateLedEnabled:

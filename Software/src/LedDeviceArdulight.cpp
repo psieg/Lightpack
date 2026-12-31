@@ -54,13 +54,13 @@ void LedDeviceArdulight::requestFirmwareVersion()
 	ack(true);
 }
 
-void LedDeviceArdulight::updateDeviceSettings()
+void LedDeviceArdulight::updateDeviceSettings(bool updateColors)
 {
-	DEBUG_LOW_LEVEL << Q_FUNC_INFO;
+	DEBUG_LOW_LEVEL << Q_FUNC_INFO << "updateColors:" << updateColors;
 
 	AckBatch batch(this);
 	m_colorSequence = Settings::getColorSequence(SupportedDevices::DeviceTypeArdulight);
-	AbstractLedDevice::updateDeviceSettings();
+	AbstractLedDevice::updateDeviceSettings(updateColors);
 }
 
 void LedDeviceArdulight::applyProtocolColorAdjustments(QList<StructRgb> &colors)

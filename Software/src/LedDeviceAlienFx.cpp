@@ -111,27 +111,42 @@ LedDeviceAlienFx::~LedDeviceAlienFx()
 void LedDeviceAlienFx::setColors(const QList<QRgb> & colors)
 {
 	DEBUG_MID_LEVEL << Q_FUNC_INFO;
-	if (m_isInitialized && !colors.isEmpty())
+	if (!colors.isEmpty())
 	{
-		unsigned int numDevs = 0;
-		LFX_RESULT result = lfxGetNumDevicesFunction(&numDevs);
-		Q_UNUSED(result);
+		m_colorsSaved = colors;
 
-		for(unsigned int devIndex = 0; devIndex < numDevs; devIndex++)
+		const int count = qMin(static_cast<int>(colors.count()), maxLedsCount());
+		if (m_colorsBuffer.count() != count)
 		{
-			unsigned int numLights = 0;
-			result = lfxGetNumLightsFunction(devIndex, &numLights);
+			m_colorsBuffer.clear();
+			for (int i = 0; i < count; ++i)
+				m_colorsBuffer << StructRgb();
+		}
 
-			LFX_COLOR lfxColor;
+		applyColorModifications(colors, m_colorsBuffer);
+		applyDithering(m_colorsBuffer, 8);
 
-			lfxColor.red	= qRed	( colors[0] );
-			lfxColor.green = qGreen ( colors[0] );
-			lfxColor.blue	= qBlue	( colors[0] );
-			lfxColor.brightness = 255;
+		if (m_isInitialized && !m_colorsBuffer.isEmpty())
+		{
+			unsigned int numDevs = 0;
+			LFX_RESULT result = lfxGetNumDevicesFunction(&numDevs);
+			Q_UNUSED(result);
 
-			for(unsigned int lightIndex = 0; lightIndex < numLights; lightIndex++)
-				lfxSetLightColorFunction(devIndex, lightIndex, &lfxColor);
-			lfxUpdateFunction();
+			for (unsigned int devIndex = 0; devIndex < numDevs; devIndex++)
+			{
+				unsigned int numLights = 0;
+				result = lfxGetNumLightsFunction(devIndex, &numLights);
+
+				LFX_COLOR lfxColor;
+				lfxColor.red        = static_cast<unsigned char>(m_colorsBuffer[0].r);
+				lfxColor.green      = static_cast<unsigned char>(m_colorsBuffer[0].g);
+				lfxColor.blue       = static_cast<unsigned char>(m_colorsBuffer[0].b);
+				lfxColor.brightness = 255;
+
+				for (unsigned int lightIndex = 0; lightIndex < numLights; lightIndex++)
+					lfxSetLightColorFunction(devIndex, lightIndex, &lfxColor);
+				lfxUpdateFunction();
+			}
 		}
 	}
 	DEBUG_MID_LEVEL << Q_FUNC_INFO;
@@ -142,10 +157,33 @@ void LedDeviceAlienFx::setColors(const QList<QRgb> & colors)
 
 void LedDeviceAlienFx::switchOffLeds()
 {
-	// TODO: fill it with current leds count
-	QList<QRgb> blackColor;
-	blackColor << 0;
-	setColors(blackColor);
+	for (int i = 0; i < m_colorsSaved.count(); ++i)
+		m_colorsSaved[i] = 0;
+
+	if (m_isInitialized)
+	{
+		unsigned int numDevs = 0;
+		LFX_RESULT result = lfxGetNumDevicesFunction(&numDevs);
+		Q_UNUSED(result);
+
+		for (unsigned int devIndex = 0; devIndex < numDevs; devIndex++)
+		{
+			unsigned int numLights = 0;
+			result = lfxGetNumLightsFunction(devIndex, &numLights);
+
+			LFX_COLOR lfxColor;
+			lfxColor.red        = 0;
+			lfxColor.green      = 0;
+			lfxColor.blue       = 0;
+			lfxColor.brightness = 255;
+
+			for (unsigned int lightIndex = 0; lightIndex < numLights; lightIndex++)
+				lfxSetLightColorFunction(devIndex, lightIndex, &lfxColor);
+			lfxUpdateFunction();
+		}
+	}
+
+	ack(true);
 }
 
 void LedDeviceAlienFx::setRefreshDelay(int /*value*/)
@@ -163,7 +201,7 @@ void LedDeviceAlienFx::setSmoothSlowdown(int /*value*/)
 	ack(true);
 }
 
-void LedDeviceAlienFx::setColorSequence(const QString& /*value*/)
+void LedDeviceAlienFx::setColorSequence(const QString& /*value*/, bool /*updateColors*/)
 {
 	ack(true);
 }

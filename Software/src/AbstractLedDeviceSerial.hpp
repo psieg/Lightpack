@@ -57,7 +57,7 @@ public slots:
 	void setRefreshDelay(int value) override;
 	void setColorDepth(int value) override;
 	void setSmoothSlowdown(int value) override;
-	void setColorSequence(const QString &value) override;
+	void setColorSequence(const QString &value, bool updateColors = true) override;
 	void updateWBAdjustments() override { AbstractLedDevice::updateWBAdjustments(); }
 	void updateWBAdjustments(const QList<WBAdjustment> &coefs, bool updateColors = true) override;
 	void updateLedEnabled() override { AbstractLedDevice::updateLedEnabled(); }

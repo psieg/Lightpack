@@ -1475,21 +1475,15 @@ void ApiServer::startListening()
 	}
 }
 
-void ApiServer::stopListening()
+void ApiServer::disconnectAllClients()
 {
-	DEBUG_LOW_LEVEL << Q_FUNC_INFO;
-
-	// Closes the server. The server will no longer listen for incoming connections.
-	close();
-
 	QMap<QTcpSocket*, ClientInfo>::iterator i;
 	for (i = m_clients.begin(); i != m_clients.end(); ++i)
 	{
-
 		QTcpSocket * client = i.key();
 
-		QString sessionKey = m_clients[client].sessionKey;
-		if (lightpack && lightpack->CheckLock(sessionKey) == 1)
+		QString sessionKey = i.value().sessionKey;
+		if (lightpack && lightpack->CheckLock(sessionKey) != 0)
 			lightpack->UnLock(sessionKey);
 
 		disconnect(client, &QTcpSocket::readyRead, this, &ApiServer::clientProcessCommands);
@@ -1500,6 +1494,16 @@ void ApiServer::stopListening()
 	}
 
 	m_clients.clear();
+}
+
+void ApiServer::stopListening()
+{
+	DEBUG_LOW_LEVEL << Q_FUNC_INFO;
+
+	// Closes the server. The server will no longer listen for incoming connections.
+	close();
+
+	disconnectAllClients();
 }
 
 void ApiServer::writeData(QTcpSocket* client, const QString & data)

@@ -2,6 +2,7 @@
 #define LightpackPluginInterface_HPP
 
 #include <QtGui>
+#include <QMutex>
 #include <QObject>
 #include "enums.hpp"
 #include "Plugin.hpp"
@@ -131,6 +132,7 @@ private:
 	QRect screen;
 
 	QList<QString> lockSessionKeys;
+	mutable QMutex m_colorsMutex;
 	QList<QRgb> m_setColors;
 	QList<QRgb> m_curColors;
 	QTimer *m_timerLock;

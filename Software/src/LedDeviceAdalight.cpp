@@ -52,13 +52,13 @@ void LedDeviceAdalight::requestFirmwareVersion()
 	ack(true);
 }
 
-void LedDeviceAdalight::updateDeviceSettings()
+void LedDeviceAdalight::updateDeviceSettings(bool updateColors)
 {
-	DEBUG_LOW_LEVEL << Q_FUNC_INFO;
+	DEBUG_LOW_LEVEL << Q_FUNC_INFO << "updateColors:" << updateColors;
 
 	AckBatch batch(this);
 	m_colorSequence = Settings::getColorSequence(SupportedDevices::DeviceTypeAdalight);
-	AbstractLedDevice::updateDeviceSettings();
+	AbstractLedDevice::updateDeviceSettings(updateColors);
 }
 
 void LedDeviceAdalight::resizeColorsBuffer(int buffSize)

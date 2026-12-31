@@ -218,12 +218,15 @@ void AbstractLedDeviceSerial::setSmoothSlowdown(int /*value*/)
 	ack(true);
 }
 
-void AbstractLedDeviceSerial::setColorSequence(const QString &value)
+void AbstractLedDeviceSerial::setColorSequence(const QString &value, bool updateColors)
 {
-	DEBUG_LOW_LEVEL << Q_FUNC_INFO << value;
+	DEBUG_LOW_LEVEL << Q_FUNC_INFO << value << "updateColors:" << updateColors;
 
 	m_colorSequence = value;
-	setColors(m_colorsSaved);
+	if (updateColors)
+		setColors(m_colorsSaved);
+	else
+		ack(true);
 }
 
 void AbstractLedDeviceSerial::updateWBAdjustments(const QList<WBAdjustment> &coefs, bool updateColors)

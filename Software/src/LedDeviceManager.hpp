@@ -89,11 +89,11 @@ signals:
 	void ledDeviceSetLuminosityThreshold(int value, bool);
 	void ledDeviceSetMinimumLuminosityEnabled(bool, bool);
 	void ledDeviceSetDitheringEnabled(bool isEnabled, bool);
-	void ledDeviceSetColorSequence(QString value);
+	void ledDeviceSetColorSequence(QString value, bool updateColors);
 	void ledDeviceRequestFirmwareVersion();
-	void ledDeviceUpdateWBAdjustments();
+	void ledDeviceUpdateWBAdjustments(bool updateColors);
 	void ledDeviceUpdateLedEnabled(bool updateColors);
-	void ledDeviceUpdateDeviceSettings();
+	void ledDeviceUpdateDeviceSettings(bool updateColors);
 
 	// Internal signal used by switchOffLedsSync
 	void offLedsWaitFinished();

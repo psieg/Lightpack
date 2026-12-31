@@ -38,6 +38,7 @@
 #endif
 #include <windows.h>
 #endif
+#include <QScopedValueRollback>
 #include <QTextItem>
 #include "GrabWidget.hpp"
 #include "ui_GrabWidget.h"
@@ -203,9 +204,8 @@ void GrabWidget::settingsProfileChanged()
 		m_coefs.blue = Settings::getLedCoefBlue(m_selfId);
 
 		if (m_configWidget) {
-			m_isUpdatingFromSettings = true;
+			const QScopedValueRollback<bool> guard(m_isUpdatingFromSettings, true);
 			m_configWidget->setIsAreaEnabled(Settings::isLedEnabled(m_selfId));
-			m_isUpdatingFromSettings = false;
 			m_configWidget->setCoefs(m_coefs.red, m_coefs.green, m_coefs.blue);
 		}
 
@@ -936,7 +936,7 @@ void GrabWidget::onOpenConfigButton_Clicked()
 void GrabWidget::onRedCoef_ValueChanged(double value)
 {
 	DEBUG_MID_LEVEL << Q_FUNC_INFO << value;
-	if (m_features & SyncSettings)
+	if ((m_features & SyncSettings) && !m_isUpdatingFromSettings)
 		Settings::setLedCoefRed(m_selfId, value);
 	m_coefs.red = value;
 }
@@ -945,7 +945,7 @@ void GrabWidget::onGreenCoef_ValueChanged(double value)
 {
 	DEBUG_MID_LEVEL << Q_FUNC_INFO << value;
 
-	if (m_features & SyncSettings)
+	if ((m_features & SyncSettings) && !m_isUpdatingFromSettings)
 		Settings::setLedCoefGreen(m_selfId, value);
 	m_coefs.green = value;
 }
@@ -954,7 +954,7 @@ void GrabWidget::onBlueCoef_ValueChanged(double value)
 {
 	DEBUG_MID_LEVEL << Q_FUNC_INFO << value;
 
-	if (m_features & SyncSettings)
+	if ((m_features & SyncSettings) && !m_isUpdatingFromSettings)
 		Settings::setLedCoefBlue(m_selfId, value);
 	m_coefs.blue = value;
 }

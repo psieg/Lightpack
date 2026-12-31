@@ -211,6 +211,7 @@ signals:
 public slots:
 	void apiServerSettingsChanged();
 	void updateApiKey(const QString &key);
+	void disconnectAllClients();
 	void stopListening();
 
 protected:

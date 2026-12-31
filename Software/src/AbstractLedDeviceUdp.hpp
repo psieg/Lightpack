@@ -43,7 +43,7 @@ public slots:
 	void close();
 	virtual void setRefreshDelay(int value);
 	virtual void setSmoothSlowdown(int value);
-	virtual void setColorSequence(const QString& value);
+	void setColorSequence(const QString& value, bool updateColors = true) override;
 	virtual void setColorDepth(int value);
 	virtual void requestFirmwareVersion();
 	void switchOffLeds();

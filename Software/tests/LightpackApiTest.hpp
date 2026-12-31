@@ -78,6 +78,7 @@ private Q_SLOTS:
 	void testCase_HttpCrossProtocolRejected();
 	void testCase_SessionKeyNoCollisionOnReconnect();
 	void testCase_KeyRotationRevokesAndRateLimitsAuth();
+	void testCase_GetColorsMasksDisabledLeds();
 
 private:
 	QByteArray readResult(QTcpSocket * socket);

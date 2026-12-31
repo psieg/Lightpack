@@ -91,9 +91,10 @@ void AbstractLedDeviceUdp::setSmoothSlowdown(int value)
 	ack(true);
 }
 
-void AbstractLedDeviceUdp::setColorSequence(const QString& value)
+void AbstractLedDeviceUdp::setColorSequence(const QString& value, bool updateColors)
 {
 	Q_UNUSED(value);
+	Q_UNUSED(updateColors);
 	ack(true);
 }
 

@@ -56,10 +56,10 @@ public slots:
 	void switchOffLeds() override;
 	void setRefreshDelay(int value) override;
 	void setSmoothSlowdown(int value) override;
-	void setColorSequence(const QString &value) override;
+	void setColorSequence(const QString &value, bool updateColors = true) override;
 	void requestFirmwareVersion() override;
 	void setColorDepth(int value) override;
-	void updateDeviceSettings() override;
+	void updateDeviceSettings(bool updateColors = true) override;
 
 private:
 	void recordEvent(const QString &event);
@@ -126,6 +126,8 @@ private Q_SLOTS:
 	void testDisabledLedsExcludedFromColorModifications();
 	void testDisabledLedsSkippedInDithering();
 	void testLedEnabledSettingsAndManagerUpdate();
+	void testColorPipelineMathAndDithering();
+	void testStatusOffSuppressesColorRewriteAndGrabWidgetSync();
 	void testSerialDevicesOpenDtrBehavior();
 	void testConcurrentSettingsReadWriteAndSync();
 	void testSettingsLoadOrCreateProfileConcurrentIntegrity();

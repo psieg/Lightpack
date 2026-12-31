@@ -37,9 +37,9 @@ struct StructRgb {
 
 struct StructLab {
 	unsigned char l;
-	char a;
-	char b;
-	StructLab() { l = a = b = 0;}
+	signed char a;
+	signed char b;
+	StructLab() { l = 0; a = 0; b = 0; }
 };
 
 struct StructXyz {

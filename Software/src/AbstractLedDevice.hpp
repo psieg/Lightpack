@@ -89,7 +89,7 @@ public slots:
 	virtual void setDitheringEnabled(bool value, bool updateColors = true);
 	virtual void setLedMilliAmps(const int value, const bool updateColors = true);
 	virtual void setPowerSupplyAmps(const double value, const bool updateColors = true);
-	virtual void setColorSequence(const QString& value) = 0;
+	virtual void setColorSequence(const QString& value, bool updateColors = true) = 0;
 	virtual void setLuminosityThreshold(int value, bool updateColors = true);
 	virtual void setMinimumLuminosityThresholdEnabled(bool value, bool updateColors = true);
 	virtual void updateWBAdjustments(); // Reads from settings
@@ -97,7 +97,7 @@ public slots:
 	virtual void updateLedEnabled(); // Reads from settings
 	virtual void updateLedEnabled(const QList<bool> &enabled, bool updateColors = true);
 	virtual void requestFirmwareVersion() = 0;
-	virtual void updateDeviceSettings();
+	virtual void updateDeviceSettings(bool updateColors = true);
 
 
 	/*!
