@@ -11,6 +11,7 @@ public:
 	
 private slots:
 	void testCase1();
+	void testApplyColorTemperatureGuards();
 };
 
 #endif // LIGHTPACKMATHTEST_HPP

@@ -146,7 +146,10 @@ GrabManager::~GrabManager()
 	m_grabbers.clear();
 
 	if (m_blueLightClient)
+	{
 		delete m_blueLightClient;
+		m_blueLightClient = nullptr;
+	}
 
 	m_dragPauseTracker.reset();
 	for (int i = 0; i < m_ledWidgets.size(); i++)
@@ -355,28 +358,46 @@ void GrabManager::onGrabOverBrightenChanged(int value) {
 	m_overBrighten = value;
 }
 
-void GrabManager::onGrabApplyBlueLightReductionChanged(bool state)
+void GrabManager::syncBlueLightClient()
 {
-	DEBUG_LOW_LEVEL << Q_FUNC_INFO << state;
-	m_isApplyBlueLightReduction = state;
+	const bool shouldUseClient = m_isApplyBlueLightReduction && !m_isApplyColorTemperature;
 
-	if (m_isApplyBlueLightReduction && m_blueLightClient == nullptr)
+	if (shouldUseClient && m_blueLightClient == nullptr)
 	{
 		m_blueLightClient = BlueLightReduction::create();
-		if (m_blueLightClient == nullptr)
+		if (m_blueLightClient != nullptr)
+		{
+			m_blueLightCreateWarned = false;
+		}
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+		else if (!m_blueLightCreateWarned)
+		{
+			m_blueLightCreateWarned = true;
 			qWarning() << Q_FUNC_INFO << "could not create Blue Light Reduction client";
+		}
+#endif
 	}
-	else if (!m_isApplyBlueLightReduction && m_blueLightClient != nullptr)
+	else if (!shouldUseClient && m_blueLightClient != nullptr)
 	{
 		delete m_blueLightClient;
 		m_blueLightClient = nullptr;
 	}
 }
 
+void GrabManager::onGrabApplyBlueLightReductionChanged(bool state)
+{
+	DEBUG_LOW_LEVEL << Q_FUNC_INFO << state;
+	m_isApplyBlueLightReduction = state;
+	if (!state)
+		m_blueLightCreateWarned = false;
+	syncBlueLightClient();
+}
+
 void GrabManager::onGrabApplyColorTemperatureChanged(bool state)
 {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO << state;
 	m_isApplyColorTemperature = state;
+	syncBlueLightClient();
 }
 
 void GrabManager::onGrabColorTemperatureChanged(int value)
@@ -442,6 +463,7 @@ void GrabManager::settingsProfileChanged(const QString &profileName)
 	m_isApplyColorTemperature = Settings::isGrabApplyColorTemperatureEnabled();
 	m_colorTemperature = Settings::getGrabColorTemperature();
 	m_gamma = Settings::getGrabGamma();
+	syncBlueLightClient();
 
 	setNumberOfLeds(Settings::getNumberOfLeds(Settings::getConnectedDevice()));
 }

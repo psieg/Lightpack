@@ -113,6 +113,7 @@ private:
 	void advanceGrabEpoch(bool willGrab);
 	bool shouldGrab() const;
 	bool updateGrabberRunningState();
+	void syncBlueLightClient();
 
 private:
 	QList<GrabberBase*> m_grabbers;
@@ -148,8 +149,9 @@ private:
 	bool m_isGrabbingPausedBySession{ false };
 	GrabManagerPolicy::FrameEpochGate m_frameEpochGate;
 	int m_overBrighten;
-	bool m_isApplyBlueLightReduction;
-	bool m_isApplyColorTemperature;
+	bool m_isApplyBlueLightReduction{ false };
+	bool m_isApplyColorTemperature{ false };
+	bool m_blueLightCreateWarned{ false };
 	double m_gamma;
 	int m_colorTemperature;
 
