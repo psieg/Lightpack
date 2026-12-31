@@ -1,9 +1,15 @@
 #pragma once
 #include <QList>
 #include <QRgb>
+#include <cstdint>
 
 namespace BlueLightReduction
 {
+	inline constexpr std::uint16_t kNeutralColorTemperature = 6500;
+	inline constexpr double kGammaBlendBandKelvin = 500.0;
+
+	void applyColorTemperature(QList<QRgb>& colors, std::uint16_t colorTemperature, double gamma);
+
 	class Client
 	{
 		Q_DISABLE_COPY(Client)

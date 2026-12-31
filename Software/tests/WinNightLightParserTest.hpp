@@ -38,6 +38,7 @@ private Q_SLOTS:
 	void testTruncatedAndMalformedBlobs();
 	void testHostileVarintsCountsAndNesting();
 	void testTransitionSmoother();
+	void testBlendedColorTemperatureContinuity();
 };
 
 #endif // WINNIGHTLIGHTPARSERTEST_HPP

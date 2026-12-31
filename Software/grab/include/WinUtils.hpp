@@ -38,6 +38,7 @@
 #include <windows.h>
 #include <QList>
 #include <QRgb>
+#include <cstdint>
 #include "BlueLightReduction.hpp"
 
 namespace WinUtils
@@ -70,7 +71,8 @@ VOID FreeHookObjectSD(PSECURITY_DESCRIPTOR pSD);
 		void apply(QList<QRgb>& colors, const double/*gamma*/) override;
 		static bool isSupported();
 	private:
-		time_t _gammaAge = 0;
+		std::int64_t _gammaAgeMs = 0;
+		bool _hasLoadedGamma = false;
 		bool _hasGamma = false;
 		bool _loadFailed = false;
 		WORD _gammaArray[3][256] = {};

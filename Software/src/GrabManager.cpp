@@ -146,7 +146,10 @@ GrabManager::~GrabManager()
 	m_grabbers.clear();
 
 	if (m_blueLightClient)
+	{
 		delete m_blueLightClient;
+		m_blueLightClient = nullptr;
+	}
 
 	m_dragPauseTracker.reset();
 	for (int i = 0; i < m_ledWidgets.size(); i++)
@@ -363,8 +366,10 @@ void GrabManager::onGrabApplyBlueLightReductionChanged(bool state)
 	if (m_isApplyBlueLightReduction && m_blueLightClient == nullptr)
 	{
 		m_blueLightClient = BlueLightReduction::create();
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
 		if (m_blueLightClient == nullptr)
 			qWarning() << Q_FUNC_INFO << "could not create Blue Light Reduction client";
+#endif
 	}
 	else if (!m_isApplyBlueLightReduction && m_blueLightClient != nullptr)
 	{
@@ -438,7 +443,7 @@ void GrabManager::settingsProfileChanged(const QString &profileName)
 	m_isSendDataOnlyIfColorsChanged = Settings::isSendDataOnlyIfColorsChanges();
 	m_avgColorsOnAllLeds = Settings::isGrabAvgColorsEnabled();
 	m_overBrighten = Settings::getGrabOverBrighten();
-	m_isApplyBlueLightReduction = Settings::isGrabApplyBlueLightReductionEnabled();
+	onGrabApplyBlueLightReductionChanged(Settings::isGrabApplyBlueLightReductionEnabled());
 	m_isApplyColorTemperature = Settings::isGrabApplyColorTemperatureEnabled();
 	m_colorTemperature = Settings::getGrabColorTemperature();
 	m_gamma = Settings::getGrabGamma();

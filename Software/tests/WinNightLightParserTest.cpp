@@ -20,9 +20,15 @@
 
 #include "WinNightLightParserTest.hpp"
 #include "WinNightLightParser.hpp"
+#include "BlueLightReduction.hpp"
+#include "PrismatikMath.hpp"
 
 #include <QtTest>
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <limits>
 #include <vector>
 
 namespace
@@ -151,19 +157,19 @@ void WinNightLightParserTest::testCapturedStateBlobs()
 	QCOMPARE(state.active, false);
 	QCOMPARE(state.trigger, 0);
 	QCOMPARE(state.usable, true);
-	QVERIFY(state.changedOn != 0);
+	QCOMPARE(state.changedOn, static_cast<std::uint64_t>(134422404290592579ULL));
 
 	QVERIFY(parseStateBlob(kStateManualOn, sizeof(kStateManualOn), state, false));
 	QCOMPARE(state.active, true);
 	QCOMPARE(state.trigger, 1);
 	QCOMPARE(state.usable, true);
-	QVERIFY(state.changedOn != 0);
+	QCOMPARE(state.changedOn, static_cast<std::uint64_t>(134422601023507728ULL));
 
 	QVERIFY(parseStateBlob(kStateManualOff, sizeof(kStateManualOff), state, false));
 	QCOMPARE(state.active, false);
 	QCOMPARE(state.trigger, 1);
 	QCOMPARE(state.usable, true);
-	QVERIFY(state.changedOn != 0);
+	QCOMPARE(state.changedOn, static_cast<std::uint64_t>(134422601330445011ULL));
 }
 
 void WinNightLightParserTest::testCapturedSettingsBlobs()
@@ -251,8 +257,10 @@ void WinNightLightParserTest::testUnknownFieldsSkipped()
 		0xC7, 0x50, 0x00, 0x00, 0x00, 0x00, // field 80 BT_FLOAT
 		0xC8, 0x51, 0, 0, 0, 0, 0, 0, 0, 0, // field 81 BT_DOUBLE
 		0xC9, 0x52, 0x02, 'h', 'i',         // field 82 BT_STRING
+		0xD2, 0x56, 0x02, 'h', 0, 'i', 0,   // field 86 BT_WSTRING (2 UTF-16 code units = 4 bytes)
 		0xCA, 0x53, 0x02, 0x01, 0x00,       // field 83 BT_STRUCT { f0: true }
 		0xCB, 0x54, 0x03, 0x02, 0xAA, 0xBB, // field 84 BT_LIST<UINT8>[2]
+		0xCC, 0x57, 0x03, 0x02, 0x01, 0x02, // field 87 BT_SET<UINT8>[2]
 		0xCD, 0x55, 0x03, 0x02, 0x01, 0x01, 0x02, // field 85 BT_MAP<UINT8,BOOL>[1]
 		0xE2, 0x00, 0x01, 0x01,             // field 256 (16-bit id) BT_BOOL = true
 		0xCF, 0x28                          // field 40 BT_INT16 = 3200 K
@@ -326,10 +334,21 @@ void WinNightLightParserTest::testTruncatedAndMalformedBlobs()
 	for (std::size_t len = 0; len < sizeof(kSettingsWarm2737Previewing); ++len)
 		QVERIFY(!parseSettingsBlob(kSettingsWarm2737Previewing, len, settings, false));
 
-	// Missing BT_STOP inside inner payload
+	// Missing BT_STOP inside inner payload (settings and state)
 	const std::vector<std::uint8_t> noStopInner = { 0x43, 0x42, 0x01, 0x00, 0x02, 0x01 };
 	const auto noStopBlob = wrapOuterEnvelope(noStopInner);
 	QVERIFY(!parseSettingsBlob(noStopBlob.data(), noStopBlob.size(), settings, false));
+
+	const std::vector<std::uint8_t> noStopStateInner = { 0x43, 0x42, 0x01, 0x00, 0x10, 0x00 };
+	const auto noStopStateBlob = wrapOuterEnvelope(noStopStateInner);
+	QVERIFY(!parseStateBlob(noStopStateBlob.data(), noStopStateBlob.size(), state, false));
+
+	// Out-of-int32 range trigger value in state field 10 must be rejected
+	std::vector<std::uint8_t> badTriggerInner = { 0x43, 0x42, 0x01, 0x00, 0xD0, 0x0A };
+	appendVarint(badTriggerInner, zigZagEncode(INT64_C(1) << 33));
+	badTriggerInner.push_back(0x00);
+	const auto badTriggerBlob = wrapOuterEnvelope(badTriggerInner);
+	QVERIFY(!parseStateBlob(badTriggerBlob.data(), badTriggerBlob.size(), state, false));
 
 	// Wrong list element type in outer envelope
 	const std::vector<std::uint8_t> validInner = { 0x43, 0x42, 0x01, 0x00, 0x00 };
@@ -371,6 +390,35 @@ void WinNightLightParserTest::testHostileVarintsCountsAndNesting()
 	hugeListInner.push_back(0x00);
 	const auto hugeListBlob = wrapOuterEnvelope(hugeListInner);
 	QVERIFY(!parseSettingsBlob(hugeListBlob.data(), hugeListBlob.size(), settings, false));
+
+	// Huge BT_WSTRING counts (UINT64_MAX and (UINT64_MAX / 2) + 1)
+	for (std::uint64_t badLen : { UINT64_MAX, (UINT64_MAX / 2u) + 1u })
+	{
+		std::vector<std::uint8_t> hugeWstrInner = { 0x43, 0x42, 0x01, 0x00, 0xD2, 0x50 };
+		appendVarint(hugeWstrInner, badLen);
+		hugeWstrInner.push_back(0x00);
+		const auto hugeWstrBlob = wrapOuterEnvelope(hugeWstrInner);
+		QVERIFY(!parseSettingsBlob(hugeWstrBlob.data(), hugeWstrBlob.size(), settings, false));
+	}
+
+	// Huge BT_SET count (UINT64_MAX)
+	std::vector<std::uint8_t> hugeSetInner = { 0x43, 0x42, 0x01, 0x00, 0xCC, 0x50, 0x03 };
+	appendVarint(hugeSetInner, UINT64_MAX);
+	hugeSetInner.push_back(0x00);
+	const auto hugeSetBlob = wrapOuterEnvelope(hugeSetInner);
+	QVERIFY(!parseSettingsBlob(hugeSetBlob.data(), hugeSetBlob.size(), settings, false));
+
+	// Huge BT_MAP counts (UINT64_MAX and count > (size - pos) / 2)
+	for (std::uint64_t badMapCount : { UINT64_MAX, std::uint64_t{ 2 } })
+	{
+		std::vector<std::uint8_t> hugeMapInner = { 0x43, 0x42, 0x01, 0x00, 0xCD, 0x50, 0x03, 0x02 };
+		appendVarint(hugeMapInner, badMapCount);
+		if (badMapCount == 2)
+			hugeMapInner.push_back(0x01); // only 1 byte left before BT_STOP (< 2 * 2)
+		hugeMapInner.push_back(0x00);
+		const auto hugeMapBlob = wrapOuterEnvelope(hugeMapInner);
+		QVERIFY(!parseSettingsBlob(hugeMapBlob.data(), hugeMapBlob.size(), settings, false));
+	}
 
 	// Deeply nested structs (> kMaxNestingDepth = 32)
 	std::vector<std::uint8_t> deepInner = { 0x43, 0x42, 0x01, 0x00 };
@@ -424,6 +472,14 @@ void WinNightLightParserTest::testTransitionSmoother()
 	QCOMPARE(smoother.colorTemperature(60000), static_cast<std::uint16_t>(4500));
 	QCOMPARE(smoother.colorTemperature(120000), static_cast<std::uint16_t>(2500));
 
+	// Scheduled/auto toggle OFF: 120000 ms fade back to 6500 K
+	smoother.reset(true, false, 2500, 0);
+	smoother.update(false, false, kTriggerAuto, 2500, 0);
+	QCOMPARE(smoother.isEngaged(0), true);
+	QCOMPARE(smoother.colorTemperature(60000), static_cast<std::uint16_t>(4500));
+	QCOMPARE(smoother.colorTemperature(120000), kMaxColorTemperature);
+	QCOMPARE(smoother.isEngaged(120000), false);
+
 	// Previewing snaps immediately even when Night Light is off
 	smoother.reset(false, false, 4500, 0);
 	smoother.update(false, true, kTriggerManual, 2737, 100);
@@ -436,4 +492,90 @@ void WinNightLightParserTest::testTransitionSmoother()
 	// Active at 6500 K (0% strength) is not engaged
 	smoother.reset(true, false, 6500, 0);
 	QCOMPARE(smoother.isEngaged(0), false);
+}
+
+void WinNightLightParserTest::testBlendedColorTemperatureContinuity()
+{
+	const QList<QRgb> baseColors = {
+		qRgb(0, 0, 0),
+		qRgb(64, 64, 64),
+		qRgb(128, 128, 128),
+		qRgb(255, 255, 255)
+	};
+
+	auto maxChannelDelta = [](const QList<QRgb> &a, const QList<QRgb> &b) -> int {
+		int maxDelta = 0;
+		for (int i = 0; i < a.size(); ++i)
+		{
+			maxDelta = std::max(maxDelta, std::abs(qRed(a[i]) - qRed(b[i])));
+			maxDelta = std::max(maxDelta, std::abs(qGreen(a[i]) - qGreen(b[i])));
+			maxDelta = std::max(maxDelta, std::abs(qBlue(a[i]) - qBlue(b[i])));
+		}
+		return maxDelta;
+	};
+
+	// Empty list is a no-op
+	QList<QRgb> empty;
+	BlueLightReduction::applyColorTemperature(empty, 4500, 1.2);
+	QVERIFY(empty.isEmpty());
+
+	// 6500 K and above are exact identity
+	for (std::uint16_t neutral : { std::uint16_t{ 6500 }, std::uint16_t{ 7000 } })
+	{
+		QList<QRgb> out = baseColors;
+		BlueLightReduction::applyColorTemperature(out, neutral, 1.2);
+		QCOMPARE(out, baseColors);
+	}
+
+	// 6500 K -> 6499 K must be continuous (<= 1 LSB, no +25% R jump on (64,64,64))
+	QList<QRgb> at6499 = baseColors;
+	BlueLightReduction::applyColorTemperature(at6499, 6499, 1.2);
+	QVERIFY2(maxChannelDelta(baseColors, at6499) <= 1,
+		qPrintable(QStringLiteral("Discontinuity at 6499 K: max delta %1").arg(maxChannelDelta(baseColors, at6499))));
+
+	// Sweep 6500 K -> 6000 K in 1 K steps: adjacent steps differ by at most 1 LSB,
+	// or 3 LSB at 100 K boundaries where PrismatikMath::whitePoint() truncates (colorTemperature / 100).
+	QList<QRgb> prev = baseColors;
+	for (int temp = 6499; temp >= 6000; --temp)
+	{
+		QList<QRgb> curr = baseColors;
+		BlueLightReduction::applyColorTemperature(curr, static_cast<std::uint16_t>(temp), 1.2);
+		const int delta = maxChannelDelta(prev, curr);
+		const int maxAllowed = (temp % 100 == 99) ? 3 : 1;
+		QVERIFY2(delta <= maxAllowed,
+			qPrintable(QStringLiteral("Step jump at %1 K: max delta %2 (allowed %3)").arg(temp).arg(delta).arg(maxAllowed)));
+		prev = curr;
+	}
+
+	// At <= 6000 K, output matches PrismatikMath::applyColorTemperature bit-for-bit
+	for (std::uint16_t temp : { std::uint16_t{ 6000 }, std::uint16_t{ 4500 }, std::uint16_t{ 2500 }, std::uint16_t{ 1200 } })
+	{
+		QList<QRgb> blended = baseColors;
+		QList<QRgb> direct = baseColors;
+		BlueLightReduction::applyColorTemperature(blended, temp, 1.2);
+		PrismatikMath::applyColorTemperature(direct, temp, 1.2);
+		QCOMPARE(blended, direct);
+	}
+
+	// Invalid gamma (<= 0, NaN, +inf) safely matches gamma = 1.0
+	QList<QRgb> refGamma1 = baseColors;
+	BlueLightReduction::applyColorTemperature(refGamma1, 4500, 1.0);
+	for (double badGamma : { 0.0, -1.5, std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity() })
+	{
+		QList<QRgb> out = baseColors;
+		BlueLightReduction::applyColorTemperature(out, 4500, badGamma);
+		QCOMPARE(out, refGamma1);
+	}
+
+	// Layering a simulated non-identity VCGT ramp before applyColorTemperature stays continuous across 6500 K -> 6499 K
+	QList<QRgb> vcgtColors;
+	vcgtColors.reserve(baseColors.size());
+	for (QRgb c : baseColors)
+		vcgtColors.append(qRgb(qRed(c), static_cast<int>(qGreen(c) * 0.85), static_cast<int>(qBlue(c) * 0.6)));
+	QList<QRgb> vcgtAt6500 = vcgtColors;
+	QList<QRgb> vcgtAt6499 = vcgtColors;
+	BlueLightReduction::applyColorTemperature(vcgtAt6500, 6500, 1.2);
+	BlueLightReduction::applyColorTemperature(vcgtAt6499, 6499, 1.2);
+	QCOMPARE(vcgtAt6500, vcgtColors);
+	QVERIFY(maxChannelDelta(vcgtAt6500, vcgtAt6499) <= 1);
 }

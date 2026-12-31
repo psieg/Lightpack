@@ -50,7 +50,7 @@ CONFIG(msvc) {
 
 win32 {
     CONFIG(msvc):DEFINES += _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE
-    LIBS += -ladvapi32 -lsetupapi -luser32 -lshlwapi
+    LIBS += -ladvapi32 -lsetupapi -luser32 -lgdi32 -lshlwapi
 }
 
 INCLUDEPATH += . \
