@@ -34,6 +34,7 @@
 #include <dxgi1_5.h>
 #include <dxgi1_6.h>
 #include <d3d11.h>
+#include <d3dcompiler.h>
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -55,6 +56,10 @@ _COM_SMARTPTR_TYPEDEF(ID3D11Device, __uuidof(ID3D11Device));
 _COM_SMARTPTR_TYPEDEF(ID3D11DeviceContext, __uuidof(ID3D11DeviceContext));
 _COM_SMARTPTR_TYPEDEF(ID3D11Texture2D, __uuidof(ID3D11Texture2D));
 _COM_SMARTPTR_TYPEDEF(ID3D11ShaderResourceView, __uuidof(ID3D11ShaderResourceView));
+_COM_SMARTPTR_TYPEDEF(ID3D11ComputeShader, __uuidof(ID3D11ComputeShader));
+_COM_SMARTPTR_TYPEDEF(ID3D11UnorderedAccessView, __uuidof(ID3D11UnorderedAccessView));
+_COM_SMARTPTR_TYPEDEF(ID3D11SamplerState, __uuidof(ID3D11SamplerState));
+_COM_SMARTPTR_TYPEDEF(ID3D11Buffer, __uuidof(ID3D11Buffer));
 
 
 typedef HRESULT(WINAPI *CreateDXGIFactory1Func)(REFIID riid, _Out_ void **ppFactory);
@@ -319,6 +324,26 @@ struct DDuplScreenData
 	UINT cachedMipHeight{0};
 	DXGI_FORMAT cachedMipFormat{DXGI_FORMAT_UNKNOWN};
 	bool cachedCanGenerateMips{false};
+	bool mipSupportChecked{false};
+	bool hdrScaleFailed{false};
+	ID3D11Texture2DPtr hdrScaledTexture{nullptr};
+	ID3D11ComputeShaderPtr hdrShader{nullptr};
+	ID3D11UnorderedAccessViewPtr hdrOutputView{nullptr};
+	ID3D11SamplerStatePtr hdrSampler{nullptr};
+	ID3D11BufferPtr hdrConstants{nullptr};
+	ID3D11Texture2DPtr hdrTile{nullptr};
+	ID3D11ShaderResourceViewPtr hdrTileView{nullptr};
+
+	void resetHdrScale()
+	{
+		hdrOutputView = nullptr;
+		hdrSampler = nullptr;
+		hdrConstants = nullptr;
+		hdrTileView = nullptr;
+		hdrTile = nullptr;
+		hdrShader = nullptr;
+		hdrScaledTexture = nullptr;
+	}
 
 	DXGI_MAPPED_RECT surfaceMap{};
 	std::vector<unsigned char> hdrConvertedBuffer;
@@ -335,6 +360,148 @@ struct DDuplScreenData
 };
 
 namespace {
+	// Filter FP16 scRGB before the existing CPU HDR tone mapper. The 16 bilinear
+	// samples cover every pixel of an aligned 8x8 block, retaining negative and
+	// over-range linear values rather than converting to SDR in the GPU.
+	// If DXGI does not expose a shader-readable surface, reuse a 256-row strip
+	// instead of allocating another full desktop-sized FP16 texture.
+	constexpr UINT HdrTileRows = 256;
+	struct HdrScaleConstants { UINT outputY, validRows, outputWidth, padding; };
+	const char HdrScaleSource[] = R"hlsl(
+Texture2D<float4> Source : register(t0);
+SamplerState LinearSampler : register(s0);
+RWTexture2D<float4> Target : register(u0);
+cbuffer Params : register(b0) { uint outputY; uint validRows; uint outputWidth; uint padding; };
+[numthreads(8,8,1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= outputWidth || id.y >= validRows) return;
+    uint width, height;
+    Source.GetDimensions(width, height);
+    float2 inverseSize = 1.0 / float2(width, height);
+    float2 base = float2(id.xy * 8);
+    float4 sum = 0;
+    [unroll] for (uint y = 0; y < 4; ++y) {
+        [unroll] for (uint x = 0; x < 4; ++x) {
+            sum += Source.SampleLevel(LinearSampler, (base + float2(x * 2 + 1, y * 2 + 1)) * inverseSize, 0);
+        }
+    }
+    Target[uint2(id.x, id.y + outputY)] = sum * (1.0 / 16.0);
+}
+)hlsl";
+
+	bool createHdrShader(DDuplScreenData& data, const D3D11_TEXTURE2D_DESC& desc)
+	{
+		if (data.device->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_0)
+			return false;
+		UINT support = 0;
+		if (FAILED(data.device->CheckFormatSupport(desc.Format, &support))
+			|| !(support & D3D11_FORMAT_SUPPORT_SHADER_SAMPLE)
+			|| !(support & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW))
+			return false;
+		// Use the Windows-supplied compiler; no additional DLL is shipped.
+		HMODULE compiler = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+		if (!compiler) return false;
+		auto compile = reinterpret_cast<decltype(&D3DCompile)>(GetProcAddress(compiler, "D3DCompile"));
+		ID3DBlob* code = nullptr;
+		ID3DBlob* errors = nullptr;
+		HRESULT hr = compile ? compile(HdrScaleSource, sizeof(HdrScaleSource)-1, nullptr, nullptr, nullptr,
+			"main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors) : E_FAIL;
+		if (SUCCEEDED(hr) && code)
+			hr = data.device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &data.hdrShader);
+		if (errors) {
+			if (FAILED(hr)) qWarning() << "LowVRAM HDR shader compile failed" << static_cast<const char*>(errors->GetBufferPointer());
+			errors->Release();
+		}
+		if (code) code->Release();
+		FreeLibrary(compiler);
+		if (FAILED(hr) || !data.hdrShader) return false;
+
+		D3D11_TEXTURE2D_DESC target{};
+		target.Width = desc.Width / 8;
+		target.Height = desc.Height / 8;
+		target.MipLevels = target.ArraySize = target.SampleDesc.Count = 1;
+		target.Format = desc.Format;
+		target.Usage = D3D11_USAGE_DEFAULT;
+		target.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+		if (FAILED(data.device->CreateTexture2D(&target, nullptr, &data.hdrScaledTexture))
+			|| FAILED(data.device->CreateUnorderedAccessView(data.hdrScaledTexture, nullptr, &data.hdrOutputView)))
+			return false;
+		D3D11_SAMPLER_DESC sampler{};
+		sampler.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+		sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+		sampler.ComparisonFunc = D3D11_COMPARISON_NEVER;
+		sampler.MaxAnisotropy = 1;
+		sampler.MaxLOD = D3D11_FLOAT32_MAX;
+		if (FAILED(data.device->CreateSamplerState(&sampler, &data.hdrSampler))) return false;
+		D3D11_BUFFER_DESC constants{};
+		constants.ByteWidth = sizeof(HdrScaleConstants);
+		constants.Usage = D3D11_USAGE_DEFAULT;
+		constants.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+		return SUCCEEDED(data.device->CreateBuffer(&constants, nullptr, &data.hdrConstants));
+	}
+
+	bool tryHdrScale(DDuplScreenData& data, ID3D11Texture2D* source, const D3D11_TEXTURE2D_DESC& desc)
+	{
+		if (qgetenv("PRISMATIK_LOW_VRAM") == "0" || DownscaleMipLevel != 3
+			|| desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT || desc.SampleDesc.Count != 1
+			|| desc.Width < 8 || desc.Height < 8 || desc.Width % 8 || desc.Height % 8)
+			return false;
+		const bool first = !data.hdrShader;
+		if (first && !createHdrShader(data, desc)) return false;
+		ID3D11ShaderResourceViewPtr input;
+		bool direct = (desc.BindFlags & D3D11_BIND_SHADER_RESOURCE)
+			&& SUCCEEDED(data.device->CreateShaderResourceView(source, nullptr, &input));
+		if (!direct && !data.hdrTile) {
+			D3D11_TEXTURE2D_DESC tile{};
+			tile.Width = desc.Width;
+			tile.Height = (std::min)(HdrTileRows, desc.Height);
+			tile.MipLevels = tile.ArraySize = tile.SampleDesc.Count = 1;
+			tile.Format = desc.Format;
+			tile.Usage = D3D11_USAGE_DEFAULT;
+			tile.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+			if (FAILED(data.device->CreateTexture2D(&tile, nullptr, &data.hdrTile))
+				|| FAILED(data.device->CreateShaderResourceView(data.hdrTile, nullptr, &data.hdrTileView)))
+				return false;
+		}
+		if (direct) {
+			data.hdrTileView = nullptr;
+			data.hdrTile = nullptr;
+		}
+		auto* ctx = data.context.GetInterfacePtr();
+		auto* srv = direct ? input.GetInterfacePtr() : data.hdrTileView.GetInterfacePtr();
+		auto* uav = data.hdrOutputView.GetInterfacePtr();
+		auto* sampler = data.hdrSampler.GetInterfacePtr();
+		auto* constants = data.hdrConstants.GetInterfacePtr();
+		ID3D11ShaderResourceView* nullSrv = nullptr;
+		ID3D11UnorderedAccessView* nullUav = nullptr;
+		ID3D11SamplerState* nullSampler = nullptr;
+		ID3D11Buffer* nullBuffer = nullptr;
+		ctx->CSSetShader(data.hdrShader, nullptr, 0);
+		ctx->CSSetSamplers(0, 1, &sampler);
+		ctx->CSSetConstantBuffers(0, 1, &constants);
+		const UINT stride = direct ? desc.Height : HdrTileRows;
+		for (UINT y = 0; y < desc.Height; y += stride) {
+			const UINT rows = (std::min)(stride, desc.Height-y);
+			if (!direct) {
+				const D3D11_BOX region{0, y, 0, desc.Width, y+rows, 1};
+				ctx->CopySubresourceRegion(data.hdrTile, 0, 0, 0, 0, source, 0, &region);
+			}
+			const HdrScaleConstants params{y/8, rows/8, desc.Width/8, 0};
+			ctx->UpdateSubresource(data.hdrConstants, 0, nullptr, &params, 0, 0);
+			ctx->CSSetShaderResources(0, 1, &srv);
+			ctx->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+			ctx->Dispatch((params.outputWidth+7)/8, (params.validRows+7)/8, 1);
+			// Unbind before the next strip copy and before releasing the DXGI frame.
+			ctx->CSSetShaderResources(0, 1, &nullSrv);
+			ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+		}
+		ctx->CSSetSamplers(0, 1, &nullSampler);
+		ctx->CSSetConstantBuffers(0, 1, &nullBuffer);
+		ctx->CSSetShader(nullptr, nullptr, 0);
+		if (first) qInfo() << "HDR capture: FP16 compute downscaling active:" << (direct ? "direct" : "256-row tiles") << desc.Width << desc.Height;
+		return SUCCEEDED(data.device->GetDeviceRemovedReason());
+	}
+
 	void refreshSdrWhiteScale(DDuplScreenData& screenData, ULONGLONG nowMs)
 	{
 		screenData.lastSdrWhiteCheckMs = nowMs;
@@ -1530,10 +1697,26 @@ GrabResult DDuplGrabber::grabScreens()
 				screenData->scaledTextureView = nullptr;
 				screenData->scaledTexture = nullptr;
 				screenData->cachedCanGenerateMips = false;
+				screenData->mipSupportChecked = false;
+				screenData->hdrScaleFailed = false;
+				screenData->resetHdrScale();
 				screenData->cachedMipWidth = desc.Width;
 				screenData->cachedMipHeight = desc.Height;
 				screenData->cachedMipFormat = desc.Format;
+			}
 
+			bool hdrScaled = false;
+			if (isHdrFp16 && !screenData->hdrScaleFailed) {
+				hdrScaled = tryHdrScale(*screenData, texture.GetInterfacePtr(), desc);
+				if (!hdrScaled) {
+					screenData->resetHdrScale();
+					screenData->hdrScaleFailed = true;
+					qInfo() << "HDR capture: using original mipmap downscaling";
+				}
+			}
+
+			if (!hdrScaled && !screenData->mipSupportChecked) {
+				screenData->mipSupportChecked = true;
 				UINT fmtSupport = 0;
 				const bool canGenerateMips = DownscaleMipLevel > 0
 					&& desc.Width >= (1u << DownscaleMipLevel)
@@ -1584,7 +1767,7 @@ GrabResult DDuplGrabber::grabScreens()
 					screenData->cachedCanGenerateMips = true;
 				}
 			}
-			const uint8_t effectiveMipLevel = screenData->cachedCanGenerateMips ? DownscaleMipLevel : 0;
+			const uint8_t effectiveMipLevel = (hdrScaled || screenData->cachedCanGenerateMips) ? DownscaleMipLevel : 0;
 
 			D3D11_TEXTURE2D_DESC texDesc;
 			ZeroMemory(&texDesc, sizeof(texDesc));
@@ -1632,7 +1815,9 @@ GrabResult DDuplGrabber::grabScreens()
 				return GrabResultError;
 			}
 
-			if (effectiveMipLevel > 0) {
+			if (hdrScaled) {
+				screenData->context->CopyResource(screenData->textureCopy, screenData->hdrScaledTexture);
+			} else if (effectiveMipLevel > 0) {
 				screenData->context->CopySubresourceRegion(screenData->scaledTexture, 0, 0, 0, 0, texture, 0, NULL);
 				screenData->context->GenerateMips(screenData->scaledTextureView);
 
