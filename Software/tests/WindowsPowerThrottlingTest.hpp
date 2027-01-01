@@ -35,6 +35,9 @@ private Q_SLOTS:
 	void testUnavailableWhenApiMissing();
 	void testUnsupportedWhenBothCallsReturnInvalidParameter();
 	void testFailedOnUnexpectedErrors();
+#ifdef Q_OS_WIN
+	void testNativeWindowsPowerThrottlingDisable();
+#endif
 	void testStateLayoutAndConstants();
 };
 

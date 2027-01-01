@@ -153,11 +153,27 @@ int main(int argc, char **argv)
 
 	LightpackApplication lightpackApp(argc, argv);
 
+	auto releaseStartupHandles = [&]() {
+#if defined Q_OS_MACOS && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_10_9
+		if (endActivityRequired)
+			[[NSProcessInfo processInfo] endActivity: activity];
+#elif defined Q_OS_WIN
+		CloseHandle(appMutex);
+#endif
+	};
+
+	if (const std::optional<int> earlyExit = lightpackApp.earlyExitCode()) {
+		releaseStartupHandles();
+		return *earlyExit;
+	}
+
 	// init the logger after initializeAll to know the configured debugLevel
 
 	const int logInitResult = g_debugLevel > 0 ? logWriter.initEnabled(lightpackApp.configDir() + "/Logs") : logWriter.initDisabled(lightpackApp.configDir() + "/Logs");
-	if (logInitResult != LightpackApplication::OK_ErrorCode)
-		exit(logInitResult);
+	if (logInitResult != LightpackApplication::OK_ErrorCode) {
+		releaseStartupHandles();
+		return logInitResult;
+	}
 
 #ifdef Q_OS_WIN
 	WindowsPowerThrottling::logPowerThrottlingResult(powerThrottlingResult);
@@ -171,12 +187,7 @@ int main(int argc, char **argv)
 
 	int returnCode = lightpackApp.exec();
 
-#if defined Q_OS_MACOS && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_10_9
-	if (endActivityRequired)
-		[[NSProcessInfo processInfo] endActivity: activity];
-#elif defined Q_OS_WIN
-	CloseHandle(appMutex);
-#endif
+	releaseStartupHandles();
 
 	return returnCode;
 }

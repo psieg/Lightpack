@@ -124,7 +124,7 @@ private:
 		}
 		if (forward != nullptr) {
 			forward(type, context, msg);
-		} else if (type >= QtCriticalMsg) {
+		} else if (type == QtCriticalMsg || type == QtFatalMsg) {
 			std::fprintf(stderr, "%s\n", qPrintable(msg));
 		}
 	}
@@ -293,6 +293,16 @@ void WindowsPowerThrottlingTest::testFailedOnUnexpectedErrors()
 		QVERIFY(logs[0].text.contains(QString::number(testCase.fallbackError)));
 	}
 }
+
+#ifdef Q_OS_WIN
+void WindowsPowerThrottlingTest::testNativeWindowsPowerThrottlingDisable()
+{
+	const PowerThrottlingResult disableRes = WindowsPowerThrottling::disableWindowsPowerThrottling();
+	QVERIFY2(disableRes.status != PowerThrottlingResult::Status::Failed,
+		qPrintable(QStringLiteral("disableWindowsPowerThrottling failed: error=%1 fallback=%2")
+			.arg(disableRes.error).arg(disableRes.fallbackError)));
+}
+#endif
 
 void WindowsPowerThrottlingTest::testStateLayoutAndConstants()
 {

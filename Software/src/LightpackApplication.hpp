@@ -36,6 +36,7 @@
 #endif
 
 #include <memory>
+#include <optional>
 
 #define getLightpackApp() static_cast<LightpackApplication *>(QCoreApplication::instance())
 
@@ -51,6 +52,8 @@ public:
 	~LightpackApplication();
 
 	const QString& configDir();
+	bool hasCustomConfigDir() const { return m_hasCustomConfigDir; }
+	std::optional<int> earlyExitCode() const { return m_earlyExitCode; }
 #ifdef Q_OS_WIN
 	bool winEventFilter ( MSG * msg, long * result );
 	HWND getMainWindowHandle();
@@ -104,6 +107,7 @@ private slots:
 
 private:
 	void processCommandLineArguments();
+	bool canShowGuiDialogs() const;
 	void outputMessage(const QString& message) const;
 	void printVersionsSoftwareQtOS() const;
 	bool checkSystemTrayAvailability() const;
@@ -150,6 +154,8 @@ private:
 	EventFilters m_EventFilters;
 
 	SessionStateTracker m_sessionState;
+	bool m_hasCustomConfigDir = false;
+	std::optional<int> m_earlyExitCode;
 	bool m_isPreparingForShutdown = false;
 	bool m_needsBacklightRestartAfterResume = false;
 	bool m_isFinalQuit = false;

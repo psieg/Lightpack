@@ -24,10 +24,29 @@
 
 #include <cstdint>
 
+#include <QString>
+#include <QStringList>
+
 namespace WizardWaitHelper {
 
 inline constexpr std::int64_t kDefaultQuitTimeoutMs = 10000;
+inline constexpr std::int64_t kAckedQuitTimeoutMs = 15000;
+inline constexpr std::int64_t kWizardSendMessageTimeoutMs = 2000;
 inline constexpr std::int64_t kDefaultPollIntervalMs = 200;
+
+/*!
+ * Builds command-line arguments for launching a new --wizard process while
+ * preserving any explicit --config-dir override so single-instance IPC matches.
+ */
+inline QStringList buildWizardLaunchArguments(const QString &customConfigDir = QString())
+{
+	QStringList args;
+	args << QStringLiteral("--wizard");
+	if (!customConfigDir.isEmpty()) {
+		args << QStringLiteral("--config-dir") << customConfigDir;
+	}
+	return args;
+}
 
 /*!
  * Polls \a isRunning until it returns false or \a elapsedMs reaches \a timeoutMs.

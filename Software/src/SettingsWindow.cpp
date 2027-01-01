@@ -51,6 +51,7 @@
 #include "WinUtils.hpp"
 #endif
 #include "PrismatikMath.hpp"
+#include "WizardWaitHelper.hpp"
 
 using namespace SettingsScope;
 
@@ -2417,13 +2418,26 @@ QString SettingsWindow::getPluginName(const Plugin *plugin) const
 
 void SettingsWindow::onRunConfigurationWizard_clicked()
 {
-	const QStringList args(QStringLiteral("--wizard"));
-	QString cmdLine(QApplication::applicationFilePath());
-#ifdef Q_OS_WIN
-	cmdLine.prepend('"');
-	cmdLine.append('"');
-#endif
-	QProcess::startDetached(cmdLine, args);
+	if (m_isLaunchingWizard)
+		return;
+	m_isLaunchingWizard = true;
+	ui->pbRunConfigurationWizard->setEnabled(false);
+
+	LightpackApplication *app = getLightpackApp();
+	const QString customConfigDir = (app && app->hasCustomConfigDir()) ? app->configDir() : QString();
+	const QStringList args = WizardWaitHelper::buildWizardLaunchArguments(customConfigDir);
+	const QString program = QApplication::applicationFilePath();
+
+	if (!QProcess::startDetached(program, args)) {
+		qWarning() << Q_FUNC_INFO << "Failed to start configuration wizard:" << program << args;
+		m_isLaunchingWizard = false;
+		ui->pbRunConfigurationWizard->setEnabled(true);
+		QMessageBox::warning(
+			this,
+			QStringLiteral("Prismatik"),
+			tr("Failed to launch the configuration wizard."));
+		return;
+	}
 
 	quit();
 }

@@ -55,6 +55,7 @@ win32 {
 
 INCLUDEPATH += . \
                ../src \
+               ../src/qtsingleapplication/src \
                ../src/wizard \
                ../src/hidapi \
                ../alienfx \
@@ -75,6 +76,8 @@ HEADERS += \
     ../src/LightpackPluginInterface.hpp \
     ../src/LightpackCommandLineParser.hpp \
     ../src/WizardWaitHelper.hpp \
+    ../src/qtsingleapplication/src/qtlocalpeer.h \
+    ../src/qtsingleapplication/src/qtlockedfile.h \
     ../grab/include/calculations.hpp \
     ../grab/include/DDuplRecoveryPolicy.hpp \
     ../grab/include/X11RecoveryPolicy.hpp \
@@ -153,6 +156,7 @@ SOURCES += \
     ../src/Plugin.cpp \
     ../src/LightpackPluginInterface.cpp \
     ../src/LightpackCommandLineParser.cpp \
+    ../src/qtsingleapplication/src/qtlocalpeer.cpp \
     ../src/AbstractLedDevice.cpp \
     ../src/AbstractLedDeviceSerial.cpp \
     ../src/AbstractLedDeviceUdp.cpp \

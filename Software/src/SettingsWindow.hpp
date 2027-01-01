@@ -322,5 +322,6 @@ private:
 	static bool toPriority(Plugin* s1 , Plugin* s2 );
 
 	bool updatingFromSettings = false;
+	bool m_isLaunchingWizard = false;
 };
 

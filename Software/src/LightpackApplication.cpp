@@ -28,8 +28,10 @@
 #include "LedDeviceLightpack.hpp"
 #include "version.h"
 #include <QElapsedTimer>
+#include <QGuiApplication>
 #include <QMessageBox>
 #include <QHBoxLayout>
+#include <QScreen>
 #include <QThread>
 #include "ApiServer.hpp"
 #include "LightpackPluginInterface.hpp"
@@ -81,12 +83,17 @@ LightpackApplication::~LightpackApplication()
 	if (m_pluginManager)
 		m_pluginManager->StopPlugins();
 
-	QApplication::processEvents(QEventLoop::AllEvents, 1000);
+	if (!m_earlyExitCode.has_value())
+		QApplication::processEvents(QEventLoop::AllEvents, 1000);
 
-	m_ledDeviceManagerThread->quit();
-	m_apiServerThread->quit();
-	m_ledDeviceManagerThread->wait();
-	m_apiServerThread->wait();
+	if (m_ledDeviceManagerThread) {
+		m_ledDeviceManagerThread->quit();
+		m_ledDeviceManagerThread->wait();
+	}
+	if (m_apiServerThread) {
+		m_apiServerThread->quit();
+		m_apiServerThread->wait();
+	}
 
 	delete m_settingsWindow;
 	m_settingsWindow = NULL;
@@ -155,7 +162,8 @@ void LightpackApplication::determineConfigDir(QString overrideDir)
 			if (dir.mkdir(appDirPath) == false)
 			{
 				cerr << "Failed mkdir '" << appDirPath.toStdString() << "' for application generated stuff. Exit." << endl;
-				exit(LightpackApplication::AppDirectoryCreationFail_ErrorCode);
+				m_earlyExitCode = LightpackApplication::AppDirectoryCreationFail_ErrorCode;
+				return;
 			}
 		}
 	}
@@ -177,12 +185,31 @@ void LightpackApplication::initializeAll()
 	m_noGui = false;
 
 	processCommandLineArguments();
+	if (m_earlyExitCode.has_value())
+		return;
+
+	auto connectEarlyMsgHandler = [this]() {
+		return connect(this, &LightpackApplication::messageReceived, this, [this](const QString &message) {
+			if (message == QStringLiteral("quitForWizard")) {
+				qWarning() << "Wizard was started during initialization, quitting!";
+				m_earlyExitCode = OK_ErrorCode;
+				if (QWidget *modal = QApplication::activeModalWidget())
+					modal->close();
+				quit();
+			}
+		});
+	};
+	QMetaObject::Connection earlyMsgConn = connectEarlyMsgHandler();
 
 	printVersionsSoftwareQtOS();
 
 	if (!Settings::Initialize(m_configDirPath, m_isDebugLevelObtainedFromCmdArgs)
 			&& !m_noGui) {
+		disconnect(earlyMsgConn);
 		runWizardLoop(false);
+		if (m_earlyExitCode.has_value())
+			return;
+		earlyMsgConn = connectEarlyMsgHandler();
 	}
 
 	m_isSettingsWindowActive = false;
@@ -190,6 +217,10 @@ void LightpackApplication::initializeAll()
 	if (!m_noGui)
 	{
 		bool trayAvailable = checkSystemTrayAvailability();
+		if (m_earlyExitCode.has_value()) {
+			disconnect(earlyMsgConn);
+			return;
+		}
 
 		m_settingsWindow = new SettingsWindow();
 		if (trayAvailable) {
@@ -199,13 +230,16 @@ void LightpackApplication::initializeAll()
 		else
 			m_settingsWindow->setVisible(true);
 		m_settingsWindow->connectSignalsSlots();
-		connect(this, &LightpackApplication::postInitialization, m_settingsWindow, &SettingsWindow::onPostInit);
+		connect(this, &LightpackApplication::postInitialization, m_settingsWindow, &SettingsWindow::onPostInit, Qt::QueuedConnection);
 //		m_settingsWindow->profileSwitch(Settings::getCurrentProfileName());
 		// Process messages from another instances in SettingsWindow
+		disconnect(earlyMsgConn);
 		connect(this, &LightpackApplication::messageReceived, m_settingsWindow, &SettingsWindow::processMessage);
 		connect(this, &LightpackApplication::focusChanged, this, &LightpackApplication::onFocusChanged);
-	} else
+	} else {
+		disconnect(earlyMsgConn);
 		connect(this, &LightpackApplication::messageReceived, this, &LightpackApplication::processMessageWithNoGui);
+	}
 
 	// Register QMetaType for Qt::QueuedConnection
 	qRegisterMetaType< QList<QRgb> >("QList<QRgb>");
@@ -272,9 +306,23 @@ void LightpackApplication::runWizardLoop(bool isInitFromSettings)
 {
 	Wizard *w = new Wizard(isInitFromSettings);
 	connect(w, &Wizard::finished, this, &LightpackApplication::quitFromWizard);
+	QMetaObject::Connection msgConn = connect(
+		this, &LightpackApplication::messageReceived, w,
+		[this, w](const QString &message) {
+			if (message == QStringLiteral("quitForWizard")) {
+				qWarning() << "Another wizard launch requested while wizard is open; quitting current wizard instance.";
+				m_earlyExitCode = OK_ErrorCode;
+				w->reject();
+			} else if (message == QStringLiteral("alreadyRunning")) {
+				w->setWindowState(w->windowState() & ~Qt::WindowMinimized);
+				w->raise();
+				w->activateWindow();
+			}
+		});
 	w->setWindowFlags(Qt::WindowStaysOnTopHint);
 	w->show();
 	this->exec();
+	disconnect(msgConn);
 	delete w;
 }
 
@@ -433,6 +481,12 @@ void LightpackApplication::onFocusChanged(QWidget *old, QWidget *now)
 
 void LightpackApplication::processMessageWithNoGui(const QString& message)
 {
+	if (message == QStringLiteral("quitForWizard")) {
+		qWarning() << "Wizard was started, quitting!";
+		prepareForShutdown(true);
+		quit();
+		return;
+	}
 	qWarning() << Q_FUNC_INFO << "Cannot process " << message << " with --nogui. Use the network API as an alternative.";
 }
 
@@ -573,12 +627,14 @@ void LightpackApplication::processCommandLineArguments()
 	LightpackCommandLineParser parser;
 	if (!parser.parse(arguments())) {
 		outputMessage(parser.errorText());
-		::exit(WrongCommandLineArgument_ErrorCode);
+		m_earlyExitCode = WrongCommandLineArgument_ErrorCode;
+		return;
 	}
 
 	if (parser.isSetHelp()) {
 		outputMessage(parser.helpText());
-		::exit(0);
+		m_earlyExitCode = 0;
+		return;
 	}
 	if (parser.isSetVersion())
 	{
@@ -589,16 +645,20 @@ void LightpackApplication::processCommandLineArguments()
 #endif
 			QStringLiteral("Build with Qt version " QT_VERSION_STR "\n");
 		outputMessage(versionString);
-		::exit(0);
+		m_earlyExitCode = 0;
+		return;
 	}
 
 	bool ignore_already_running = false;
 	if (parser.isSetConfigDir()) {
+		m_hasCustomConfigDir = true;
 		determineConfigDir(parser.configDir());
 		//ignore_already_running = true;
 	} else {
 		determineConfigDir();
 	}
+	if (m_earlyExitCode.has_value())
+		return;
 
 	// these two options are mutually exclusive
 	if (parser.isSetNoGUI()) {
@@ -607,25 +667,54 @@ void LightpackApplication::processCommandLineArguments()
 	} else if (parser.isSetWizard()) {
 		if (isRunning()) {
 			DEBUG_LOW_LEVEL << "Application still running, telling it to quit";
-			sendMessage(QStringLiteral("quitForWizard"));
-			QElapsedTimer waitTimer;
-			waitTimer.start();
-			const bool quitCompleted = WizardWaitHelper::waitForInstanceQuit(
-				[this]() { return isRunning(); },
-				[&waitTimer]() { return waitTimer.elapsed(); },
-				[](std::int64_t ms) {
-					QThread::msleep(ms > 0 ? static_cast<unsigned long>(ms) : 0UL);
-				});
-			if (!quitCompleted) {
-				static constexpr char kTimeoutMessage[] =
-					"Timed out waiting for running instance to quit before launching wizard.";
+			static constexpr char kTimeoutMessage[] =
+				"Timed out waiting for running instance to quit before launching wizard.";
+			bool everAcked = false;
+			while (true) {
+				QElapsedTimer waitTimer;
+				waitTimer.start();
+				if (!everAcked) {
+					everAcked = sendMessage(
+						QStringLiteral("quitForWizard"),
+						static_cast<int>(WizardWaitHelper::kWizardSendMessageTimeoutMs));
+				}
+				const std::int64_t totalTimeoutMs = everAcked
+					? WizardWaitHelper::kAckedQuitTimeoutMs
+					: WizardWaitHelper::kDefaultQuitTimeoutMs;
+				const bool quitCompleted = WizardWaitHelper::waitForInstanceQuit(
+					[this]() { return isRunning(); },
+					[&waitTimer]() { return waitTimer.elapsed(); },
+					[](std::int64_t ms) {
+						QThread::msleep(ms > 0 ? static_cast<unsigned long>(ms) : 0UL);
+					},
+					totalTimeoutMs);
+				if (quitCompleted)
+					break;
+
 				qWarning() << kTimeoutMessage;
-				outputMessage(QString::fromLatin1(kTimeoutMessage));
-				::exit(WizardQuitTimeout_ErrorCode);
+				if (!canShowGuiDialogs()) {
+					m_earlyExitCode = WizardQuitTimeout_ErrorCode;
+					return;
+				}
+				const QMessageBox::StandardButton choice = QMessageBox::warning(
+					nullptr,
+					QStringLiteral("Prismatik"),
+					tr("Timed out waiting for the running Prismatik instance to quit before launching the wizard.\n\nWould you like to wait longer?"),
+					QMessageBox::Retry | QMessageBox::Cancel,
+					QMessageBox::Retry);
+				if (choice != QMessageBox::Retry) {
+					m_earlyExitCode = WizardQuitTimeout_ErrorCode;
+					return;
+				}
+				everAcked = false;
+				if (!isRunning())
+					break;
 			}
 		}
 		bool isInitFromSettings = Settings::Initialize(m_configDirPath, false);
 		runWizardLoop(isInitFromSettings);
+		if (m_earlyExitCode.has_value())
+			return;
 	}
 
 	// 'on' and 'off' are mutually exclusive also
@@ -637,25 +726,29 @@ void LightpackApplication::processCommandLineArguments()
 		} else {
 			sendMessage(QStringLiteral("off"));
 		}
-		::exit(0);
+		m_earlyExitCode = 0;
+		return;
 	}
 	else if (parser.isSetBacklightOn())
 	{
 		if (isRunning())
 			sendMessage(QStringLiteral("on"));
-		::exit(0);
+		m_earlyExitCode = 0;
+		return;
 	}
 
 	if (parser.isSetProfile()) {
 		if (isRunning())
 			sendMessage(QStringLiteral("set-profile ") + parser.profileName());
-		::exit(0);
+		m_earlyExitCode = 0;
+		return;
 	}
 
 	if (!ignore_already_running && isRunning()) {
 		sendMessage(QStringLiteral("alreadyRunning"));
 		qWarning() << "Application already running";
-		::exit(0);
+		m_earlyExitCode = 0;
+		return;
 	}
 
 	if (parser.isSetDebuglevel())
@@ -668,13 +761,46 @@ void LightpackApplication::processCommandLineArguments()
 		qDebug() << "Debug level" << g_debugLevel;
 }
 
+bool LightpackApplication::canShowGuiDialogs() const
+{
+	if (m_noGui)
+		return false;
+	const QString platform = QGuiApplication::platformName();
+	if (platform.isEmpty()
+		|| platform.compare(QStringLiteral("offscreen"), Qt::CaseInsensitive) == 0
+		|| platform.compare(QStringLiteral("minimal"), Qt::CaseInsensitive) == 0
+		|| platform.compare(QStringLiteral("minimalegl"), Qt::CaseInsensitive) == 0
+		|| platform.compare(QStringLiteral("vnc"), Qt::CaseInsensitive) == 0) {
+		return false;
+	}
+	if (QGuiApplication::screens().isEmpty())
+		return false;
+#ifdef Q_OS_WIN
+#ifndef WSF_VISIBLE
+#define WSF_VISIBLE 0x0001
+#endif
+	HWINSTA windowStation = GetProcessWindowStation();
+	if (windowStation == nullptr)
+		return false;
+	USEROBJECTFLAGS flags{};
+	DWORD needed = 0;
+	if (!GetUserObjectInformationW(windowStation, UOI_FLAGS, &flags, sizeof(flags), &needed))
+		return false;
+	if ((flags.dwFlags & WSF_VISIBLE) == 0)
+		return false;
+#endif
+	return true;
+}
+
 void LightpackApplication::outputMessage(const QString& message) const
 {
 #ifdef Q_OS_WIN
-	QMessageBox::information(NULL, QStringLiteral("Prismatik"), message, QMessageBox::Ok);
-#else
-	fprintf(stderr, "%s\n", message.toStdString().c_str());
+	if (canShowGuiDialogs()) {
+		QMessageBox::information(NULL, QStringLiteral("Prismatik"), message, QMessageBox::Ok);
+		return;
+	}
 #endif
+	fprintf(stderr, "%s\n", message.toStdString().c_str());
 }
 
 void LightpackApplication::printVersionsSoftwareQtOS() const
@@ -1021,21 +1147,22 @@ void LightpackApplication::prepareForShutdown(bool isFinalQuit)
 		return;
 
 	if (m_isPreparingForShutdown) {
-		if (isFinalQuit && !wasFinalQuit
-			&& m_ledDeviceManager
-			&& m_ledDeviceManagerThread
-			&& m_ledDeviceManagerThread->isRunning())
-		{
-			if (QThread::currentThread() == m_ledDeviceManagerThread) {
-				m_ledDeviceManager->prepareForShutdownSync(!keepLightsOn, 1000, true);
-			} else {
-				QMetaObject::invokeMethod(
-					m_ledDeviceManager,
-					"prepareForShutdownSync",
-					Qt::BlockingQueuedConnection,
-					Q_ARG(bool, !keepLightsOn),
-					Q_ARG(int, 1000),
-					Q_ARG(bool, true));
+		if (isFinalQuit && !wasFinalQuit) {
+			if (m_ledDeviceManager
+				&& m_ledDeviceManagerThread
+				&& m_ledDeviceManagerThread->isRunning())
+			{
+				if (QThread::currentThread() == m_ledDeviceManagerThread) {
+					m_ledDeviceManager->prepareForShutdownSync(!keepLightsOn, 1000, true);
+				} else {
+					QMetaObject::invokeMethod(
+						m_ledDeviceManager,
+						"prepareForShutdownSync",
+						Qt::BlockingQueuedConnection,
+						Q_ARG(bool, !keepLightsOn),
+						Q_ARG(int, 1000),
+						Q_ARG(bool, true));
+				}
 			}
 		}
 		return;

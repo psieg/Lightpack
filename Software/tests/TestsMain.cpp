@@ -1,4 +1,12 @@
 #include <QtTest>
+#include <QCoreApplication>
+#include <QElapsedTimer>
+#include <QEventLoop>
+#include <QThread>
+#include <QTimer>
+#include <cstdio>
+#include "qtlocalpeer.h"
+#include "WizardWaitHelper.hpp"
 #include "LightpackApiTest.hpp"
 #include "GrabCalculationTest.hpp"
 #include "lightpackmathtest.hpp"
@@ -36,6 +44,45 @@ unsigned g_debugLevel = Debug::LowLevel;
 
 int main(int argc, char *argv[])
 {
+	if (qgetenv("PRISMATIK_TEST_QTLOCALPEER_HELPER") == "send_and_takeover") {
+		QCoreApplication helperApp(argc, argv);
+		const QString appId = QString::fromUtf8(qgetenv("PRISMATIK_TEST_QTLOCALPEER_APPID"));
+		if (appId.isEmpty())
+			return 2;
+
+		QtLocalPeer peer(nullptr, appId);
+		if (!peer.isClient())
+			return 10;
+		if (!peer.sendMessage(QStringLiteral("quitForWizard"), 3000))
+			return 11;
+
+		QElapsedTimer waitTimer;
+		waitTimer.start();
+		const bool acquired = WizardWaitHelper::waitForInstanceQuit(
+			[&peer]() { return peer.isClient(); },
+			[&waitTimer]() { return waitTimer.elapsed(); },
+			[](std::int64_t ms) {
+				QThread::msleep(ms > 0 ? static_cast<unsigned long>(ms) : 0UL);
+			},
+			5000,
+			10);
+		if (!acquired)
+			return 12;
+
+		QString receivedMsg;
+		QEventLoop loop;
+		QObject::connect(&peer, &QtLocalPeer::messageReceived, &loop,
+			[&receivedMsg, &loop](const QString &msg) {
+				receivedMsg = msg;
+				loop.quit();
+			});
+		QTimer::singleShot(5000, &loop, &QEventLoop::quit);
+		std::fputs("READY\n", stdout);
+		std::fflush(stdout);
+		loop.exec();
+		return (receivedMsg == QStringLiteral("ping")) ? 0 : 13;
+	}
+
 #ifdef QTEST_DISABLE_KEYPAD_NAVIGATION
 	QTEST_DISABLE_KEYPAD_NAVIGATION
 #endif

@@ -113,6 +113,18 @@ QtLocalPeer::QtLocalPeer(QObject* parent, const QString &appId)
 }
 
 
+QtLocalPeer::~QtLocalPeer()
+{
+	if (server) {
+		server->close();
+		delete server;
+		server = nullptr;
+	}
+	if (lockFile.isOpen())
+		lockFile.unlock();
+}
+
+
 
 bool QtLocalPeer::isClient()
 {
@@ -127,7 +139,7 @@ bool QtLocalPeer::isClient()
 #if defined(Q_OS_UNIX) && (QT_VERSION >= QT_VERSION_CHECK(4,5,0))
 	// ### Workaround
 	if (!res && server->serverError() == QAbstractSocket::AddressInUseError) {
-		QFile::remove(QDir::cleanPath(QDir::tempPath())+QLatin1Char('/')+socketName);
+		QFile::remove(QDir::cleanPath(QDir::tempPath()) + QLatin1Char('/') + socketName);
 		res = server->listen(socketName);
 	}
 #endif
@@ -143,15 +155,36 @@ bool QtLocalPeer::sendMessage(const QString &message, int timeout)
 	if (!isClient())
 		return false;
 
+	const qint64 totalTimeoutMs = (timeout > 0) ? static_cast<qint64>(timeout) : 0;
+	if (totalTimeoutMs <= 0)
+		return false;
+
+	QElapsedTimer sendTimer;
+	sendTimer.start();
+	auto remainingMs = [&sendTimer, totalTimeoutMs]() -> int {
+		const qint64 rem = totalTimeoutMs - sendTimer.elapsed();
+		return rem > 0 ? static_cast<int>(rem) : 0;
+	};
+
+	qint64 sentBytes = 0;
+	bool sendErrored = false;
 	QLocalSocket socket;
 	bool connOk = false;
 	for(int i = 0; i < 2; i++) {
+		const int rem = remainingMs();
+		if (rem <= 0)
+			return false;
 		// Try twice, in case the other instance is just starting up
 		socket.connectToServer(socketName);
-		connOk = socket.waitForConnected(timeout/2);
+		const int connectWait = (i == 0) ? qMax(1, rem / 2) : rem;
+		connOk = socket.waitForConnected(connectWait);
 		if (connOk || i)
 			break;
-		int ms = 250;
+		socket.abort();
+		const int sleepRem = remainingMs();
+		if (sleepRem <= 0)
+			return false;
+		const int ms = qMin(250, sleepRem);
 #if defined(Q_OS_WIN)
 		Sleep(DWORD(ms));
 #else
@@ -163,21 +196,56 @@ bool QtLocalPeer::sendMessage(const QString &message, int timeout)
 		return false;
 
 	QByteArray uMsg(message.toUtf8());
-	QDataStream ds(&socket);
-	ds.writeBytes(uMsg.constData(), uMsg.size());
-	bool res = socket.waitForBytesWritten(timeout);
-	if (res) {
-		res &= socket.waitForReadyRead(timeout);	// wait for ack
-		if (res)
-			res &= (socket.read(qstrlen(ack)) == ack);
+	QByteArray frame;
+	{
+		QDataStream ds(&frame, QIODevice::WriteOnly);
+		ds.writeBytes(uMsg.constData(), static_cast<uint>(uMsg.size()));
 	}
-	return res;
+	QObject::connect(&socket, &QIODevice::bytesWritten, &socket, [&sentBytes](qint64 bytes) {
+		sentBytes += bytes;
+	});
+	QObject::connect(&socket, &QLocalSocket::errorOccurred, &socket, [&sendErrored](QLocalSocket::LocalSocketError) {
+		sendErrored = true;
+	});
+	if (socket.write(frame) != frame.size())
+		return false;
+	while (!sendErrored && (socket.bytesToWrite() > 0 || sentBytes < frame.size())) {
+		const int rem = remainingMs();
+		if (rem <= 0 || !socket.waitForBytesWritten(rem))
+			return false;
+	}
+	if (sendErrored || sentBytes != frame.size() || socket.bytesToWrite() != 0)
+		return false;
+
+	const int ackLen = static_cast<int>(qstrlen(ack));
+	QByteArray ackBuf;
+	ackBuf.reserve(ackLen);
+	while (ackBuf.size() < ackLen) {
+		if (socket.bytesAvailable() == 0) {
+			const int rem = remainingMs();
+			if (rem <= 0 || !socket.waitForReadyRead(rem))
+				return false;
+		}
+		const QByteArray chunk = socket.read(ackLen - ackBuf.size());
+		if (chunk.isEmpty())
+			return false;
+		ackBuf.append(chunk);
+	}
+	return ackBuf == QByteArray(ack, ackLen);
 }
 
 
 void QtLocalPeer::receiveConnection()
 {
 	QLocalSocket* socket = server->nextPendingConnection();
+	if (!socket)
+		return;
+	handleConnection(socket);
+}
+
+
+void QtLocalPeer::handleConnection(QLocalSocket* socket)
+{
 	if (!socket)
 		return;
 
@@ -221,8 +289,35 @@ void QtLocalPeer::receiveConnection()
 		uMsgBuf += got;
 	}
 	QString message(QString::fromUtf8(uMsg));
-	socket->write(ack, qstrlen(ack));
-	socket->waitForBytesWritten(500);
+	const qint64 ackLen = static_cast<qint64>(qstrlen(ack));
+	qint64 ackBytesWritten = 0;
+	bool ackErrored = false;
+	QObject::connect(socket, &QIODevice::bytesWritten, socket, [&ackBytesWritten](qint64 bytes) {
+		ackBytesWritten += bytes;
+	});
+	QObject::connect(socket, &QLocalSocket::errorOccurred, socket, [&ackErrored](QLocalSocket::LocalSocketError) {
+		ackErrored = true;
+	});
+	bool ackSent = (socket->state() == QLocalSocket::ConnectedState)
+		&& (socket->write(ack, ackLen) == ackLen);
+	if (ackSent) {
+		QElapsedTimer ackTimer;
+		ackTimer.start();
+		while (!ackErrored && (socket->bytesToWrite() > 0 || ackBytesWritten < ackLen)) {
+			const qint64 remMs = 500 - ackTimer.elapsed();
+			if (remMs <= 0 || !socket->waitForBytesWritten(static_cast<int>(remMs))) {
+				ackSent = false;
+				break;
+			}
+		}
+		if (ackErrored || ackBytesWritten != ackLen || socket->bytesToWrite() != 0)
+			ackSent = false;
+	}
+	if (!ackSent) {
+		qWarning("QtLocalPeer: Peer disconnected before ACK; dropping message");
+		delete socket;
+		return;
+	}
 	socket->waitForDisconnected(500); // make sure client reads ack
 	delete socket;
 	emit messageReceived(message); //### (might take a long time to return)
