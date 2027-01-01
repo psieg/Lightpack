@@ -59,7 +59,7 @@ public:
 	QString applicationId() const
 		{ return id; }
 	QString serverAddress() const
-		{ return socketPath; }
+		{ return socketName; }
 	QString lockFilePath() const
 		{ return lockFile.fileName(); }
 
@@ -73,7 +73,6 @@ protected:
 	void handleConnection(QLocalSocket *socket);
 	QString id;
 	QString socketName;
-	QString socketPath;
 	QLocalServer* server;
 	QtLP_Private::QtLockedFile lockFile;
 

@@ -4,11 +4,9 @@
 #include "qtlocalpeer.h"
 #include <QCoreApplication>
 #include <QDataStream>
-#include <QDir>
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFile>
-#include <QFileInfo>
 #include <QList>
 #include <QLocalSocket>
 #include <QMutex>
@@ -16,7 +14,6 @@
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QSignalSpy>
-#include <QStandardPaths>
 #include <QStringList>
 #include <QThread>
 #include <QTimer>
@@ -26,13 +23,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
-#include <limits>
 #include <memory>
-#include <vector>
-#if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS)
-#include <sys/stat.h>
-#include <unistd.h>
-#endif
 
 LightpackCommandLineParserTest::LightpackCommandLineParserTest(QObject *parent)
 	: QObject(parent)
@@ -239,76 +230,6 @@ void LightpackCommandLineParserTest::testCase_wizardWaitTimeout()
 	QCOMPARE(zeroTimeoutResult.elapsedMs, static_cast<std::int64_t>(0));
 }
 
-void LightpackCommandLineParserTest::testCase_wizardWaitEdgeCases()
-{
-	// Zero and negative pollIntervalMs are clamped to 1 ms and never pass <= 0
-	for (const std::int64_t badPoll : { static_cast<std::int64_t>(0), static_cast<std::int64_t>(-10) }) {
-		std::int64_t elapsed = 0;
-		std::vector<std::int64_t> sleeps;
-		const bool exited = WizardWaitHelper::waitForInstanceQuit(
-			[]() { return true; },
-			[&elapsed]() { return elapsed; },
-			[&elapsed, &sleeps](std::int64_t ms) {
-				sleeps.push_back(ms);
-				elapsed += ms;
-			},
-			5,
-			badPoll);
-		QVERIFY(!exited);
-		QCOMPARE(elapsed, static_cast<std::int64_t>(5));
-		QCOMPARE(sleeps.size(), std::size_t{5});
-		for (const std::int64_t s : sleeps) {
-			QCOMPARE(s, static_cast<std::int64_t>(1));
-		}
-	}
-
-	// Non-divisible timeout clamps final sleep to exact remaining time (zero oversleep)
-	{
-		std::int64_t elapsed = 0;
-		std::vector<std::int64_t> sleeps;
-		const bool exited = WizardWaitHelper::waitForInstanceQuit(
-			[]() { return true; },
-			[&elapsed]() { return elapsed; },
-			[&elapsed, &sleeps](std::int64_t ms) {
-				sleeps.push_back(ms);
-				elapsed += ms;
-			},
-			500,
-			200);
-		QVERIFY(!exited);
-		QCOMPARE(elapsed, static_cast<std::int64_t>(500));
-		const std::vector<std::int64_t> expected{200, 200, 100};
-		QCOMPARE(sleeps, expected);
-	}
-
-	// LLP64-safe clampSleepMs bounds check
-	QCOMPARE(WizardWaitHelper::clampSleepMs(-5), 0UL);
-	QCOMPARE(WizardWaitHelper::clampSleepMs(0), 0UL);
-	QCOMPARE(WizardWaitHelper::clampSleepMs(200), 200UL);
-	constexpr std::uint64_t kMaxInt64 = static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)());
-	constexpr std::uint64_t kMaxULong = static_cast<std::uint64_t>((std::numeric_limits<unsigned long>::max)());
-	const unsigned long expectedMax = static_cast<unsigned long>((kMaxInt64 < kMaxULong) ? kMaxInt64 : kMaxULong);
-	QCOMPARE(WizardWaitHelper::clampSleepMs((std::numeric_limits<std::int64_t>::max)()), expectedMax);
-
-	// Negative elapsed values are clamped to 0 (prevents signed overflow in timeoutMs - elapsed)
-	{
-		std::int64_t elapsed = -100;
-		std::vector<std::int64_t> sleeps;
-		const bool exited = WizardWaitHelper::waitForInstanceQuit(
-			[]() { return true; },
-			[&elapsed]() { return elapsed; },
-			[&elapsed, &sleeps](std::int64_t ms) {
-				sleeps.push_back(ms);
-				elapsed = 100;
-			},
-			100,
-			200);
-		QVERIFY(!exited);
-		const std::vector<std::int64_t> expected{100};
-		QCOMPARE(sleeps, expected);
-	}
-}
-
 void LightpackCommandLineParserTest::testCase_wizardWaitRealClockAndSleep()
 {
 	QElapsedTimer timer;
@@ -317,7 +238,7 @@ void LightpackCommandLineParserTest::testCase_wizardWaitRealClockAndSleep()
 		[]() { return true; },
 		[&timer]() { return timer.elapsed(); },
 		[](std::int64_t ms) {
-			QThread::msleep(WizardWaitHelper::clampSleepMs(ms));
+			QThread::msleep(ms > 0 ? static_cast<unsigned long>(ms) : 0UL);
 		},
 		60,
 		25);
@@ -346,7 +267,7 @@ void LightpackCommandLineParserTest::testCase_wizardWaitRealClockAndSleep()
 		[&stillRunning]() { return stillRunning.load(std::memory_order_acquire); },
 		[&timer]() { return timer.elapsed(); },
 		[](std::int64_t ms) {
-			QThread::msleep(WizardWaitHelper::clampSleepMs(ms));
+			QThread::msleep(ms > 0 ? static_cast<unsigned long>(ms) : 0UL);
 		},
 		1000,
 		10);
@@ -370,32 +291,6 @@ void LightpackCommandLineParserTest::testCase_qtLocalPeerTeardownAndHandoff()
 	} lockCleaner{lockPath};
 
 	QVERIFY(!peer1->isClient());
-
-#if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS)
-	const QString runtimeDir = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
-	const QString cacheDir = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation);
-	if (!runtimeDir.isEmpty() || !cacheDir.isEmpty()) {
-		const QString lockDir = QFileInfo(lockPath).absolutePath();
-		struct stat dirSt;
-		QCOMPARE(::lstat(QFile::encodeName(lockDir).constData(), &dirSt), 0);
-		QVERIFY(!S_ISLNK(dirSt.st_mode));
-		QVERIFY(S_ISDIR(dirSt.st_mode));
-		QCOMPARE(dirSt.st_uid, ::getuid());
-		QCOMPARE(static_cast<unsigned int>(dirSt.st_mode & 0077), 0U);
-
-		struct stat fileSt;
-		QCOMPARE(::lstat(QFile::encodeName(lockPath).constData(), &fileSt), 0);
-		QVERIFY(!S_ISLNK(fileSt.st_mode));
-		QCOMPARE(fileSt.st_uid, ::getuid());
-		QCOMPARE(static_cast<unsigned int>(fileSt.st_mode & 0077), 0U);
-
-		QVERIFY(peer1->serverAddress().startsWith(QLatin1Char('/')));
-		QCOMPARE(QFileInfo(peer1->serverAddress()).absolutePath(), lockDir);
-		QVERIFY2(lockDir != QDir(QDir::tempPath()).absolutePath()
-				|| (!runtimeDir.isEmpty() && QDir(runtimeDir).absolutePath() == lockDir),
-			qPrintable(QStringLiteral("Expected private non-temp lock dir, got %1").arg(lockDir)));
-	}
-#endif
 
 	// Subtest A: real cross-process client sends "quitForWizard", polls during peer1
 	// teardown (~QtLocalPeer closes QLocalServer before unlocking lockFile), takes over

@@ -51,7 +51,6 @@ private slots:
 	void testCase_wizardWaitImmediateExit();
 	void testCase_wizardWaitExitAfterPolls();
 	void testCase_wizardWaitTimeout();
-	void testCase_wizardWaitEdgeCases();
 	void testCase_wizardWaitRealClockAndSleep();
 	void testCase_qtLocalPeerTeardownAndHandoff();
 };

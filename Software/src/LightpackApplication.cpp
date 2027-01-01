@@ -56,9 +56,6 @@ using namespace SettingsScope;
 
 LightpackApplication::LightpackApplication(int &argc, char **argv)
 	: QtSingleApplication(argc, argv)
-#ifdef Q_OS_WIN
-	, m_powerThrottlingController(&WindowsPowerThrottling::setWindowsPowerThrottlingDisabled)
-#endif
 {
 	DEBUG_LOW_LEVEL << Q_FUNC_INFO;
 	initializeAll();
@@ -68,7 +65,6 @@ LightpackApplication::~LightpackApplication()
 {
 	m_isFinalQuit = true;
 	m_needsBacklightRestartAfterResume = false;
-	updatePowerThrottling();
 
 	for (const auto &filter : m_EventFilters) {
 		if (filter)
@@ -466,8 +462,6 @@ void LightpackApplication::startBacklight()
 		qWarning() << Q_FUNC_INFO << "status contains crap =" << m_backlightStatus;
 		break;
 	}
-
-	updatePowerThrottling();
 }
 void LightpackApplication::onFocusChanged(QWidget *old, QWidget *now)
 {
@@ -531,7 +525,6 @@ void LightpackApplication::onInteractiveBacklightAction()
 		m_grabManager->setSessionPaused(false);
 	if (needsDeviceWake && m_backlightStatus != Backlight::StatusOff && m_ledDeviceManager)
 		QMetaObject::invokeMethod(m_ledDeviceManager, "switchOnLeds", Qt::QueuedConnection);
-	updatePowerThrottling();
 }
 
 void LightpackApplication::onSessionChange(SystemSession::Status change)
@@ -623,7 +616,6 @@ void LightpackApplication::onSessionChange(SystemSession::Status change)
 					<< "isDisplayOff:" << m_sessionState.isDisplayOff()
 					<< "shouldPauseGrabbing:" << result.shouldPauseGrabbing
 					<< "isLightsTurnedOffBySessionChange:" << m_sessionState.isLightsTurnedOffBySessionChange();
-	updatePowerThrottling();
 }
 
 void LightpackApplication::processCommandLineArguments()
@@ -693,7 +685,7 @@ void LightpackApplication::processCommandLineArguments()
 					[this]() { return isRunning(); },
 					[&waitTimer]() { return waitTimer.elapsed(); },
 					[](std::int64_t ms) {
-						QThread::msleep(WizardWaitHelper::clampSleepMs(ms));
+						QThread::msleep(ms > 0 ? static_cast<unsigned long>(ms) : 0UL);
 					},
 					totalTimeoutMs);
 				if (quitCompleted)
@@ -809,31 +801,6 @@ void LightpackApplication::outputMessage(const QString& message) const
 	}
 #endif
 	fprintf(stderr, "%s\n", message.toStdString().c_str());
-}
-
-void LightpackApplication::updatePowerThrottling()
-{
-#ifdef Q_OS_WIN
-	if (m_isFinalQuit || m_isPreparingForShutdown) {
-		m_powerThrottlingController.setActive(false);
-		return;
-	}
-	const SessionStateTracker::Policy sessionPolicy = currentSessionPolicy();
-	WindowsPowerThrottling::ActiveState state;
-	state.isBacklightEnabled = (m_backlightStatus == Backlight::StatusOn
-		|| m_backlightStatus == Backlight::StatusDeviceError);
-	state.isFinalQuit = m_isFinalQuit;
-	state.isPreparingForShutdown = m_isPreparingForShutdown;
-	state.isAmbilightMode = (Settings::getLightpackMode() == Lightpack::AmbilightMode);
-	state.isApiOrPluginLocked = (m_deviceLockStatus == DeviceLocked::Api
-		|| m_deviceLockStatus == DeviceLocked::Plugin);
-	state.isApiPersistLocked = (m_deviceLockStatus == DeviceLocked::ApiPersist);
-	state.isSessionEnding = m_sessionState.isEnding();
-	state.isSessionSuspending = m_sessionState.isSuspending();
-	state.shouldPauseGrabbing = m_sessionState.shouldPauseGrabbing(sessionPolicy);
-	state.shouldHoldLightsOff = m_sessionState.shouldHoldLightsOff(sessionPolicy);
-	m_powerThrottlingController.setActive(WindowsPowerThrottling::shouldDisablePowerThrottling(state));
-#endif
 }
 
 void LightpackApplication::printVersionsSoftwareQtOS() const
@@ -1181,7 +1148,6 @@ void LightpackApplication::prepareForShutdown(bool isFinalQuit)
 
 	if (m_isPreparingForShutdown) {
 		if (isFinalQuit && !wasFinalQuit) {
-			updatePowerThrottling();
 			if (m_ledDeviceManager
 				&& m_ledDeviceManagerThread
 				&& m_ledDeviceManagerThread->isRunning())
@@ -1202,7 +1168,6 @@ void LightpackApplication::prepareForShutdown(bool isFinalQuit)
 		return;
 	}
 	m_isPreparingForShutdown = true;
-	updatePowerThrottling();
 
 	if (!isFinalQuit) {
 		m_needsBacklightRestartAfterResume = true;
@@ -1258,7 +1223,6 @@ void LightpackApplication::profileSwitch(const QString & configName)
 	if (m_isFinalQuit)
 		return;
 	Settings::loadOrCreateProfile(configName);
-	updatePowerThrottling();
 }
 
 void LightpackApplication::settingsChanged()
@@ -1347,7 +1311,6 @@ void LightpackApplication::settingsChanged()
 		m_soundManager->reset();
 #endif
 
-	updatePowerThrottling();
 }
 
 void LightpackApplication::showLedWidgets(bool visible)

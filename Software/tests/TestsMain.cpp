@@ -62,7 +62,7 @@ int main(int argc, char *argv[])
 			[&peer]() { return peer.isClient(); },
 			[&waitTimer]() { return waitTimer.elapsed(); },
 			[](std::int64_t ms) {
-				QThread::msleep(WizardWaitHelper::clampSleepMs(ms));
+				QThread::msleep(ms > 0 ? static_cast<unsigned long>(ms) : 0UL);
 			},
 			5000,
 			10);
